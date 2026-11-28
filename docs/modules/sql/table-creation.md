@@ -30,6 +30,10 @@ of [sql.transfer](functions/transfer.md). If Python
 already owns the rows, [sql.load_df](functions/load_df.md) is usually the
 simpler workflow.
 
+Replacement-source checks resolve physical table identifiers independently of
+their SQL aliases. Aliased joins, quoted names and CTE aliases keep their original
+bindings and the same conservative pre-mutation snapshot safeguards.
+
 Greenplum native types, including domains, are validated by assignment into an
 owned typed checkpoint when their rules cannot be proved locally. This completes
 before target creation or replacement. A same-backend native SQL copy freezes

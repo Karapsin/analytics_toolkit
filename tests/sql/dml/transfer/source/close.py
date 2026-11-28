@@ -21,7 +21,7 @@ def test_public_transfer_source_cursor_close_failure_keeps_success_and_does_not_
         cursor.close_calls == 1 for connection in state.opened for cursor in connection.cursors
     )
     assert all(connection.close_calls == 1 for connection in state.opened)
-    assert any("Cursor close failed" in message for message in state.messages)
+    assert any("SQL close_source_cursor also failed: OSError" in msg for msg in state.messages)
     assert all("private cursor-close diagnostic" not in message for message in state.messages)
 
 
@@ -43,5 +43,5 @@ def test_public_transfer_source_cursor_close_keeps_primary_failure_and_resource_
     assert all(connection.close_calls == 1 for connection in state.opened)
     assert all(connection.rollback_calls == 0 for connection in state.opened)
     assert len(state.opened) == 1
-    assert any("Cursor close failed" in message for message in state.messages)
+    assert any("SQL close_source_cursor also failed: OSError" in msg for msg in state.messages)
     assert all("private cursor-close diagnostic" not in message for message in state.messages)

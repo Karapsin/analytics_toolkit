@@ -14,6 +14,7 @@ from analytics_toolkit.sql.execution.labels import apply_query_label
 from .dialect import sql_string_literal
 from .metadata_values import metadata_text
 from .outage_hosts import host_connection
+from .outage_topology import query_rows
 
 if TYPE_CHECKING:
     from .outage_topology import ClusterScope, Host
@@ -21,6 +22,66 @@ if TYPE_CHECKING:
 _LEASE_FIELDS = 2
 _MIN_PEERS = 2
 _REPLICA_FIELDS = 6
+_IDENTIFIED_REPLICA_FIELDS = 8
+_ROUTED_LEASE_FIELDS = 5
+_MAX_TCP_PORT = 65535
+
+
+def _server_identity(server: Any, port: Any) -> tuple[str, int]:
+    message = "Malformed observed Keeper server instance identity."
+    if isinstance(port, bool) or not isinstance(port, (Integral, str)):
+        raise ClickHouseClusterTopologyError(message)
+    try:
+        identity = UUID(metadata_text(server))
+        native_port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ClickHouseClusterTopologyError(message) from exc
+    if not identity.int or not 0 < native_port <= _MAX_TCP_PORT:
+        raise ClickHouseClusterTopologyError(message)
+    return str(identity), native_port
+
+
+def _known_instances(scope: ClusterScope) -> dict[tuple[str, int], int]:
+    instances = {
+        _server_identity(*identity): position
+        for position, identity in scope.observed_instances.items()
+    }
+    if len(instances) != len(scope.observed_instances):
+        message = "Duplicate expected Keeper server instance identities."
+        raise ClickHouseClusterTopologyError(message)
+    return instances
+
+
+def replica_metadata(scope: ClusterScope, database: str, relation: str) -> dict[int, Any]:
+    """Associate replica metadata with the initial instance snapshot, not query ordinals."""
+    inner = (
+        "SELECT zookeeper_path, replica_name, is_readonly, is_session_expired, "  # noqa: S608 - metadata identifiers rendered as escaped literals.
+        "zookeeper_name, toString(serverUUID()) AS replica_server_uuid, "
+        "tcpPort() AS replica_server_port FROM system.replicas "
+        f"WHERE database = {sql_string_literal(database)} "
+        f"AND table = {sql_string_literal(relation)}"
+    )
+    rows = query_rows(
+        scope.client,
+        "SELECT _shard_num, zookeeper_path, replica_name, is_readonly, is_session_expired, "  # noqa: S608 - escaped cluster name and metadata literals.
+        "zookeeper_name, replica_server_uuid, replica_server_port "
+        f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, view({inner}))",
+        settings=scope.probe_settings,
+        text_columns=(1, 2, 5, 6),
+    )
+    known = _known_instances(scope)
+    result: dict[int, Any] = {}
+    for row in rows:
+        if len(row) != _IDENTIFIED_REPLICA_FIELDS:
+            message = "Incomplete identified replica metadata."
+            raise ClickHouseClusterTopologyError(message)
+        identity = _server_identity(row[6], row[7])
+        position = known.get(identity)
+        if position is None or position in result:
+            message = "Unknown or duplicate replica server instance identity."
+            raise ClickHouseClusterTopologyError(message)
+        result[position] = row
+    return result
 
 
 def require_replica_layout(selected: list[Host], replica_rows: dict[int, Any], table: str) -> None:
@@ -83,7 +144,7 @@ def _raise_probe_error(exc: Exception) -> None:
     raise ClickHouseClusterTopologyError(message) from exc
 
 
-def certify_replication_identity(
+def _certify_direct(
     scope: ClusterScope, selected: list[Host], replica_rows: dict[int, Any]
 ) -> None:
     """Require every selected peer to observe each actual replica's same live lease.
@@ -131,3 +192,105 @@ def certify_replication_identity(
                 message = "Selected replicas do not share the same live Keeper replication leases."
                 raise ClickHouseClusterTopologyError(message)
             reference = observed
+
+
+def _keeper_lease_query(replica: Any, keeper: str) -> str:
+    path = f"{str(replica[1]).rstrip('/')}/replicas/{replica[2]}"
+    return (
+        "SELECT toString(serverUUID()) AS observer_uuid, tcpPort() AS observer_port, "  # noqa: S608 - metadata rendered as escaped literals.
+        "value, ephemeralOwner FROM system.zookeeper "
+        f"WHERE path = {sql_string_literal(path)} AND name = 'is_active' "
+        f"AND zookeeperName = {sql_string_literal(keeper)}"
+    )
+
+
+def _routed_leases(
+    scope: ClusterScope,
+    member: Host,
+    replica: Any,
+    keeper: str,
+    observers: set[tuple[str, int]],
+) -> list[tuple[str, int]] | None:
+    # The view evaluates observer identity and Keeper namespace on each remote.
+    # Its _shard_num is diagnostic only; it can differ from earlier probes.
+    inner = _keeper_lease_query(replica, keeper)
+    statement = (
+        "SELECT _shard_num, observer_uuid, observer_port, value, ephemeralOwner "  # noqa: S608 - escaped cluster name and metadata literals.
+        f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, view({inner}))"
+    )
+    try:
+        rows = query_rows(
+            scope.client, statement, settings=scope.probe_settings, text_columns=(1, 3)
+        )
+    except Exception as exc:
+        if (
+            isinstance(exc, PermissionError)
+            or "denied" in str(exc).lower()
+            or is_non_retryable_sql_error(exc, backend="ch")
+        ):
+            return None
+        raise
+    known = _known_instances(scope)
+    if not observers <= known.keys():
+        message = "Unknown expected Keeper observer identity."
+        raise ClickHouseClusterTopologyError(message)
+    leases: dict[tuple[str, int], tuple[str, int]] = {}
+    for row in rows:
+        if len(row) != _ROUTED_LEASE_FIELDS:
+            message = "Incomplete routed Keeper observer metadata."
+            raise ClickHouseClusterTopologyError(message)
+        _ordinal, server, port, value, owner = row
+        identity = _server_identity(server, port)
+        if identity not in known:
+            message = "Routed Keeper probe returned an unknown observer identity."
+            raise ClickHouseClusterTopologyError(message)
+        if identity not in observers:
+            continue
+        if identity in leases:
+            message = "Routed Keeper probe returned a duplicate observer identity."
+            raise ClickHouseClusterTopologyError(message)
+        leases[identity] = _lease([(value, owner)], scope.observed_instances[member.position][0])
+    return list(leases.values()) if leases.keys() == observers else None
+
+
+def _keeper_observers(
+    scope: ClusterScope, peers: list[Host], replica_rows: dict[int, Any]
+) -> dict[str, set[tuple[str, int]]]:
+    observers: dict[str, set[tuple[str, int]]] = {}
+    for peer in peers:
+        row = replica_rows[peer.position]
+        if len(row) < _REPLICA_FIELDS:
+            message = "Cannot certify the replica's actual Keeper namespace."
+            raise ClickHouseClusterTopologyError(message)
+        identity = _server_identity(*scope.observed_instances[peer.position])
+        observers.setdefault(metadata_text(row[5]), set()).add(identity)
+    return observers
+
+
+def _certify_routed(scope: ClusterScope, peers: list[Host], replica_rows: dict[int, Any]) -> bool:
+    observers = _keeper_observers(scope, peers, replica_rows)
+    for member in peers:
+        leases: list[tuple[str, int]] = []
+        for keeper, identities in observers.items():
+            result = _routed_leases(
+                scope, member, replica_rows[member.position], keeper, identities
+            )
+            if result is None:
+                return False
+            leases.extend(result)
+        if len(set(leases)) != 1:
+            message = "Selected replicas do not share the same live Keeper replication leases."
+            raise ClickHouseClusterTopologyError(message)
+    return True
+
+
+def certify_replication_identity(
+    scope: ClusterScope, selected: list[Host], replica_rows: dict[int, Any]
+) -> None:
+    """Prove shared live leases through stable observer identities via the gateway."""
+    groups: dict[int, list[Host]] = {}
+    for host in selected:
+        groups.setdefault(host.shard, []).append(host)
+    for peers in groups.values():
+        if len(peers) >= _MIN_PEERS and not _certify_routed(scope, peers, replica_rows):
+            _certify_direct(scope, peers, replica_rows)

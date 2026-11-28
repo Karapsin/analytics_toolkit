@@ -136,6 +136,9 @@ class _Connection:
                 }
             ], []
         target = source.this
+        routed = self._view_source(target)
+        if routed is not None:
+            return routed, []
         if isinstance(target, exp.Subquery):
             result = self._select(target.this)
             return [dict(zip(result.column_names, row)) for row in result.result_rows], list(
@@ -151,6 +154,33 @@ class _Connection:
             columns = list(value.schema)
             rows.extend(dict(zip(columns, row)) for row in self.state._read(host, name))
         return rows, columns
+
+    def _view_source(self, target):
+        function = target.this if isinstance(target, exp.Table) else None
+        if (
+            not isinstance(function, exp.Anonymous)
+            or function.name.casefold() != "clusterallreplicas"
+        ):
+            return None
+        args = function.expressions
+        if (
+            len(args) != 2
+            or not isinstance(args[1], exp.Anonymous)
+            or args[1].name.casefold() != "view"
+        ):
+            return None
+        inner = args[1].expressions[0]
+        source = inner.args["from_"].this
+        records = self._metadata(_name(source), self.state.clusters[str(args[0].this)])
+        where = inner.args.get("where")
+        return [
+            {
+                "_shard_num": record["_shard_num"],
+                **{item.alias_or_name: _value(item, record) for item in inner.expressions},
+            }
+            for record in records
+            if where is None or _value(where.this, record)
+        ]
 
     def _select(self, select):
         if isinstance(select, exp.Subquery):

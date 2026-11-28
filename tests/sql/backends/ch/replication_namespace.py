@@ -78,17 +78,22 @@ def test_public_read_rejects_unverifiable_live_replication_identity(
             message = "SELECT denied for system.zookeeper"
             raise ProgrammingError(message)
         result = original(client, statement, **kwargs)
-        value, owner = result.result_rows[0]
+        routed = "clusterAllReplicas" in statement
+        prefix = result.result_rows[0][:-2]
+        value, owner = result.result_rows[0][-2:]
         if fault == "missing":
             rows = []
         elif fault == "malformed":
-            rows = [("unsupported-active-identity", owner)]
+            rows = [(*prefix, "unsupported-active-identity", owner)]
         elif fault == "wrong_server":
-            rows = [("UUID_'00000000-0000-0000-0000-000000000001'", owner)]
+            rows = [(*prefix, "UUID_'00000000-0000-0000-0000-000000000001'", owner)]
         elif fault == "not_ephemeral":
-            rows = [(value, 0)]
+            rows = [(*prefix, value, 0)]
         elif fault == "fractional_session":
-            rows = [(value, 1.25)]
+            rows = [(*prefix, value, 1.25)]
+        elif routed:
+            rows = [*result.result_rows]
+            rows[-1] = (*rows[-1][:-1], rows[-1][-1] + 1)
         else:
             rows = [(value, owner + (1 if client.host == "h2" else 0))]
         return Result(rows)

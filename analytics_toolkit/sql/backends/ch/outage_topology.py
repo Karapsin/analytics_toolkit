@@ -30,7 +30,6 @@ from .metadata_values import decode_metadata_rows
 _PROBE_FIELDS = 4
 _HOST_FIELDS = 4
 _TABLE_FIELDS = 5
-_REPLICA_FIELDS = 5
 _MAX_TCP_PORT = 65535
 
 PROBE_SETTINGS = {
@@ -421,23 +420,14 @@ class ClusterScope:
         replicated = objects[0].engine.lower().startswith(("replicated", "shared"))
         if replicated:
             self._require_ready_replicas(selected, table)
-            replica_rows = query_rows(
-                self.client,
-                "SELECT _shard_num, zookeeper_path, replica_name, is_readonly, is_session_expired, "  # noqa: S608 - escaped literals or parsed SQL identifiers
-                "zookeeper_name "
-                f"FROM clusterAllReplicas({sql_string_literal(self.cluster)}, system, replicas) "
-                f"WHERE database = {sql_string_literal(database)} "
-                f"AND table = {sql_string_literal(relation)}",
-                settings=self.probe_settings,
-                text_columns=(1, 2, 5),
-            )
             # Shared engines have different coordination metadata.
             if objects[0].engine.lower().startswith("replicated"):
-                by_position = {
-                    int(row[0]): row for row in replica_rows if len(row) >= _REPLICA_FIELDS
-                }
-                from .replication_identity import require_replica_layout  # noqa: PLC0415
+                from .replication_identity import (  # noqa: PLC0415
+                    replica_metadata,
+                    require_replica_layout,
+                )
 
+                by_position = replica_metadata(self, database, relation)
                 require_replica_layout(selected, by_position, table)
                 usable = [
                     host

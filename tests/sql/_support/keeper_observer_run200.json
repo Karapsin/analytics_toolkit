@@ -1,0 +1,91 @@
+{
+  "source": {
+    "log": "backfill_recompute200.log",
+    "line": 275,
+    "run": 200,
+    "label": "poe_inbox_2026-10-15_build",
+    "line_sha256": "6891de380246bbbf8c2e40d47886424eaec5c8a68be53c93de6f0ae215378db8"
+  },
+  "capture": {
+    "failure_kind": {
+      "duplicate_position": false,
+      "uuid_or_port_mismatch": true
+    },
+    "sql": "SELECT _shard_num, observer_uuid, observer_port, value, ephemeralOwner FROM clusterAllReplicas('core', view(SELECT toString(serverUUID()) AS observer_uuid, tcpPort() AS observer_port, value, ephemeralOwner FROM system.zookeeper WHERE path = '/clickhouse/tables/shard3/pa_core_provider/pers_offers_inbox_notifications_shard/replicas/rc1a-98q3mth7he43o2pd.mdb.yandexcloud.net' AND name = 'is_active' AND zookeeperName = 'default'))",
+    "expected_identity_map": {
+      "1": [
+        "5663bda8-44bd-4659-9b09-c3e572998f79",
+        9000
+      ],
+      "2": [
+        "40fba3f4-ae05-4f89-90d9-0f1f999a9302",
+        9000
+      ]
+    },
+    "coordinator_position": 1,
+    "coordinator_identity": [
+      "5663bda8-44bd-4659-9b09-c3e572998f79",
+      9000
+    ],
+    "keeper": "default",
+    "replica": [
+      1,
+      "/clickhouse/tables/shard3/pa_core_provider/pers_offers_inbox_notifications_shard",
+      "rc1a-98q3mth7he43o2pd.mdb.yandexcloud.net",
+      0,
+      0,
+      "default"
+    ],
+    "observer_positions": [
+      1,
+      2
+    ],
+    "raw_rows": [
+      [
+        1,
+        "40fba3f4-ae05-4f89-90d9-0f1f999a9302",
+        9000,
+        "UUID_'40fba3f4-ae05-4f89-90d9-0f1f999a9302'",
+        216214699810195499
+      ],
+      [
+        2,
+        "5663bda8-44bd-4659-9b09-c3e572998f79",
+        9000,
+        "UUID_'40fba3f4-ae05-4f89-90d9-0f1f999a9302'",
+        216214699810195499
+      ]
+    ],
+    "duplicate_positions": [],
+    "identity_mismatches": [
+      {
+        "row": [
+          1,
+          "40fba3f4-ae05-4f89-90d9-0f1f999a9302",
+          9000,
+          "UUID_'40fba3f4-ae05-4f89-90d9-0f1f999a9302'",
+          216214699810195499
+        ],
+        "expected": [
+          "5663bda8-44bd-4659-9b09-c3e572998f79",
+          9000
+        ]
+      },
+      {
+        "row": [
+          2,
+          "5663bda8-44bd-4659-9b09-c3e572998f79",
+          9000,
+          "UUID_'40fba3f4-ae05-4f89-90d9-0f1f999a9302'",
+          216214699810195499
+        ],
+        "expected": [
+          "40fba3f4-ae05-4f89-90d9-0f1f999a9302",
+          9000
+        ]
+      }
+    ],
+    "missing_positions": [],
+    "unexpected_positions": []
+  }
+}

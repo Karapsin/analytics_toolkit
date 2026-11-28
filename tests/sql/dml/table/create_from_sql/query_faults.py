@@ -98,6 +98,33 @@ def test_replacement_source_binding_keeps_cte_shadowing_and_freezes_unknown_tabl
         query_may_read_target("SELECT (", "events", backend)
 
 
+@pytest.mark.parametrize("backend", ["gp", "trino"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT t.id FROM analytics.events AS t",
+        'SELECT t.id FROM "db.dot"."table.with.dot" AS t',
+        "WITH users AS (SELECT id FROM analytics.cohort) "
+        "SELECT t1.id FROM users AS t1 JOIN analytics.events AS t2 ON t1.id = t2.id",
+        "SELECT t.id FROM analytics.events AS t(id)",
+    ],
+)
+def test_replacement_binding_extracts_table_identity_without_source_alias(backend, query):
+    # A physical source can hide the target behind a view, so aliases must not
+    # prevent its conservative pre-mutation snapshot, even for another SQL name.
+    assert query_may_read_target(query, "analytics.replacement", backend)
+
+
+@pytest.mark.parametrize("backend", ["gp", "trino"])
+def test_aliased_target_and_cte_shadowing_keep_their_actual_bindings(backend):
+    assert query_may_read_target(
+        'SELECT t.id FROM "db.dot"."events" AS t', '"db.dot"."events"', backend
+    )
+    assert not query_may_read_target(
+        "WITH events AS (SELECT 1 AS id) SELECT e.id FROM events AS e", "events", backend
+    )
+
+
 @pytest.mark.parametrize(
     ("query", "overlap"),
     [

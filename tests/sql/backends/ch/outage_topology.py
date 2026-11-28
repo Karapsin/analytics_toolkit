@@ -121,7 +121,9 @@ def test_outage_replicas_require_metadata_and_distinct_shard_identities(
         client._client,
         "query",
         lambda query, **kwargs: (
-            Result(replicas) if "system, replicas" in query else original(query, **kwargs)
+            Result([(*row, "default", *scope.observed_instances[row[0]]) for row in replicas])
+            if "FROM system.replicas" in query
+            else original(query, **kwargs)
         ),
     )
     with pytest.raises(sql.ClickHouseClusterTopologyError):
@@ -142,7 +144,9 @@ def test_outage_replica_paths_must_agree_within_one_shard(outage: Any, monkeypat
         client._client,
         "query",
         lambda query, **kwargs: (
-            Result(rows) if "system, replicas" in query else original(query, **kwargs)
+            Result([(*row, "default", *scope.observed_instances[row[0]]) for row in rows])
+            if "FROM system.replicas" in query
+            else original(query, **kwargs)
         ),
     )
     with pytest.raises(sql.ClickHouseClusterTopologyError, match="identities"):

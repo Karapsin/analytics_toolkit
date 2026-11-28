@@ -225,6 +225,7 @@ class ReplicaLifecycleState(DropScopeState):
                         database, relation = table.split(".", 1)
                         rows.append(
                             {
+                                **self._host_record(observer),
                                 "_shard_num": position,
                                 "database": database,
                                 "table": relation,
@@ -240,6 +241,7 @@ class ReplicaLifecycleState(DropScopeState):
                     ):
                         rows.append(
                             {
+                                **self._host_record(observer),
                                 "_shard_num": position,
                                 "path": f"{path}/replicas/{replica}",
                                 "name": "is_active",
