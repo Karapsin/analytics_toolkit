@@ -11,6 +11,7 @@ from threading import Event, Lock, Thread
 from time import time
 from typing import TYPE_CHECKING, Any
 
+from analytics_toolkit.general.logging import _private_time_print
 from analytics_toolkit.sql.connection.config import get_connection_config
 from analytics_toolkit.sql.execution.cancellation import (
     AsyncSqlCancelled,
@@ -64,6 +65,7 @@ class BackgroundMetadata:
         self.on_snapshot: Callable[[], None] | None = None
         self.context = context or {"catalog": default_catalog}
         self.on_ddl: Callable[[dict[SnapshotKey, str]], None] | None = None
+        self.on_objects: Callable[[list[Any]], None] | None = None
         self._lock = Lock()
         self._persistence_lock = Lock()
         self._wake = Event()
@@ -73,11 +75,31 @@ class BackgroundMetadata:
         self._cancellations: list[Thread] = []
         self._snapshots: Snapshots = {}
         self.incomplete: set[SnapshotKey] = set()
+        self._certified_absence: set[SnapshotKey] = set()
         self._unpersisted_incomplete: set[SnapshotKey] = set()
         self._deferred_incomplete: set[tuple[str, str | None, str | None]] = set()
-        if store is not None:
+        self._load_persistence()
+        self.incomplete = self.ledger.incomplete()
+        self._ticket: ScanTicket | None = None
+        self._history_sequence = self.ledger.checkpoint()
+        self._pending_scopes: set[SnapshotKey] = set()
+        self._seeded = False
+        self._startup_gated = False
+        if self.journal is not None:
+            # Old query history is evidence, not a request to rescan its objects.
             try:
-                self._snapshots = store.load()
+                history = self.journal.store(self.connection_key)
+                self._history_sequence = history.latest_completion_sequence()
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self.journal.warn(exc)
+        self._heartbeat_stop = Event()
+        self._heartbeat = Thread(target=self._renew_lease, daemon=True)
+        self._thread = Thread(target=self._worker, name="sql-explorer-discovery", daemon=True)
+
+    def _load_persistence(self) -> None:
+        if self.store is not None:
+            try:
+                self._snapshots = self.store.load()
             except Exception as exc:  # noqa: BLE001 -- cache is optional.
                 self.on_error(exc)
                 self.store = None
@@ -87,42 +109,38 @@ class BackgroundMetadata:
             self.on_error(exc)
             self.store = None
             self.ledger = MetadataLedger(None)
-        self.incomplete = self.ledger.incomplete()
-        self._ticket: ScanTicket | None = None
-        self._history_sequence = self.ledger.checkpoint()
-        self._heartbeat_stop = Event()
-        self._heartbeat = Thread(target=self._renew_lease, daemon=True)
-        self._thread = Thread(target=self._worker, name="sql-explorer-discovery", daemon=True)
 
-    def start(self) -> None:
+    def start(self, *, seed_top_level: bool = True) -> None:
+        if not seed_top_level:
+            # A shared coordinator can own the activation read and all subscribers.
+            self._seeded = True
+            self._startup_gated = True
         if self.journal:
             self.journal.subscribe(self.connection_key, self._wake.set)
         self._wake.set()
         self._heartbeat.start()
         self._thread.start()
 
+    def finish_startup(self) -> None:
+        """Allow journal-driven work after the shared activation request settles."""
+        with self._lock:
+            self._startup_gated = False
+        self._wake.set()
+
     def cached(
         self, kind: str, catalog: str | None = None, schema: str | None = None
     ) -> tuple[str, ...] | None:
-        from .completion import normalize_completion_values  # noqa: PLC0415 -- provider protocol.
-
         catalog = (catalog or self.default_catalog or "") if kind != "catalog" else ""
         if kind == "table" and schema is None and self.backend in {"ch", "clickhouse"}:
             schema = self.context.get("database")
             if schema is None:
                 return None
         with self._lock:
-            if kind != "table" or schema is not None:
-                return self._snapshots.get((kind, catalog, schema or ""))
-            schemas = self._snapshots.get(("schema", catalog, ""))
-            if schemas is None:
-                return None
-            tables = [self._snapshots.get(("table", catalog, name)) for name in schemas]
-            if any(values is None for values in tables):
-                return None
-            return normalize_completion_values(
-                name for values in tables if values for name in values
-            )
+            if kind == "table" and schema is None:
+                schema = self.context.get("schema") or ("public" if self.backend == "gp" else None)
+                if schema is None:
+                    return None
+            return self._snapshots.get((kind, catalog, schema or ""))
 
     def invalidate(self) -> None:
         """Wake journal-driven discovery without discarding completed snapshots."""
@@ -135,6 +153,7 @@ class BackgroundMetadata:
             if keys is None:
                 self._deferred_incomplete.add((kind, catalog, schema))
             else:
+                self._certified_absence.difference_update(keys)
                 self.incomplete.update(keys)
                 self._unpersisted_incomplete.update(keys)
             try:
@@ -142,7 +161,9 @@ class BackgroundMetadata:
                     self.ledger.request_retry(keys)
                     self._unpersisted_incomplete.difference_update(keys)
             finally:
-                self._wake.set()
+                # A failed interactive lookup stays failed until another use.
+                # It must not start an independent retry/crawl loop.
+                pass
 
     def scope_incomplete(self, kind: str, catalog: str | None, schema: str | None) -> bool:
         with self._lock:
@@ -150,7 +171,11 @@ class BackgroundMetadata:
             return (
                 (kind, catalog, schema) in self._deferred_incomplete
                 or keys is None
-                or any(key in self.incomplete or key not in self._snapshots for key in keys)
+                or any(
+                    key in self.incomplete
+                    or (key not in self._snapshots and key not in self._certified_absence)
+                    for key in keys
+                )
             )
 
     def _scope_keys(
@@ -195,7 +220,6 @@ class BackgroundMetadata:
                     raise
                 self.store = None
                 self.ledger = MetadataLedger(None)
-                self._history_sequence = 0
                 self.ledger.request_retry(tuple(self.incomplete))
             self._unpersisted_incomplete.difference_update(keys)
 
@@ -272,17 +296,53 @@ class BackgroundMetadata:
             self.on_error(error)
 
     def _seed(self) -> None:
+        if self._seeded:
+            return
         keys: list[SnapshotKey] = (
             [("catalog", "", "")] if self.backend == "trino" else [("schema", "", "")]
         )
-        with self._lock:
-            for (kind, catalog, _schema), names in self._snapshots.items():
-                if kind == "catalog":
-                    keys.extend(("schema", name, "") for name in names)
-                elif kind == "schema":
-                    keys.extend(("table", catalog, name) for name in names)
         self.ledger.ensure(keys)
+        self.ledger.request_retry(keys)
+        self._pending_scopes.update(keys)
+        self._seeded = True
 
+    @_private_time_print()
+    def record_listing(
+        self, kind: str, catalog: str | None, schema: str | None, names: tuple[str, ...]
+    ) -> None:
+        """Persist a complete interactive extraction without scheduling descendants."""
+        key = (
+            kind,
+            "" if kind == "catalog" else catalog or self.default_catalog or "",
+            schema or "",
+        )
+        with self._lock:
+            if self._stopping:
+                return
+            was_incomplete = bool(self.incomplete)
+        try:
+            self.ledger.observed(key, names, time())
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            if self.journal is not None:
+                self.journal.warn(exc)
+            self.on_error(exc)
+        with self._lock:
+            self._complete_scope(key, names)
+        self._publish(key, names, self._generation, persist=False)
+        self._notify_snapshot(was_incomplete=was_incomplete)
+
+    def _complete_scope(self, key: SnapshotKey, names: tuple[str, ...]) -> None:
+        removed = {
+            item
+            for item in self.incomplete | self._unpersisted_incomplete
+            if removed_by_parent(item, key, names)
+        }
+        self._certified_absence.discard(key)
+        self._certified_absence.update(removed)
+        self.incomplete.difference_update(removed | {key})
+        self._unpersisted_incomplete.difference_update(removed | {key})
+
+    @_private_time_print()
     def _consume_history(self) -> None:
         try:
             self._read_history()
@@ -305,6 +365,7 @@ class BackgroundMetadata:
                     if (
                         event["backend"] != self.backend
                         or (identity and identity != self.context.get("identity"))
+                        or event["historical"]
                     )
                     else event_usage(event, snapshots, self.context, self._resolve)
                 )
@@ -319,6 +380,9 @@ class BackgroundMetadata:
                     historical=bool(event["historical"]),
                 )
                 self._history_sequence = event["sequence"]
+                self._pending_scopes.update(scopes)
+                if objects and self.on_objects is not None:
+                    self.on_objects(objects)
                 if self.on_ddl and any(reason == "ddl" for reason in scopes.values()):
                     invalidations = dict(scopes)
                     for kind, catalog, schema, _name in objects:
@@ -359,6 +423,9 @@ class BackgroundMetadata:
                     self.on_error(exc)
 
     def _discover(self, generation: int) -> bool:
+        with self._lock:
+            if self._startup_gated:
+                return False
         self._check_identity()
         self._retry_unpersisted()
         if self.store is not None:
@@ -367,20 +434,17 @@ class BackgroundMetadata:
                 was_incomplete = bool(self.incomplete)
                 self.incomplete = self.ledger.incomplete() | self._unpersisted_incomplete
             self._notify_snapshot(was_incomplete=was_incomplete)
-        if self.backend in {"ch", "clickhouse"} and not self.context.get("database"):
-            namespace = self._resolve("", {})
-            if namespace is not None:
-                self.context["database"] = namespace[1]
         for kind, catalog, schema in tuple(self._deferred_incomplete):
             if self._scope_keys(kind, catalog, schema) is not None:
                 self._deferred_incomplete.discard((kind, catalog, schema))
                 self.note_incomplete(kind, catalog, schema)
         self._consume_history()
         self._seed()
-        ticket = self.ledger.claim(time())
+        ticket = self.ledger.claim(time(), keys=tuple(self._pending_scopes))
         if ticket is None:
             return False
         self._ticket = ticket
+        self._pending_scopes.discard(ticket.key)
         try:
             result = self._read_listing(ticket)
             raise_if_cancelled()
@@ -434,11 +498,7 @@ class BackgroundMetadata:
             finished = current and self.ledger.finish(ticket, names, time())
             was_incomplete = bool(self.incomplete)
             if finished:
-                self.incomplete = {
-                    key
-                    for key in self.incomplete
-                    if key != ticket.key and not removed_by_parent(key, ticket.key, names)
-                } | self._unpersisted_incomplete
+                self._complete_scope(ticket.key, names)
         if not current:
             self.ledger.failed(ticket, time(), cancelled=True)
         elif finished:
@@ -454,8 +514,9 @@ class BackgroundMetadata:
             self.ledger.close()
 
     def _run_worker(self) -> None:
+        delay: float | None = None
         while True:
-            self._wake.wait(5)
+            self._wake.wait(delay)
             with self._lock:
                 if self._stopping:
                     return
@@ -463,9 +524,12 @@ class BackgroundMetadata:
                 generation = self._generation
                 self._scope = SqlCancellationScope()
             try:
-                with activate_cancellation_scope(self._scope):
+                with activate_cancellation_scope(self._scope), _private_time_print():
                     while not self._stopping and self._discover(generation):
                         pass
+                delay = self.ledger.pending_delay(tuple(self._pending_scopes), time())
+                if delay is None:
+                    self._pending_scopes.clear()
             except AsyncSqlCancelled:
                 continue
             except Exception as exc:  # noqa: BLE001 -- report failed catalog discovery.
@@ -474,9 +538,9 @@ class BackgroundMetadata:
                     if self.store and isinstance(exc, (OSError, sqlite3.Error, ValueError)):
                         self.store = None
                         self.ledger = MetadataLedger(None)
-                        self._history_sequence = 0
 
 
+@_private_time_print()
 def persistent_discovery(  # noqa: PLR0913 -- provider, cache and journal dependencies.
     directory: Path,
     connection_key: str,

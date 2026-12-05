@@ -153,6 +153,9 @@ def event_usage(
                 ddl=obj in targets,
             )
             for key, reason in additions.items():
+                if key[0] in {"catalog", "schema"} and not reason and key in snapshots:
+                    # A known ancestor is not changed by selecting one table.
+                    continue
                 scopes[key] = reason or scopes.get(key, "")
     return scopes, objects
 

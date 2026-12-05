@@ -30,6 +30,7 @@ from analytics_toolkit.sql.dml.transfer.runtime.retry import (
 )
 from analytics_toolkit.sql.execution.backend_options import current_backend_operation
 
+from .dataframe_views import ordered_column_view
 from .load_sql_table import insert_table_batch
 from .owned_payload import inferred_load_metadata
 from .resource_ownership import scoped_creation_kwargs
@@ -308,7 +309,7 @@ def local_validation_view(
         for name in names
         if not requires_native_assignment(schema[name], backend)
     }
-    return df.loc[:, list(known)], known
+    return ordered_column_view(df, known), known
 
 
 def validated_local_profiles(
@@ -344,6 +345,16 @@ def convert_local_dataframe(
     converted, metadata = converter(
         frame, known, backend, destination_timezone=destination_timezone
     )
+    if converter is convert_dataframe_schema:
+        import pandas as pd  # noqa: PLC0415 -- construct the final mixed dataframe once.
+
+        columns = {
+            position: converted[name] if name in known else df[name]
+            for position, name in enumerate(df.columns)
+        }
+        result = pd.DataFrame(columns, index=df.index, copy=False)
+        result.columns = df.columns
+        return result, metadata
     result = df.copy(deep=False)
     for name in known:
         result[name] = converted[name]
@@ -535,7 +546,7 @@ def insert_checkpoint_rows(options: LoadOptions, state: LoadState, connection: A
     )
 
 
-def prepare_load_profiles(
+def prepare_load_profiles(  # noqa: PLR0913 -- optional streaming hook preserves the callback interface.
     options: LoadOptions,
     state: LoadState,
     connection: Any,
@@ -544,6 +555,8 @@ def prepare_load_profiles(
         Callable[..., dict[str, ColumnProfile]],
         Callable[..., tuple[pd.DataFrame, list[dict[str, Any]]]],
     ],
+    *,
+    converted_profile_validator: Callable[..., dict[str, ColumnProfile]] | None = None,
 ) -> tuple[str, ...]:
     """Certify local domains and defer only columns requiring actual native assignment."""
     require_assignment_identity(options, state)
@@ -571,34 +584,12 @@ def prepare_load_profiles(
     null_columns: tuple[str, ...] = ()
     profiles: dict[str, ColumnProfile] = {}
     if state.target_column_types is not None:
-        validate_dataframe_columns(df, state.target_column_types)
-        frame = (
-            convert_local_dataframe(
-                df,
-                options.table_schema,
-                options.connection_backend,
-                destination_timezone=zone,
-                converter=frame_converter,
-            )[0]
-            if options.table_schema is not None
-            else df
-        )
-        names = [
-            str(name)
-            for name in frame.columns
-            if str(name) not in explicit_unknown | requested_pending
-        ]
-        local_df, local_schema = local_validation_view(
-            frame.loc[:, names],
-            {name: state.target_column_types[name] for name in names},
-            options.connection_backend,
-        )
-        profiles = profile_validator(
-            local_df,
-            local_schema,
-            options.connection_backend,
-            allow_timestamp_precision_loss=False,
-            destination_timezone=zone,
+        profiles, local_schema = _existing_load_profiles(
+            options,
+            state,
+            df,
+            explicit_unknown | requested_pending,
+            (profile_validator, frame_converter, converted_profile_validator),
         )
         pending.update(
             _pending_profile_columns(profiles, local_schema, options, allow_precision_loss=False)
@@ -665,6 +656,53 @@ def prepare_load_profiles(
             "NativeAssignmentCertificate", state.native_assignment_checkpoint
         ).null_columns
     return null_columns
+
+
+def _existing_load_profiles(
+    options: LoadOptions,
+    state: LoadState,
+    df: pd.DataFrame,
+    excluded: set[str],
+    callbacks: tuple[Any, Any, Any],
+) -> tuple[dict[str, ColumnProfile], dict[str, str]]:
+    target = state.target_column_types or {}
+    validate_dataframe_columns(df, target)
+    profile_validator, frame_converter, converted_validator = callbacks
+    zone = options.destination_context.get("destination_timezone")
+    if options.table_schema is not None and converted_validator is not None:
+        profiles = converted_validator(
+            df,
+            options.table_schema,
+            target,
+            options.connection_backend,
+            exclude_columns=excluded,
+            destination_timezone=zone,
+        )
+        return profiles, {name: target[name] for name in profiles}
+    frame = (
+        convert_local_dataframe(
+            df,
+            options.table_schema,
+            options.connection_backend,
+            destination_timezone=zone,
+            converter=frame_converter,
+        )[0]
+        if options.table_schema is not None
+        else df
+    )
+    names = [str(name) for name in frame.columns if str(name) not in excluded]
+    local_df, local_schema = local_validation_view(
+        ordered_column_view(frame, names),
+        {name: target[name] for name in names},
+        options.connection_backend,
+    )
+    return profile_validator(
+        local_df,
+        local_schema,
+        options.connection_backend,
+        allow_timestamp_precision_loss=False,
+        destination_timezone=zone,
+    ), local_schema
 
 
 def _certify_timestamp_capabilities(

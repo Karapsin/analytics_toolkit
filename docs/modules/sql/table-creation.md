@@ -24,7 +24,14 @@ destructive step instead of returning guessed DROP SQL.
 ## Query-Based Creation
 
 Query-based creation reads the source query's native column metadata and maps it
-to the target backend. It can create an empty target table or create and insert
+to the target backend. When source and target have the same configured
+`db_key`, row payloads stay inside the database: type conversion and validation
+use native SQL rather than Python profiling. Self-reading replacements and
+value-dependent explicit schema conversions first populate an owned typed
+checkpoint in `transfer_staging_schema`. If this setting is missing, the
+operation fails before changing the target; there is no Python-row fallback.
+Metadata, row counts and acknowledgements may still be returned to Python.
+ It can create an empty target table or create and insert
 the query result. Cross-backend inserts use the staging and conversion machinery
 of [sql.transfer](functions/transfer.md). If Python
 already owns the rows, [sql.load_df](functions/load_df.md) is usually the

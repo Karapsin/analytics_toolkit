@@ -82,3 +82,9 @@ class _ObservedConnection:
 
     def command(self, *args: Any, **kwargs: Any) -> Any:
         return self._run("command", *args, **kwargs)
+
+    @contextmanager
+    def query_column_stream(self, statement: str, **kwargs: Any) -> Iterator[Any]:
+        stream = self._target.query_column_stream(statement, **kwargs)
+        with self._observer.submission(statement), stream as batches:
+            yield batches

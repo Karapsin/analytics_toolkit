@@ -3,7 +3,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal
-from typing import Any
+from itertools import islice
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import pandas as pd
@@ -14,6 +15,9 @@ from analytics_toolkit.sql.execution.retry_cleanup import cleanup_preserving_err
 
 from .float_parameters import normalize_float_parameters
 from .json_values import JsonArray, JsonDocument
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 DEFAULT_GP_INSERT_CHUNK_SIZE = 10_000
 
@@ -51,7 +55,7 @@ def normalize_insert_batch(adapter: Any, batch: pd.DataFrame) -> pd.DataFrame:
 
 def normalize_insert_rows(
     adapter: Any,
-    rows: Sequence[Sequence[Any]],
+    rows: Iterable[Sequence[Any]],
 ) -> list[tuple[Any, ...]]:
     del adapter
     return [tuple(_normalize_nullable_scalar(value) for value in row) for row in rows]
@@ -67,7 +71,7 @@ def insert_dataframe_batch(
     query_label: str | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> None:
-    rows = list(batch.itertuples(index=False, name=None))
+    rows = batch.itertuples(index=False, name=None)
     insert_rows(
         adapter,
         connection,
@@ -85,7 +89,7 @@ def insert_rows(
     connection: Any,
     table_name: str,
     columns: Sequence[str],
-    rows: Sequence[Sequence[Any]],
+    rows: Iterable[Sequence[Any]],
     *,
     gp_insert_chunk_size: int | None = None,
     query_label: str | None = None,
@@ -94,46 +98,52 @@ def insert_rows(
     on_page_success: Callable[[float, int], None] | None = None,
     target_column_types: dict[str, str] | None = None,
 ) -> None:
-    # JSON array identity must be resolved while exact array carriers still
-    # retain their topology; native parameter normalization renders them later.
-    row_tuples = normalize_json_columns(columns, rows, target_column_types)
-    row_tuples = normalize_insert_rows(adapter, row_tuples)
-    row_tuples = normalize_float_parameters(columns, row_tuples, target_column_types)
-    if not row_tuples:
+    row_iterator = iter(rows)
+    sentinel = object()
+    first = next(row_iterator, sentinel)
+    if first is sentinel:
         return
-
+    configured = page_size_getter() if page_size_getter is not None else gp_insert_chunk_size
+    page = [
+        cast("Sequence[Any]", first),
+        *islice(row_iterator, get_insert_chunk_size(configured) - 1),
+    ]
     sql = adapter.build_dataframe_batch_insert_sql(
         table_name,
         columns,
         row_count=1,
         query_label=query_label,
     )
-
     template = array_parameter_template(columns, target_column_types)
     with cursor_scope(connection) as cursor:
         try:
-            next_index = 0
-            while next_index < len(row_tuples):
-                remaining_rows = len(row_tuples) - next_index
-                configured_page_size = (
-                    page_size_getter() if page_size_getter is not None else gp_insert_chunk_size
-                )
-                page_size = min(
-                    get_insert_chunk_size(configured_page_size),
-                    remaining_rows,
-                )
-                row_chunk = row_tuples[next_index : next_index + page_size]
+            while page:
+                # Preserve JSON array identity before native parameter rendering.
+                row_chunk = normalize_json_columns(columns, page, target_column_types)
+                row_chunk = normalize_insert_rows(adapter, row_chunk)
+                row_chunk = normalize_float_parameters(columns, row_chunk, target_column_types)
                 started_at = time.perf_counter()
                 if template is None:
-                    execute_values(cursor, sql, row_chunk, page_size=page_size)
+                    execute_values(cursor, sql, row_chunk, page_size=len(row_chunk))
                 else:
-                    execute_values(cursor, sql, row_chunk, page_size=page_size, template=template)
+                    execute_values(
+                        cursor, sql, row_chunk, page_size=len(row_chunk), template=template
+                    )
                 duration_seconds = time.perf_counter() - started_at
                 if on_progress is not None:
                     on_progress(len(row_chunk))
                 if on_page_success is not None:
                     on_page_success(duration_seconds, len(row_chunk))
-                next_index += page_size
+                first = next(row_iterator, sentinel)
+                if first is sentinel:
+                    break
+                configured = (
+                    page_size_getter() if page_size_getter is not None else gp_insert_chunk_size
+                )
+                page = [
+                    cast("Sequence[Any]", first),
+                    *islice(row_iterator, get_insert_chunk_size(configured) - 1),
+                ]
             connection.commit()
         except Exception as exc:
             cleanup_preserving_error(connection.rollback, error=exc, phase="rollback_insert")

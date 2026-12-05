@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from struct import pack
+from types import GeneratorType
 
 import pytest
 
@@ -37,3 +38,50 @@ def test_native_binary_string_insert_encodes_nested_unicode_under_selected_bytes
     assert store.wire_columns == [("payload", "String", b"\x01\xff"), ("labels", native, wire)]
     assert rows == original
     assert endpoint.insert_attempts == 1
+
+
+def test_native_wire_endpoint_consumes_generator_in_driver_sized_blocks(monkeypatch):
+    store, endpoint = native_string_target(monkeypatch, {"payload": "String", "labels": "String"})
+    store.rows.clear()
+    endpoint.raw.client_settings["insert_block_size"] = 2
+    rows = [("a", "Ω"), ("b", "λ"), ("c", "π")]
+    original = deepcopy(rows)
+    consumed = 0
+    published = []
+    execute = endpoint.execute
+    insert = store.insert
+
+    def observed_execute(statement, data=None, **kwargs):
+        if data is None:
+            return execute(statement, data, **kwargs)
+        assert isinstance(data, GeneratorType)
+
+        def observed_rows():
+            nonlocal consumed
+            for row in data:
+                consumed += 1
+                yield row
+
+        return execute(statement, observed_rows(), **kwargs)
+
+    def observed_insert(names, block):
+        published.append((len(block), consumed))
+        return insert(names, block)
+
+    monkeypatch.setattr(endpoint.raw, "execute", observed_execute)
+    monkeypatch.setattr(store, "insert", observed_insert)
+
+    assert (
+        endpoint.client.insert("sandbox.events", rows, ["payload", "labels"], ["String", "String"])
+        == 3
+    )
+
+    assert published == [(2, 2), (1, 3)]
+    assert store.wire_columns == [
+        ("payload", "String", b"\x01a\x01b"),
+        ("labels", "String", b"\x02\xce\xa9\x02\xce\xbb"),
+        ("payload", "String", b"\x01c"),
+        ("labels", "String", b"\x02\xcf\x80"),
+    ]
+    assert store.bound_rows == rows
+    assert rows == original

@@ -5,6 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.core.prepared_frames import (
+    payload_is_prepared,
+    remember_prepared_payload,
+)
+
+from .dataframe_views import ordered_column_view
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,7 +24,22 @@ def prepare_json_dataframe(
     df: pd.DataFrame, schema: Mapping[str, str] | None, backend: str
 ) -> pd.DataFrame | None:
     """Freeze custom serializers once; already prepared documents are idempotent."""
-    return get_backend_adapter(backend).prepare_dataframe_payload(df, schema)
+    adapter = get_backend_adapter(backend)
+    key = (
+        backend,
+        tuple(
+            sorted(
+                (str(name), adapter.canonical_native_type(native))
+                for name, native in (schema or {}).items()
+            )
+        ),
+    )
+    if payload_is_prepared(df, key):
+        return df
+    prepared = adapter.prepare_dataframe_payload(df, schema)
+    if prepared is not None:
+        remember_prepared_payload(prepared, key)
+    return prepared
 
 
 def prepare_initial_json_dataframe(
@@ -50,7 +71,7 @@ def convert_prepared_load_dataframe(
     prepared = state.prepared_json_dataframe
     frame = prepared if prepared is not None else df
     input_df = (
-        frame.loc[:, list(state.target_column_types or {})]
+        ordered_column_view(frame, state.target_column_types or {})
         if options.write_mode == "upsert" and state.original_target_exists
         else frame
     )

@@ -14,6 +14,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
+
 from .errors import SqlExplorerConfigurationError
 from .file_commands import NewFileScreen
 from .widgets import ConfirmMutationScreen, FileNavigationScreen
@@ -283,11 +285,18 @@ class SqlExplorerExportCommandsMixin:
     ) -> None:
         app = cast("SqlExplorerApp", self)
         try:
-            dataframe = session.export_dataframe()
-            if output_format == "excel":
-                dataframe.to_excel(path, index=False)
+            file_export = getattr(session, "export_to_file", None)
+            if callable(file_export):
+                file_export(path, output_format=output_format)
             else:
-                dataframe.to_csv(path, index=False)
+                dataframe = session.export_dataframe()
+                if output_format == "excel":
+                    dataframe.to_excel(path, index=False)
+                else:
+                    dataframe.to_csv(path, index=False)
+        except AsyncSqlCancelled:
+            error = SqlExplorerConfigurationError("Export cancelled.")
+            app.call_from_thread(self._finish_export_error, error, tab_id)
         except Exception as exc:  # noqa: BLE001 -- worker failures are rendered in the TUI.
             app.call_from_thread(self._finish_export_error, exc, tab_id)
         else:

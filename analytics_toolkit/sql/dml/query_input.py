@@ -9,10 +9,23 @@ from typing import TYPE_CHECKING, Any, cast
 
 from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.ch.native_dynamic_metadata import pending_dynamic_columns
+from analytics_toolkit.sql.backends.ch.native_json_metadata import pending_json_columns
+from analytics_toolkit.sql.backends.ch.native_json_replay_scope import replay_json_columns
+from analytics_toolkit.sql.backends.ch.native_text_formats import (
+    require_native_numeric_source_formats,
+)
+from analytics_toolkit.sql.backends.ch.native_text_scope import (
+    text_conversion_paths,
+    text_source_context,
+)
+from analytics_toolkit.sql.backends.native_copy_pending import require_supported_native_text_copy
+from analytics_toolkit.sql.backends.native_text_context import bind_native_text_context
 from analytics_toolkit.sql.backends.native_values import supports_native_assignment
 from analytics_toolkit.sql.backends.query_source_binding import query_may_read_target
 from analytics_toolkit.sql.connection.config import get_connection_config
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.ddl.schema import normalize_table_schema
 from analytics_toolkit.sql.dml.ddl_options import (
     resolve_cluster_routed_source_staging_ch_policy,
     resolve_operation_ddl,
@@ -32,6 +45,13 @@ from analytics_toolkit.sql.dml.query_native_assignment import (
     query_assignment_recoverable,
     replay_query_assignment,
     requires_query_assignment,
+)
+from analytics_toolkit.sql.dml.query_native_checkpoint import (
+    close_native_checkpoint,
+    describe_native_checkpoint,
+    prepare_native_checkpoint,
+    replay_native_checkpoint,
+    require_native_checkpoint,
 )
 from analytics_toolkit.sql.dml.query_replay import replay_query_batches
 from analytics_toolkit.sql.dml.table.table_validation import validate_key_columns_in_columns
@@ -80,6 +100,7 @@ class QueryInputRequest:
     target_alias: str | None = None
     target_backend: str | None = None
     source_values_in_python: bool = True
+    legacy_force_freeze: bool | None = None
 
 
 @dataclass
@@ -93,6 +114,8 @@ class PreparedQueryInput:
     publication_succeeded: bool = False
 
     def describe(self, metadata: SqlOperationMetadata) -> None:
+        if describe_native_checkpoint(self, metadata):
+            return
         if not self.frozen:
             describe_query_client_validation(self, metadata)
             return
@@ -112,6 +135,193 @@ class PreparedQueryInput:
         describe_query_client_validation(self, metadata)
 
 
+def _prepare_native_query_input(
+    prepared: PreparedQueryInput,
+    request: QueryInputRequest,
+    source_schema: list[Any],
+    connection_ref: dict[str, Any],
+    target_connection_ref: dict[str, Any],
+) -> None:
+    from analytics_toolkit.sql.core.type_resolution import (  # noqa: PLC0415 -- selected-backend or cycle-safe import.
+        requires_adaptive_resolution,
+    )
+
+    options = prepared.options
+    resolution = options.input_resolution
+    source_types = {column.name: column.native_type for column in source_schema}
+    if any(not isinstance(native, str) or not native.strip() for native in source_types.values()):
+        message = "Native query creation requires complete source type metadata."
+        raise InvalidSqlInputError(message)
+    adaptive = requires_adaptive_resolution(
+        source_schema, options.to_db_backend, request.backend, prepared.schema
+    )
+    legacy_freeze = (
+        request.force_freeze if request.legacy_force_freeze is None else request.legacy_force_freeze
+    )
+    contextual_profile = get_backend_adapter(options.to_db_backend).requires_query_timezone_profile(
+        request.backend, prepared.schema
+    )
+    decoded_replay = bool(legacy_freeze or adaptive or contextual_profile)
+    resolution["native_decoded_replay"] = decoded_replay
+    text_context = bind_native_text_context(
+        resolution,
+        get_connection_config(request.alias),
+        connection_ref["connection"],
+        prepared.schema,
+        source_types=source_types,
+        source_query=request.query,
+    )
+    if options.to_db_backend == "ch":
+        resolution["native_text_scopes"] = tuple(
+            path
+            for name, native in prepared.schema.items()
+            for path in text_conversion_paths(
+                source_types[name], native, (name,), text_source_context(name, text_context)
+            )
+        )
+        for name, native in source_types.items():
+            require_native_numeric_source_formats(name, native, text_context)
+    dynamic_columns = (
+        pending_dynamic_columns(
+            get_backend_adapter(options.to_db_backend),
+            source_types,
+            prepared.schema,
+            text_context,
+        )
+        if decoded_replay
+        else set()
+    )
+    resolution["native_dynamic_columns"] = dynamic_columns
+    json_columns = (
+        pending_json_columns(
+            get_backend_adapter(options.to_db_backend), source_types, prepared.schema, text_context
+        )
+        if decoded_replay
+        else set()
+    )
+    replay_columns = (
+        replay_json_columns(source_types, prepared.schema, text_context)
+        if decoded_replay and options.to_db_backend == "ch"
+        else set()
+    )
+    resolution["native_json_replay_columns"] = replay_columns
+    json_columns |= replay_columns
+    resolution["native_json_columns"] = json_columns
+    deferred_columns = dynamic_columns | json_columns
+    require_supported_native_text_copy(
+        get_backend_adapter(options.to_db_backend),
+        source_types,
+        {name: native for name, native in prepared.schema.items() if name not in deferred_columns},
+        context=text_context,
+    )
+    freeze_destination_timezone(
+        resolution,
+        options.to_db_backend,
+        target_connection_ref["connection"],
+        prepared.schema,
+    )
+    prepared.state.stage_column_types = prepared.schema
+    resolution.update(source_schema=source_schema, query_python_consumer=False)
+    prepared.frozen = (
+        decoded_replay
+        or request.force_freeze
+        or _requires_native_storage_checkpoint(prepared, target_connection_ref["connection"])
+    )
+    if prepared.frozen:
+        prepare_native_checkpoint(prepared, target_connection_ref)
+
+
+def _requires_native_storage_checkpoint(prepared: PreparedQueryInput, connection: Any) -> bool:
+    if prepared.options.to_db_backend != "trino":
+        return False
+    from analytics_toolkit.sql.backends.trino.native_timestamp_storage import (  # noqa: PLC0415 -- selected backend storage metadata.
+        native_timestamp_storage_unrestricted,
+    )
+
+    options = prepared.options
+    cache = options.input_resolution.setdefault("native_timestamp_storage", {}).setdefault(
+        "regular", {}
+    )
+    return not native_timestamp_storage_unrestricted(
+        connection,
+        prepared.schema,
+        table=options.target_table,
+        cache=cache,
+        properties=options.regular_ddl_properties,
+    )
+
+
+def direct_native_query_sql(prepared: PreparedQueryInput) -> str:
+    """Apply ClickHouse source carrier semantics without materializing rows."""
+    options = prepared.options
+    if options.to_db_backend != "ch" or not options.input_resolution.get(
+        "native_decoded_replay", False
+    ):
+        return options.source_sql
+    from analytics_toolkit.sql.backends.native_copy_validation import (  # noqa: PLC0415 -- native fast-path projection.
+        native_copy_query,
+    )
+    from analytics_toolkit.sql.backends.native_text_context import (  # noqa: PLC0415 -- native metadata context composition.
+        resolved_native_text_context,
+    )
+
+    source_types = {
+        item.name: item.native_type for item in options.input_resolution["source_schema"]
+    }
+    return native_copy_query(
+        get_backend_adapter(options.to_db_backend),
+        f"({options.source_sql}) AS native_source",
+        source_types,
+        prepared.schema,
+        context=resolved_native_text_context(options.input_resolution),
+    )
+
+
+def _reuse_prepared_query_input(
+    prepared: PreparedQueryInput,
+    connection_ref: dict[str, Any],
+    target_connection_ref: dict[str, Any],
+    cache: dict[str, Any],
+) -> PreparedQueryInput:
+    require_frozen_configuration(prepared.options)
+    if prepared.options.input_resolution.get("native_checkpoint") is not None:
+        require_native_checkpoint(prepared, target_connection_ref)
+        return prepared
+    if prepared.options.input_resolution.get("query_python_consumer") is False and (
+        _requires_native_storage_checkpoint(prepared, target_connection_ref["connection"])
+    ):
+        message = "Trino timestamp storage no longer permits direct native replay."
+        raise InvalidSqlInputError(message)
+    freeze_destination_timezone(
+        prepared.options.input_resolution,
+        prepared.options.to_db_backend,
+        (target_connection_ref)["connection"],
+        prepared.schema,
+    )
+    resolution = prepared.options.input_resolution
+    if "native_text_context" in resolution:
+        bind_native_text_context(
+            resolution,
+            get_connection_config(prepared.options.from_db_key),
+            connection_ref["connection"],
+            prepared.schema,
+            source_types={item.name: item.native_type for item in resolution["source_schema"]},
+            source_query=prepared.options.source_sql,
+        )
+    if requires_query_assignment(prepared.schema, prepared.options.to_db_backend) or any(
+        item.native_assignment_required
+        for item in prepared.options.input_resolution.get("resolutions", ())
+    ):
+        _prepare_assignment(prepared, connection_ref, target_connection_ref, cache)
+    validate_query_client_input(
+        prepared,
+        target_connection_ref,
+        python_consumer=prepared.frozen
+        or prepared.options.input_resolution.get("query_python_consumer", False),
+    )
+    return prepared
+
+
 def prepare_query_input(
     request: QueryInputRequest,
     connection_ref: dict[str, Any],
@@ -121,27 +331,12 @@ def prepare_query_input(
 ) -> PreparedQueryInput:
     prepared = cache.get("prepared_query_input")
     if prepared is not None:
-        require_frozen_configuration(prepared.options)
-        freeze_destination_timezone(
-            prepared.options.input_resolution,
-            prepared.options.to_db_backend,
-            (target_connection_ref or connection_ref)["connection"],
-            prepared.schema,
-        )
-        if requires_query_assignment(prepared.schema, prepared.options.to_db_backend) or any(
-            item.native_assignment_required
-            for item in prepared.options.input_resolution.get("resolutions", ())
-        ):
-            _prepare_assignment(
-                prepared, connection_ref, target_connection_ref or connection_ref, cache
-            )
-        validate_query_client_input(
+        return _reuse_prepared_query_input(
             prepared,
+            connection_ref,
             target_connection_ref or connection_ref,
-            python_consumer=prepared.frozen
-            or prepared.options.input_resolution.get("query_python_consumer", False),
+            cache,
         )
-        return cast("PreparedQueryInput", prepared)
     config = get_connection_config(request.alias)
     target_alias = request.target_alias or request.alias
     target_backend = request.target_backend or request.backend
@@ -162,8 +357,12 @@ def prepare_query_input(
     if not columns or len(columns) != len(set(columns)):
         message = "Query creation requires inspectable, uniquely named source columns."
         raise InvalidSqlInputError(message)
-    target_types = request.schema or map_source_schema_to_target(
-        source_schema, target_backend, source_backend=request.backend
+    target_types = (
+        cast("dict[str, str]", normalize_table_schema(request.schema, columns=columns))
+        if request.schema is not None
+        else map_source_schema_to_target(
+            source_schema, target_backend, source_backend=request.backend
+        )
     )
     pending_native = requires_query_assignment(target_types, target_backend)
     allow_native = any(
@@ -172,13 +371,27 @@ def prepare_query_input(
     native_sql_copy = get_backend_adapter(
         target_backend
     ).should_insert_create_table_from_sql_directly(
-        source_backend=request.backend, source_key=request.alias, target_key=target_alias
+        source_backend=request.backend,
+        source_key=config.connection_key,
+        target_key=target_config.connection_key,
     )
     python_source = request.source_values_in_python and not native_sql_copy
     resolution["query_python_consumer"] = python_source
     target_ddl = (
-        resolve_operation_ddl(target_config)
-        if allow_native
+        resolve_operation_ddl(
+            target_config,
+            ch_engine=None,
+            ch_cluster=None,
+            ch_sharding_key=None,
+            ch_distributed_table=None,
+            ch_only_shard=False,
+            ch_distributed_engine_template=None,
+            ch_distributed_cluster=None,
+            ch_shard_on_cluster=None,
+            ch_distributed_on_cluster=None,
+        )
+        if native_sql_copy
+        or allow_native
         or getattr(get_backend_adapter(target_backend), "query_input_requires_ddl", False)
         else None
     )
@@ -218,7 +431,22 @@ def prepare_query_input(
         source_column_types={column.name: column.native_type for column in source_schema},
         internal_columns=resolve_internal_columns(columns, target_backend),
     )
+    if native_sql_copy and not pending_native:
+        prepared = PreparedQueryInput(options, state, target_types, columns, frozen=False)
+        _prepare_native_query_input(
+            prepared,
+            request,
+            source_schema,
+            connection_ref,
+            target_connection_ref or connection_ref,
+        )
+        if prepared.frozen:
+            cache["prepared_query_input"] = prepared
+        return prepared
     if pending_native and not request.source_values_in_python:
+        if not options.transfer_staging_schema:
+            message = "Native same-db_key validation requires transfer_staging_schema."
+            raise InvalidSqlInputError(message)
         freeze_destination_timezone(
             resolution,
             target_backend,
@@ -321,7 +549,9 @@ def prepare_generic_query_input(
             options.source_sql,
             options.table_schema,
             options.query_label,
-            force_freeze=overlap,
+            force_freeze=overlap
+            or (options.source_key == options.target_key and bool(options.setup_sqls)),
+            legacy_force_freeze=overlap,
             target_alias=options.target_key,
             target_backend=options.target_backend,
             source_values_in_python=not get_backend_adapter(
@@ -362,6 +592,14 @@ def replay_query_input(
 ) -> int:
     options = prepared.options
     total = 0
+    if options.input_resolution.get("native_checkpoint") is not None:
+        total = replay_native_checkpoint(prepared, connection_ref)
+        prepared.describe(metadata)
+        metadata.inserted_rows = metadata.affected_rows = total
+        metadata.data_write_replay_possible = options.retry_cnt > 1
+        prepared.publication_succeeded = True
+        clear_data_replay_retention()
+        return total
     validate_query_client_input(prepared, connection_ref, python_consumer=True, created_target=True)
     if requires_query_assignment(prepared.schema, options.to_db_backend) or any(
         getattr(resolution, "native_assignment_required", False)
@@ -456,6 +694,7 @@ def close_query_input(cache: dict[str, Any]) -> None:
             phase="recovery",
         )
     try:
+        close_native_checkpoint(options, retain_checkpoint=bool(cache.get("retain_checkpoint")))
         close_query_assignment(options, retain_checkpoint=bool(cache.get("retain_checkpoint")))
     finally:
         close_frozen_input(options)

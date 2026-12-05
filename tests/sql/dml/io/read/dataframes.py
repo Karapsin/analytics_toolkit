@@ -15,6 +15,7 @@ from analytics_toolkit.sql.dml.io.dataframes import (
 from trino.types import NamedRowTuple
 
 from tests.sql._support.fakes import FakeDbapiConnection
+from tests.sql._support.read_columns import column_stream
 
 execute_read_module = importlib.import_module("analytics_toolkit.sql.dml.io.execute_read")
 read_sql_module = importlib.import_module("analytics_toolkit.sql.dml.io.read_sql")
@@ -167,6 +168,9 @@ def test_clickhouse_read_dataframe_uses_raw_columns(
     queries: list[tuple[str, bool]] = []
 
     class Client:
+        def query_column_stream(self, sql: str) -> Any:
+            return column_stream(self.query(sql, column_oriented=True))
+
         def query(self, sql: str, *, column_oriented: bool) -> SimpleNamespace:
             queries.append((sql, column_oriented))
             return SimpleNamespace(

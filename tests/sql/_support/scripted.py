@@ -45,7 +45,8 @@ class ScriptedConnection(FakeDbapiConnection):
         self.dialect = dialect
         self.cursors: list[ScriptedCursor] = []
 
-    def cursor(self) -> ScriptedCursor:
+    def cursor(self, *args: Any, **kwargs: Any) -> ScriptedCursor:
+        del args, kwargs
         cursor = ScriptedCursor(self)
         self.cursors.append(cursor)
         return cursor

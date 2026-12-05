@@ -58,7 +58,7 @@ class SourceConnection(Connection):
         self.callbacks = {}
         self.decoded = []
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         cursor = SourceCursor(self)
         self.cursors.append(cursor)
         return cursor

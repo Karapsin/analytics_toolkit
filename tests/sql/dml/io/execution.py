@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from tests.sql._support.assertions import assert_sql_calls
 from tests.sql._support.cross_area import (
     FakeClickHouseClient,
@@ -11,6 +13,7 @@ from tests.sql._support.cross_area import (
     read_sql_module,
     sql_module,
 )
+from tests.sql._support.read_columns import column_stream
 
 
 def test_execute_dry_run_public_timing_uses_optional_time_print_kwargs(
@@ -108,6 +111,7 @@ def test_read_sql_with_metadata_delegates_to_shared_implementation(
             "to_excel": None,
             "to_csv": "metadata.csv",
             "row_limit": None,
+            "export_only": False,
         }
     ]
 
@@ -197,7 +201,19 @@ def test_execute_sql_progress_false_suppresses_statement_bar(
         def __iter__(self):
             return iter(self.values)
 
-    client = FakeClickHouseClient()
+    class StreamClickHouseClient(FakeClickHouseClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_queries: list[str] = []
+
+        def query_column_stream(self, query: str):
+            self.stream_queries.append(query)
+            value = {"select 1": 1, "select 2": 2}[query]
+            return column_stream(
+                SimpleNamespace(column_names=("value",), result_columns=([value],), row_count=1)
+            )
+
+    client = StreamClickHouseClient()
     monkeypatch.setattr(execute_sql_module, "tqdm", FakeTqdm)
     monkeypatch.setattr(
         execute_sql_module,
@@ -215,7 +231,8 @@ def test_execute_sql_progress_false_suppresses_statement_bar(
 
     output = capsys.readouterr().out
     assert progress_bars == []
-    assert client.commands == ["select 1", "select 2"]
+    assert client.stream_queries == ["select 1", "select 2"]
+    assert client.commands == []
     assert "Finished SQL statement:\nselect 1; select 2" in output
 
 

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
+from .prepared_frames import inherit_prepared_payload
+
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection, Sequence
 
 
 class FrameSnapshotError(ValueError):
@@ -38,14 +41,32 @@ def freeze_dataframe_values(
     deliberately uses positional object columns to preserve its exact scalars.
     Exempted cells retain their original objects without invoking copy protocols.
     """
+    result = _freeze_dataframe_values(frame, opaque_columns=opaque_columns)
+    inherit_prepared_payload(frame, result)
+    return result
+
+
+def _freeze_dataframe_values(
+    frame: pd.DataFrame,
+    *,
+    opaque_columns: Collection[Any] = (),
+    conversions: Sequence[Callable[[Any], Any]] | None = None,
+) -> pd.DataFrame:
+    if conversions is not None and len(conversions) != len(frame.columns):
+        message = "Inferred dataframe columns differ from the certified conversion plan."
+        raise ValueError(message)
     opaque = set(opaque_columns)
     index = frame.index.copy(deep=True)
     columns = {}
     for position, name in enumerate(frame.columns):
         values = frame.iloc[:, position]
-        copied = list(values) if name in opaque else [_freeze_cell(value) for value in values]
-        columns[position] = pd.Series(copied, index=index, dtype=object)
-    result = pd.DataFrame(columns, index=index)
+        copied: np.ndarray[Any, np.dtype[np.object_]] = np.empty(len(frame), dtype=object)
+        convert = conversions[position] if conversions is not None else None
+        for row, value in enumerate(values):
+            converted = convert(value) if convert is not None else value
+            copied[row] = converted if name in opaque else _freeze_cell(converted)
+        columns[position] = pd.Series(copied, index=index, dtype=object, copy=False)
+    result = pd.DataFrame(columns, index=index, copy=False)
     result.columns = frame.columns.copy(deep=True)
     return result
 

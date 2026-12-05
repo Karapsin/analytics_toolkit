@@ -103,16 +103,42 @@ def test_state_lost_during_final_drain_blocks_export(
     app = FakeCaptureApp(lambda _attempt: None)
     monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
     monkeypatch.setattr(capture, "_scene_ready", lambda _app: app.pauses == 1)
-    monkeypatch.setattr(
-        capture, "_write_evidence", lambda *_args: pytest.fail("unready validation")
-    )
+
+    def diagnostic_geometry(_app: object, _scene: str, fresh: Path, _manifest: Path) -> None:
+        assert fresh != evidence
+        fresh.write_text('{"ok": false, "assertions": {"state": false}}', encoding="utf-8")
+
+    monkeypatch.setattr(capture, "_write_evidence", diagnostic_geometry)
+    monkeypatch.setattr(capture, "_capture_frame", lambda *_args: pytest.fail("unready frame"))
     monkeypatch.setattr(capture, "_write_png", lambda *_args: pytest.fail("unready export"))
-    with pytest.raises(RuntimeError, match="not ready"):
+    with pytest.raises(RuntimeError, match="timed out"):
         asyncio.run(
             capture.capture_scene("save-changes", evidence, tmp_path / "manifest", tmp_path / "png")
         )
-    assert app.pauses == 2
+    assert app.pauses == 101
     assert not evidence.exists()
+
+
+def test_transient_readiness_loss_during_drain_waits_for_the_settled_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    evidence = tmp_path / "geometry.json"
+    evidence.write_text('{"ok": true}', encoding="utf-8")
+    app = FakeCaptureApp(lambda _attempt: None)
+    exported = []
+    monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
+    monkeypatch.setattr(capture, "_scene_ready", lambda _app: app.pauses != 2)
+
+    def export(*_args: object) -> None:
+        assert app.pauses == 4
+        assert capture._scene_ready(app)
+        exported.append(True)
+
+    monkeypatch.setattr(capture, "_capture_frame", export)
+    asyncio.run(
+        capture.capture_scene("editor-ready", evidence, tmp_path / "manifest", tmp_path / "png")
+    )
+    assert exported == [True]
 
 
 def test_bounded_wait_accepts_settled_geometry_and_exports_once(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from analytics_toolkit.sql.backends.key_frames import converted_key_column, owned_key_frame
 from analytics_toolkit.sql.core.exact_values import is_null, unwrap_enum
 
 from .type_identity import canonical_builtin_type
@@ -100,14 +102,6 @@ def key_validation_frames(
     """Compare native INET and clock keys in owned views, preserving bound values."""
     if not key_columns:
         return
-    import pandas as pd  # noqa: PLC0415 -- typed validation-only object series.
-
-    from .temporal_values import (  # noqa: PLC0415 -- reuse exact native clock conversion.
-        _temporal_type,
-        _time_parts,
-        convert_clock_interval_value,
-    )
-
     seen: set[tuple[tuple[str, str], ...]] = set()
     for schema in schemas:
         types = schema or {}
@@ -118,32 +112,40 @@ def key_validation_frames(
         if not columns or signature in seen:
             continue
         seen.add(signature)
-        validation = df.loc[:, list(key_columns)].copy()
-        for name in key_columns:
-            identities: list[Any]
-            if name in columns:
-                identities = [
-                    network_value_identity(unwrap_enum(value), types[name]) for value in df[name]
-                ]
-            else:
-                clock = _temporal_type(types.get(name, ""))
-                if clock is None or clock.family != "time":
-                    continue
-                identities = [
-                    convert_clock_interval_value(value, types[name]) for value in df[name]
-                ]
-                if (
-                    clock.with_timezone
-                    and len({_time_parts(value)[1] is not None for value in identities}) > 1
-                ):
-                    message = (
-                        "Mixed naive and offset-aware Greenplum TIMETZ key values "
-                        "cannot be certified. "
-                        "Supply an explicit offset for every TIMETZ key value."
-                    )
-                    raise ValueError(message)
-            validation[name] = pd.Series(identities, index=df.index, dtype=object)
-        yield validation
+        yield owned_key_frame(
+            df,
+            key_columns,
+            partial(_prepare_key_column, types=types, network_columns=columns),
+        )
+
+
+def _prepare_key_column(
+    name: str, values: pd.Series, *, types: Mapping[str, str], network_columns: Sequence[str]
+) -> pd.Series:
+    from .temporal_values import (  # noqa: PLC0415 -- reuse exact native clock conversion.
+        _temporal_type,
+        _time_parts,
+        convert_clock_interval_value,
+    )
+
+    if name in network_columns:
+        return converted_key_column(
+            values, lambda value: network_value_identity(unwrap_enum(value), types[name])
+        )
+    clock = _temporal_type(types.get(name, ""))
+    if clock is None or clock.family != "time":
+        return values.copy(deep=True)
+    identities = converted_key_column(
+        values, lambda value: convert_clock_interval_value(value, types[name])
+    )
+    if clock.with_timezone and len({_time_parts(value)[1] is not None for value in identities}) > 1:
+        message = (
+            "Mixed naive and offset-aware Greenplum TIMETZ key values "
+            "cannot be certified. "
+            "Supply an explicit offset for every TIMETZ key value."
+        )
+        raise ValueError(message)
+    return identities
 
 
 def _decimal(value: str, maximum: int, *, leading_zeroes: bool = True) -> int:

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.metadata import column_names
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,4 +24,10 @@ def offline_metadata_reads(monkeypatch: pytest.MonkeyPatch) -> Callable[..., pd.
         return pd.DataFrame()
 
     monkeypatch.setattr(sql, "read", read)
+
+    def connect(_db_key: str) -> None:
+        message = "Explorer direct column probes require an explicit fake connection"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(column_names, "get_sql_connection", connect)
     return read

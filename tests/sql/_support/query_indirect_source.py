@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 
 import pandas as pd
+from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.backends.ch.outage_client import OutageClient
@@ -63,10 +66,27 @@ class IndirectChConnection(LifecycleConnection):
 
         yield blocks()
 
+    def _select(self, select):
+        result = super()._select(select)
+        source = select.args.get("from_") if isinstance(select, exp.Select) else None
+        if (
+            source is not None
+            and isinstance(source.this, exp.Table)
+            and source.this.name == "events_alias"
+        ):
+            self.state.native_server_snapshots.append(deepcopy(result.result_rows))
+            self.state.source_events.append("input_complete")
+        return result
+
     def command(self, statement, settings=None):
         body = strip_query_label(statement)
         if body.startswith(("DROP TABLE", "CREATE TABLE")):
-            self.state.source_events.append("mutation")
+            tree = parse_one(body, read=ClickHouseDialect)
+            targets = tree.args.get("tables") or [tree.this]
+            for item in targets:
+                target = item.this if isinstance(item, exp.Schema) else item
+                if target is not None and target.name in {"events", "events_shard"}:
+                    self.state.source_events.append("mutation")
         return super().command(statement, settings=settings)
 
     def insert(self, table, data, column_names, **kwargs):
@@ -79,6 +99,12 @@ class IndirectChConnection(LifecycleConnection):
 
 def indirect_ch_pair(monkeypatch, write_sql_connections):
     state = install_drop_scope(monkeypatch, write_sql_connections, driver="native")
+    path = Path(".connections")
+    configurations = json.loads(path.read_text())
+    configurations["ch"]["transfer_staging_schema"] = "analytics"
+    path.write_text(json.dumps(configurations))
+    set_connections_path(path)
+    state.native_server_snapshots = []
     state.source_scans = []
     state.source_events = []
     state.native_wire = []
@@ -120,6 +146,56 @@ def indirect_ch_pair(monkeypatch, write_sql_connections):
 
 
 class IndirectTrinoCursor(ReplayTrinoCursor):
+    def _metadata_select(self, tree, statement, values):
+        table = tree.find(exp.Table)
+        if not isinstance(tree, exp.Select) or table is None or table.db != "information_schema":
+            return False
+        database = self.connection.database
+        if table.name == "views":
+            DriverParameterCursor.execute(self, statement, values)
+            record = {
+                "table_catalog": "iceberg",
+                "table_schema": "sandbox",
+                "table_name": "events_view",
+                "view_definition": database.view_definition,
+            }
+            self.rows = [tuple(record[item.alias_or_name] for item in tree.expressions)]
+            self.description = [
+                (item.alias_or_name, "VARCHAR", None, None, None, None, None)
+                for item in tree.expressions
+            ]
+            database.view_metadata.append(statement)
+            return True
+        if table.name == "tables":
+            DriverParameterCursor.execute(self, statement, values)
+            requested = next(
+                item.expression.this
+                for item in tree.find_all(exp.EQ)
+                if item.this.name == "table_name"
+            )
+            found = database.exists if requested == "events" else requested in database.stages
+            self.rows = [(1,)] if found else []
+            self.description = None
+            return True
+        return False
+
+    def _stage_ddl(self, tree, relation_name, statement, values):
+        database = self.connection.database
+        DriverParameterCursor.execute(self, statement, values)
+        if isinstance(tree, exp.Create):
+            assert relation_name not in database.stages
+            database.stages[relation_name] = []
+            database.events.append("create_stage")
+        elif relation_name == "events":
+            database.rows = []
+            database.exists = False
+            database.events.append("drop")
+        else:
+            database.stages.pop(relation_name, None)
+            database.events.append("drop_stage")
+        self.rows = []
+        self.description = None
+
     def execute(self, statement, values=None):
         body = strip_query_label(statement)
         database = self.connection.database
@@ -136,35 +212,44 @@ class IndirectTrinoCursor(ReplayTrinoCursor):
             return self
         tree = parse_one(body, read="trino")
         table = tree.find(exp.Table)
-        if (
-            isinstance(tree, exp.Select)
-            and table is not None
-            and table.db == "information_schema"
-            and table.name == "views"
+        if self._metadata_select(tree, statement, values):
+            return self
+        relation_name = table.name if table is not None else None
+        if isinstance(tree, exp.Drop) or (
+            isinstance(tree, exp.Create) and relation_name != "events"
         ):
+            self._stage_ddl(tree, relation_name, statement, values)
+            return self
+        if isinstance(tree, exp.Select) and tree.find(exp.Count) is not None:
             DriverParameterCursor.execute(self, statement, values)
-            record = {
-                "table_catalog": "iceberg",
-                "table_schema": "sandbox",
-                "table_name": "events_view",
-                "view_definition": database.view_definition,
-            }
-            self.rows = [tuple(record[item.alias_or_name] for item in tree.expressions)]
-            self.description = [
-                (item.alias_or_name, "VARCHAR", None, None, None, None, None)
-                for item in tree.expressions
-            ]
-            database.view_metadata.append(statement)
+            selected = (
+                database.rows
+                if table.name in {"events", "events_view"}
+                else database.stages[table.name]
+            )
+            self.rows = [(len(selected),)]
+            self.description = [("count", "BIGINT", None, None, None, None, None)]
             return self
         if isinstance(tree, exp.Insert) and isinstance(tree.expression, exp.Select):
             DriverParameterCursor.execute(self, statement, values)
             source = tree.expression.find(exp.Table)
-            assert source.name == "events_view"
-            assert database.exists
-            database.server_copies.append(deepcopy(database.rows))
-            database.rows.extend(deepcopy(database.rows))
-            database.events.append("server_copy")
-            self.rowcount = len(database.server_copies[-1])
+            selected = (
+                database.rows
+                if source.name in {"events", "events_view"}
+                else database.stages[source.name]
+            )
+            copied = deepcopy(selected)
+            database.server_copies.append((source.name, relation_name, copied))
+            if relation_name == "events":
+                assert database.exists
+                database.rows.extend(copied)
+                database.events.append("server_copy")
+            else:
+                database.stages[relation_name].extend(copied)
+                database.events.append("input_complete")
+            self.rows = []
+            self.description = None
+            self.rowcount = len(copied)
             return self
         return super().execute(statement, values)
 
@@ -180,6 +265,12 @@ def indirect_trino_view(monkeypatch, write_sql_connections, tmp_path):
     database.view_definition = "SELECT id FROM iceberg.sandbox.events"
     database.view_metadata = []
     database.server_copies = []
+    database.stages = {}
+    path = tmp_path / ".connections"
+    configurations = json.loads(path.read_text())
+    configurations["trino"]["transfer_staging_schema"] = "iceberg.scratch"
+    path.write_text(json.dumps(configurations))
+    set_connections_path(path)
 
     def connect(_config, **_kwargs):
         client = IndirectTrinoConnection(database)

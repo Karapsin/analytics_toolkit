@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Tuple, cast
+from typing import TYPE_CHECKING, Any, Tuple, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -113,7 +113,7 @@ class MetadataLedger:
         self.ensure(keys)
         with self.transaction() as connection:
             connection.executemany(
-                "UPDATE scan_state SET failures=MAX(failures,1) WHERE identity=? "
+                "UPDATE scan_state SET failures=MAX(failures,1),retry_at=0 WHERE identity=? "
                 "AND kind=? AND catalog=? AND schema_name=?",
                 [(self.identity, *key) for key in keys],
             )
@@ -153,7 +153,7 @@ class MetadataLedger:
                 )
                 connection.execute(
                     "UPDATE scan_state SET last_query_at=MAX(last_query_at,?), "
-                    "used_sequence=MAX(used_sequence,?), "
+                    "used_sequence=MAX(used_sequence,?), retry_at=0, "
                     "urgent_sequence=CASE WHEN ?!='' THEN ? ELSE urgent_sequence END, "
                     "reason=CASE WHEN ?!='' THEN ? ELSE reason END "
                     "WHERE identity=? AND kind=? AND catalog=? AND schema_name=? "
@@ -182,16 +182,28 @@ class MetadataLedger:
             )
             return True
 
-    def claim(self, now: float) -> ScanTicket | None:
+    def claim(self, now: float, *, keys: Sequence[SnapshotKey] | None = None) -> ScanTicket | None:
+        if keys == ():
+            return None
         with self.transaction() as connection:
+            restricted = ""
+            parameters: list[Any] = []
+            if keys is not None:
+                restricted = (
+                    " AND ("
+                    + " OR ".join("(kind=? AND catalog=? AND schema_name=?)" for _ in keys)
+                    + ") "
+                )
+                parameters = [value for key in keys for value in key]
             row = connection.execute(
-                "SELECT * FROM scan_state WHERE identity=? AND lease_until<=? AND retry_at<=? "
+                "SELECT * FROM scan_state WHERE identity=? AND lease_until<=? AND retry_at<=? "  # noqa: S608 -- appended scope predicates contain only placeholders.
                 "AND (scanned_at IS NULL OR failures>0 OR urgent_sequence>covered_sequence "
-                "OR (used_sequence>covered_sequence AND scanned_at+?<=?)) "
-                "ORDER BY (urgent_sequence>covered_sequence) DESC, "
+                "OR used_sequence>covered_sequence) "
+                + restricted
+                + "ORDER BY (urgent_sequence>covered_sequence) DESC, "
                 "CASE kind WHEN 'catalog' THEN 0 WHEN 'schema' THEN 1 ELSE 2 END, "
                 "catalog,schema_name LIMIT 1",
-                (self.identity, now, now, REFRESH_SECONDS, now),
+                (self.identity, now, now, *parameters),
             ).fetchone()
             if row is None:
                 return None
@@ -210,6 +222,36 @@ class MetadataLedger:
                 "AND schema_name=? AND owner=?",
                 (now + LEASE_SECONDS, self.identity, *ticket.key, ticket.owner),
             )
+
+    def pending_delay(self, keys: Sequence[SnapshotKey], now: float) -> float | None:
+        """Wait only for an active request's lease/backoff, never for cache age."""
+        if not keys:
+            return None
+        restricted = " OR ".join("(kind=? AND catalog=? AND schema_name=?)" for _ in keys)
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT lease_until,retry_at FROM scan_state WHERE identity=? AND ("  # noqa: S608 -- appended scope predicates contain only placeholders.
+                + restricted
+                + ") AND (scanned_at IS NULL OR failures>0 OR used_sequence>covered_sequence "
+                "OR urgent_sequence>covered_sequence)",
+                (self.identity, *(value for key in keys for value in key)),
+            ).fetchall()
+        return min(5.0, max(0.01, min(max(row) for row in rows) - now)) if rows else None
+
+    def observed(self, key: SnapshotKey, names: tuple[str, ...], now: float) -> None:
+        """Certify an interactive listing and retire any older in-flight claim."""
+        self.ensure([key])
+        with self.transaction() as connection:
+            if self.store is not None:
+                self.store.write_snapshot(connection, key, names, now)
+            connection.execute(
+                "UPDATE scan_state SET scanned_at=?,covered_sequence=used_sequence,failures=0,"
+                "retry_at=0,reason='',owner=NULL,lease_until=0 WHERE identity=? AND kind=? "
+                "AND catalog=? AND schema_name=?",
+                (now, self.identity, *key),
+            )
+            self._record_names(connection, key, names)
+            self._prune_states(connection, key, names)
 
     def finish(self, ticket: ScanTicket, names: tuple[str, ...], now: float) -> bool:
         with self.transaction() as connection:
@@ -231,33 +273,38 @@ class MetadataLedger:
                 "AND schema_name=?",
                 (now, ticket.sequence, self.identity, *ticket.key),
             )
-            kind, catalog, _schema = ticket.key
             self._record_names(connection, ticket.key, names)
-            # Remove stale descendant schedules together with their snapshots.
-            if kind in {"catalog", "schema"}:
-                children = connection.execute(
-                    "SELECT kind,catalog,schema_name,scanned_at FROM scan_state WHERE identity=?",
-                    (self.identity,),
-                ).fetchall()
-                removed = [
-                    (self.identity, *child[:3])
-                    for child in children
-                    if (
-                        (kind == "catalog" and child[0] != "catalog" and child[1] not in names)
-                        or (
-                            kind == "schema"
-                            and child[0] == "table"
-                            and child[1] == catalog
-                            and child[2] not in names
-                        )
-                    )
-                ]
-                connection.executemany(
-                    "DELETE FROM scan_state WHERE identity=? AND kind=? AND catalog=? AND "
-                    "schema_name=?",
-                    removed,
-                )
+            self._prune_states(connection, ticket.key, names)
             return True
+
+    def _prune_states(
+        self, connection: sqlite3.Connection, key: SnapshotKey, names: tuple[str, ...]
+    ) -> None:
+        kind, catalog, _schema = key
+        # Remove stale descendant schedules together with their snapshots.
+        if kind in {"catalog", "schema"}:
+            children = connection.execute(
+                "SELECT kind,catalog,schema_name,scanned_at FROM scan_state WHERE identity=?",
+                (self.identity,),
+            ).fetchall()
+            removed = [
+                (self.identity, *child[:3])
+                for child in children
+                if (
+                    (kind == "catalog" and child[0] != "catalog" and child[1] not in names)
+                    or (
+                        kind == "schema"
+                        and child[0] == "table"
+                        and child[1] == catalog
+                        and child[2] not in names
+                    )
+                )
+            ]
+            connection.executemany(
+                "DELETE FROM scan_state WHERE identity=? AND kind=? AND catalog=? AND "
+                "schema_name=?",
+                removed,
+            )
 
     def _record_names(
         self, connection: sqlite3.Connection, key: SnapshotKey, names: Sequence[str]

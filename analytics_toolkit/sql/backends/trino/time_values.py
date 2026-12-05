@@ -377,8 +377,14 @@ def prepare_dataframe_payload(
     if schema is None:
         for index, name in enumerate(df.columns):
             logical_values = (unwrap_enum(value) for value in df.iloc[:, index])
-            values = [value for value in logical_values if not is_null(value)]
-            if values and all(isinstance(value, (dt.time, ExactClock)) for value in values):
+            values = (value for value in logical_values if not is_null(value))
+            sentinel = object()
+            first = next(values, sentinel)
+            if (
+                first is not sentinel
+                and isinstance(first, (dt.time, ExactClock))
+                and all(isinstance(value, (dt.time, ExactClock)) for value in values)
+            ):
                 columns.append((index, name, None))
     else:
         columns = [

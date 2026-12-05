@@ -73,7 +73,8 @@ def test_history_read_failure_is_optional(tmp_path, monkeypatch, with_journal):
         )
         discovery._consume_history()
         if journal:
-            assert "busy" in journal.take_warning()
+            assert journal.take_warning() is None
+            assert "busy" in (journal.directory / "metadata-diagnostics.jsonl").read_text()
     finally:
         discovery.stop()
         _wait_for(lambda: discovery.is_stopped)
@@ -81,13 +82,13 @@ def test_history_read_failure_is_optional(tmp_path, monkeypatch, with_journal):
 
 def test_history_pages_invalidate_dropped_schema_and_table_columns(tmp_path, monkeypatch):
     journal = QueryJournal(tmp_path)
-    for statement in ("DROP TABLE sales.orders", "DROP SCHEMA sales"):
-        with journal.action("gp", "gp", "user", user_sql=statement):
-            pass
     monkeypatch.setattr(module, "HISTORY_PAGE_SIZE", 1)
     discovery = BackgroundMetadata(
         "gp", "gp", FakeProvider(), None, journal=journal, on_error=lambda error: None
     )
+    for statement in ("DROP TABLE sales.orders", "DROP SCHEMA sales"):
+        with journal.action("gp", "gp", "user", user_sql=statement):
+            pass
     invalidations = []
     discovery.on_ddl = invalidations.append
     try:
@@ -209,6 +210,7 @@ def test_late_ddl_during_fetch_rejects_stale_result(monkeypatch):
         count += 1
         if count == 2:
             discovery.ledger.consume(1, 1, {("schema", "", ""): "ddl"}, [])
+            discovery._pending_scopes.add(("schema", "", ""))
 
     monkeypatch.setattr(discovery, "_consume_history", history)
     try:
@@ -226,7 +228,8 @@ def test_completion_listener_failure_does_not_lose_history(tmp_path):
     journal.subscribe("gp", Mock(side_effect=RuntimeError("observer failed")))
     with journal.action("gp", "gp", "user", user_sql="select 1"):
         pass
-    assert "observer failed" in journal.take_warning()
+    assert journal.take_warning() is None
+    assert "observer failed" in (journal.directory / "metadata-diagnostics.jsonl").read_text()
     assert len(journal.store("gp").completed_since(0)) == 1
 
 

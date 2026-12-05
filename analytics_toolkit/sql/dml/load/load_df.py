@@ -46,6 +46,7 @@ from ...ddl.schema import (
     normalize_table_schema,
     validate_table_schema_columns,
 )
+from ...core.prepared_frames import prepared_frame_scope
 from ...execution.operation_runner import (
     run_retrying_operation,
     timed_public_sql_function,
@@ -94,6 +95,7 @@ from ..table.write_modes import (
     finalize_stage_table,
     upsert_stage_table,
 )
+from .profile_stream import profile_converted_dataframe
 from .type_validation import (
     _validated_dataframe_profiles,
     convert_dataframe_schema,
@@ -182,6 +184,7 @@ validate_stage_target_key_overlap = _validate_stage_target_key_overlap
 
 
 @timed_public_sql_function
+@prepared_frame_scope()
 def load_df(
     db_key: str,
     destination_table: str,
@@ -768,6 +771,7 @@ def _prepare_load_target(
         connection,
         df,
         (_validated_dataframe_profiles, convert_dataframe_schema),
+        converted_profile_validator=profile_converted_dataframe,
     )
     if state.original_target_exists and options.write_mode in {
         "append",

@@ -49,7 +49,7 @@ class SourceConnection(Connection):
         self.close_calls = 0
         self.rollback_calls = 0
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         cursor = SourceCursor(self)
         self.cursors.append(cursor)
         return cursor

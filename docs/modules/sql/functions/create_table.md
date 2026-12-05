@@ -143,6 +143,12 @@ rows = sql.create_table(
 
 ## Notes
 
+- SQL-source writes on the same `db_key` keep row payloads inside the database.
+  Self-reading replacements use an owned server checkpoint and require
+  `transfer_staging_schema`; missing configuration fails before target mutation,
+  without falling back to Python profiling. Metadata and row counts may still
+  be read by Python. See the [data movement contract](../data-movement-contract.md).
+
 - The default is a plain `CREATE TABLE`. An existing target is rejected before
   population, including SQL sources. Choose `drop_if_exists=True` to replace it
   or `if_not_exists=True` to skip both creation and population.

@@ -9,8 +9,10 @@ from dataclasses import replace
 from threading import get_ident
 from typing import TYPE_CHECKING, Any, cast
 
+from .automatic_completion import SqlExplorerAutomaticCompletionMixin
 from .completion import (
     CompletionContext,
+    CompletionRequest,
     CompletionResult,
     filter_suggestions,
     keyword_suggestions,
@@ -27,7 +29,7 @@ if TYPE_CHECKING:
 _COMPLETION_MIN_HEIGHT = 3
 
 
-class SqlExplorerCompletionCommandsMixin:
+class SqlExplorerCompletionCommandsMixin(SqlExplorerAutomaticCompletionMixin):
     """Keep completion UI and metadata callbacks attached to their owner tab."""
 
     def _start_completion_coordinator(
@@ -110,11 +112,22 @@ class SqlExplorerCompletionCommandsMixin:
         workspace: SqlExplorerWorkspace | None = None,
         *,
         columns_only: bool = False,
+        automatic: bool = False,
     ) -> bool:
         app = cast("Any", self)
         workspace = workspace or app.active_workspace
         editor = workspace.editor
-        workspace.completion_allow_empty_columns = columns_only
+        app._stop_automatic_completion(workspace)
+        workspace.completion_automatic = automatic
+        workspace.completion_allow_empty_columns = columns_only or automatic
+        if automatic:
+            workspace.completion_auto_handled_signature = (editor.text, editor.cursor_location)
+        if automatic and not app._automatic_completion_allowed(workspace):
+            app._cancel_completion_request(workspace)
+            workspace.completion_menu.action_close()
+            return False
+        if not automatic:
+            workspace.completion_dismissed_signature = None
         context = (
             app._completion_at_cursor(workspace)
             if not app._exit_requested and editor.cursor_count == 1 and editor.selection.is_empty
@@ -126,12 +139,14 @@ class SqlExplorerCompletionCommandsMixin:
             app._cancel_completion_request(workspace)
             workspace.completion_allow_empty_columns = False
             return False
+        if workspace.completion_catalog_scope != context.request.scope:
+            workspace.completion_catalog_scope = None
         workspace.completion_requested_text = editor.text
         workspace.completion_cursor = editor.cursor_location
         workspace.completion_candidates = ()
         if context.request.kind == "keyword":
             suggestions = keyword_suggestions(context.request.prefix)
-            handled = bool(context.request.prefix and suggestions)
+            handled = bool((context.request.prefix or automatic) and suggestions)
             if handled:
                 app._open_completion(context, suggestions, workspace=workspace)
             return handled
@@ -152,6 +167,14 @@ class SqlExplorerCompletionCommandsMixin:
             app._open_namespace_completion(context, workspace)
             if editor.text != before:
                 return True
+            if workspace.completion_catalog_scope == context.request.scope:
+                return True
+            if (
+                context.request.backend == "trino"
+                and context.request.catalog
+                and context.request.schema is None
+            ):
+                return True
         cached = coordinator.cached(context.request)
         if cached is not None:
             if context.local_relations:
@@ -163,8 +186,9 @@ class SqlExplorerCompletionCommandsMixin:
         tab_id = workspace.tab_id
         epoch = workspace.completion_epoch
         notice = f"Loading matching {context.request.kind} names..."
-        workspace.completion_loading_notice = notice
-        app._set_notice(notice, workspace)
+        if not workspace.completion_automatic:
+            workspace.completion_loading_notice = notice
+            app._set_notice(notice, workspace)
         coordinator.enqueue(
             replace(
                 context.request,
@@ -211,8 +235,36 @@ class SqlExplorerCompletionCommandsMixin:
         values: tuple[str, ...] | None
         if request.backend == "trino" and request.catalog is None:
             values = coordinator.known_catalogs()
+            if values is None:
+                tab_id = workspace.tab_id
+                epoch = workspace.completion_epoch
+                coordinator.enqueue(
+                    CompletionRequest(
+                        request.connection_key,
+                        request.backend,
+                        "catalog",
+                        "",
+                        context="startup",
+                    ),
+                    on_success=lambda result: app._namespace_from_thread(tab_id, result, epoch),
+                    on_error=lambda result, exc: app._metadata_error_from_thread(
+                        tab_id, result, exc, epoch, coordinator
+                    ),
+                    owner_id=tab_id,
+                )
         elif request.backend == "trino" and request.schema is None:
             values = schema_completion_values(coordinator.cached_schemas(request.catalog))
+            if values is None:
+                tab_id = workspace.tab_id
+                epoch = workspace.completion_epoch
+                coordinator.enqueue_schemas(
+                    catalog=request.catalog,
+                    on_success=lambda result: app._namespace_from_thread(tab_id, result, epoch),
+                    on_error=lambda result, exc: app._metadata_error_from_thread(
+                        tab_id, result, exc, epoch, coordinator
+                    ),
+                    owner_id=tab_id,
+                )
         elif request.schema is None:
             values = schema_completion_values(coordinator.cached_schemas(None))
             if values is None:
@@ -341,11 +393,9 @@ class SqlExplorerCompletionCommandsMixin:
                 and not coordinator.metadata_incomplete
             ):
                 return
-            workspace.completion_loading_notice = None
-            workspace.metadata_incomplete_notice = True
-            message = f"Metadata completion unavailable: {type(exc).__name__}: {exc}"
-            workspace.metadata_notice_text = message
-            app._set_notice(message, workspace)
+            app._finish_completion_loading(workspace)
+            workspace.metadata_incomplete_notice = False
+            workspace.metadata_notice_text = None
 
     def _receive_metadata_complete(self, tab_id: str, coordinator: Any = None) -> None:
         app = cast("Any", self)
@@ -386,6 +436,9 @@ class SqlExplorerCompletionCommandsMixin:
         context = app._completion_at_cursor(workspace)
         if context.request.scope != result.request.scope:
             return
+        if workspace.completion_catalog_scope == context.request.scope:
+            app._open_namespace_completion(context, workspace, accept_single=False)
+            return
         app._finish_completion_loading(workspace)
         app._receive_metadata_complete(workspace.tab_id, workspace.completion)
         if context.local_relations and app._open_local_relations(
@@ -404,7 +457,8 @@ class SqlExplorerCompletionCommandsMixin:
             )
         else:
             workspace.completion_menu.action_close()
-            app._set_notice(f"No matching {context.request.kind} names found.", workspace)
+            if not workspace.completion_automatic:
+                app._set_notice(f"No matching {context.request.kind} names found.", workspace)
 
     def _receive_namespace(
         self,
@@ -450,11 +504,20 @@ class SqlExplorerCompletionCommandsMixin:
         workspace = workspace or app.active_workspace
         workspace.completion_context = context
         menu = workspace.completion_menu
-        if accept_single and len(suggestions) == 1:
+        coordinator = workspace.completion
+        rank = getattr(coordinator, "rank_suggestions", None)
+        if callable(rank):
+            suggestions = rank(context.request, suggestions, namespace=context.namespace)
+        if accept_single and not workspace.completion_automatic and len(suggestions) == 1:
             app._insert_completion(context, suggestions[0], workspace)
             menu.action_close()
             return
-        menu.open(suggestions)
+        if (
+            workspace.completion_menu_scope != context.request.scope
+            or menu.suggestions != suggestions
+        ):
+            menu.open(suggestions)
+        workspace.completion_menu_scope = context.request.scope
         app._position_completion(workspace)
         app.call_after_refresh(app._position_completion, workspace)
 
@@ -559,6 +622,7 @@ class SqlExplorerCompletionCommandsMixin:
         namespace = context.namespace or (
             bool(context.local_relations) and suggestion.endswith(".")
         )
+        original_suggestion = suggestion
         if context.request.kind not in {"keyword", "column"}:
             raw_name = (
                 suggestion[:-1]
@@ -582,6 +646,15 @@ class SqlExplorerCompletionCommandsMixin:
         )
         result = editor.replace(suggestion, start, end, maintain_selection_offset=False)
         editor.cursor_location = result.end_location
+        record = getattr(workspace.completion, "record_completion", None)
+        if callable(record):
+            record(context.request, original_suggestion, namespace=namespace)
+        if namespace:
+            app.call_after_refresh(
+                app._chain_namespace_completion,
+                workspace,
+                (editor.text, editor.cursor_location),
+            )
 
     def _refresh_open_completion(
         self,
@@ -600,6 +673,9 @@ class SqlExplorerCompletionCommandsMixin:
         if editor.cursor_count > 1 or not editor.selection.is_empty:
             menu.styles.display = "none"
             return
+        if not app._automatic_completion_allowed(workspace):
+            menu.action_close()
+            return
         if not menu.suggestions:
             return
         previous = workspace.completion_context
@@ -608,23 +684,9 @@ class SqlExplorerCompletionCommandsMixin:
             menu.action_close()
             return
         context = replace(context, namespace=previous.namespace)
-        suggestions: tuple[str, ...] | None
-        if context.request.kind == "keyword":
-            suggestions = keyword_suggestions(context.request.prefix)
-        elif context.local_relations:
+        if context.local_relations:
             context = replace(context, rendered_relations=True)
-            suggestions = app._local_relation_candidates(context, workspace)
-        elif workspace.completion_candidates:
-            suggestions = filter_suggestions(
-                workspace.completion_candidates, context.request.prefix
-            )
-        else:
-            coordinator = workspace.completion
-            suggestions = coordinator.cached(context.request) if coordinator else None
-            if suggestions is None:
-                suggestions = filter_suggestions(
-                    workspace.completion_candidates or menu.suggestions, context.request.prefix
-                )
+        suggestions = self._acceptance_candidates(context, workspace)
         if suggestions:
             app._open_completion(
                 context,
@@ -637,6 +699,7 @@ class SqlExplorerCompletionCommandsMixin:
 
     def _cancel_completion_request(self, workspace: SqlExplorerWorkspace) -> None:
         app = cast("Any", self)
+        app._stop_automatic_completion(workspace)
         app._finish_completion_loading(workspace)
         workspace.completion_requested_text = None
         workspace.completion_cursor = None

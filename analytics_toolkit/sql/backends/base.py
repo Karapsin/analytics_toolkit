@@ -11,6 +11,7 @@ from analytics_toolkit.sql.execution.cursor_cleanup import cursor_scope
 from . import adapter_defaults as _adapter_defaults
 from . import common_methods as _common_methods
 from . import key_literals as _key_literals
+from . import read_stream as _read_stream
 from . import source_count as _source_count
 from . import target_acquisition as _target_acquisition
 from . import upsert as _upsert
@@ -132,6 +133,8 @@ class BackendAdapter(_common_methods.DataframePreparationPolicy):
     preflight_create_table_replacement = _common_methods.preflight_create_table_replacement
     build_create_table_placeholder_sql = _common_methods.build_create_table_placeholder_sql
     read_dataframe = _common_methods.read_dataframe
+    open_read_cursor = _read_stream.open_read_cursor
+    iter_read_columns = _read_stream.iter_read_columns
     get_table_column_names = _common_methods.get_table_column_names
     get_writable_table_column_types = _common_methods.get_writable_table_column_types
     get_required_column_defaults = _common_methods.get_required_column_defaults
@@ -241,6 +244,7 @@ class BackendAdapter(_common_methods.DataframePreparationPolicy):
 
     destination_write_timezone = _adapter_defaults.destination_write_timezone
     requires_destination_timezone = _adapter_defaults.requires_destination_timezone
+    requires_query_timezone_profile = _adapter_defaults.requires_query_timezone_profile
     requires_dataframe_timezone = _adapter_defaults.requires_dataframe_timezone
     source_read_timezone = _adapter_defaults.source_read_timezone
     normalize_source_temporal_batch = _adapter_defaults.normalize_source_temporal_batch

@@ -25,6 +25,8 @@ def _connections(monkeypatch, write_sql_connections, tmp_path):
     for native in configs.values():
         native["transfer_staging_schema"] = None
     configs["trino"]["insert_chunk_size"] = 4
+    for backend in ("gp", "trino"):
+        configs[backend + "_source"] = deepcopy(configs[backend])
     write_sql_connections(configs)
     # Failed live publication deliberately retains its real certified spool.
     # Keep that recovery artifact inside this test's automatically owned tree.
@@ -159,7 +161,7 @@ class ReplayGpConnection(QueryNativeConnection):
         self.close_calls = 0
         self.rollback_calls = 0
 
-    def cursor(self):
+    def cursor(self, *args, **kwargs):
         if self.broken:
             self.database.reused_broken_sessions.append(self)
             message = "the first target session is no longer usable"

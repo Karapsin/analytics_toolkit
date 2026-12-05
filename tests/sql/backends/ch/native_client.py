@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import GeneratorType
 from typing import Any
 
 import pandas as pd
@@ -12,6 +13,7 @@ from analytics_toolkit.sql.backends.ch.native_client import (
     _is_string_type,
     _NativeDataFrameStream,
     _normalize_stream_rows,
+    _prepare_binary_string_insert,
     _split_first_stream_block,
 )
 from analytics_toolkit.sql.backends.registry import get_backend_adapter
@@ -32,6 +34,10 @@ class FakeNativeClient:
         self.last_query: Any = None
 
     def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        # Native SDK execute identifies GeneratorType as insert data and
+        # consumes it in driver-owned blocks before returning.
+        if args and isinstance(args[0], GeneratorType):
+            args = (list(args[0]), *args[1:])
         self.execute_calls.append((sql, args, kwargs))
         if kwargs.get("with_column_types"):
             if kwargs.get("columnar"):
@@ -336,3 +342,59 @@ def test_stream_requires_context_entry() -> None:
 
     with pytest.raises(RuntimeError, match="column metadata"):
         next(stream._dataframes())
+
+
+@pytest.mark.parametrize(
+    ("settings", "types", "rows"),
+    [
+        ({}, ["String"], [(b"raw",)]),
+        ({"strings_as_bytes": True}, None, [(b"raw",)]),
+        ({"strings_as_bytes": True}, ["Int64"], [(1,)]),
+        ({"strings_as_bytes": True}, ["Array(String)"], [(["text"],)]),
+    ],
+)
+def test_legacy_binary_preparation_reuses_rows_without_binary_conversion(settings, types, rows):
+    raw = FakeNativeClient()
+    raw.client_settings = settings
+
+    prepared, overrides = _prepare_binary_string_insert(raw, rows, types)
+
+    assert prepared is rows
+    assert overrides is None
+
+
+def test_legacy_binary_preparation_encodes_only_declared_string_leaves():
+    raw = FakeNativeClient()
+    raw.client_settings = {"strings_as_bytes": True, "strings_encoding": "utf-16-le"}
+    binary = bytearray(b"\x00\xff")
+    nested = ["表", memoryview(b"\x80\x00"), binary, None]
+    rows = [(nested, 7, "label")]
+
+    prepared, overrides = _prepare_binary_string_insert(
+        raw, rows, ["Array(Nullable(String))", "Int64", "String"]
+    )
+
+    assert prepared == [
+        (
+            ["表".encode("utf-16-le"), b"\x80\x00", b"\x00\xff", None],
+            7,
+            b"l\x00a\x00b\x00e\x00l\x00",
+        )
+    ]
+    assert overrides is None
+    assert rows[0][0] is nested
+    assert nested[0] == "表"
+    assert nested[2] is binary
+    assert rows[0][2] == "label"
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        ("Nullable(LowCardinality(FixedString(2)))", True),
+        ("LowCardinality(Nullable(String))", True),
+        ("Nullable(Array(String))", False),
+    ],
+)
+def test_legacy_string_detection_unwraps_only_scalar_string_wrappers(declared, expected):
+    assert _is_string_type(declared) is expected

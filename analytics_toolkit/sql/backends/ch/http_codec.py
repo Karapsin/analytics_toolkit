@@ -351,12 +351,22 @@ class ExactHTTPClient:
             result.column_names, result.result_columns, row_count=result.row_count
         )
 
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        from .column_stream import http_columns  # noqa: PLC0415 -- optional HTTP SDK.
+
+        return http_columns(self._client, sql, **kwargs)
+
     def insert_df(self, table: str, df: Any, column_names: Any = None, **kwargs: Any) -> Any:
         # InsertContext's dataframe path asks DateTime64 for a NumPy dtype even
         # for object columns. Row values avoid that unsupported-scale path.
+        from .validation_rows import dataframe_rows  # noqa: PLC0415 -- shared lazy row geometry.
+
+        rows = dataframe_rows(df)
+        for _ in rows:
+            pass
         return self._client.insert(
             table,
-            list(df.itertuples(index=False, name=None)),
+            rows,
             column_names=list(df.columns) if column_names is None else column_names,
             **kwargs,
         )

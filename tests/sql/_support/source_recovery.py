@@ -42,7 +42,7 @@ class RecoveringDbapiConnection:
         self.rollback_calls = 0
         self.close_calls = 0
 
-    def cursor(self) -> RecoveringCursor:
+    def cursor(self, **_kwargs) -> RecoveringCursor:
         self.cursor_calls += 1
         if self.cursor_error is not None:
             raise self.cursor_error

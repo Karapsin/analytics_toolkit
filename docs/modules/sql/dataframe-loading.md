@@ -257,6 +257,17 @@ raw temporal values retain their physical instant and are never shifted twice.
 Greenplum upsert deletes matching keys from the target using the stage table
 and then inserts the staged rows.
 
+Greenplum and Trino insert encoding iterates DataFrame rows lazily and prepares
+only the current insert page. Greenplum keeps all pages in the existing batch
+transaction and rolls them back together on encoding or execution failure.
+Required complete-input validation and the caller's DataFrame remain unchanged.
+ClickHouse keeps its existing transport submission and retry boundaries. A bounded
+first pass validates all normalization before submission, then replayable row
+views prepare values for the driver's existing insert blocks without retaining
+another normalized frame or row list. Native binary String wire selection scans
+the replayable source and validates encoding before the original insert. Both
+transports preserve their original SDK block geometry and single insert operation.
+
 ## Progress and Results
 
 Progress bars are opt-in. Enable them for longer loads where row-level feedback

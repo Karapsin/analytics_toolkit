@@ -7,6 +7,7 @@ from sqlglot import exp
 from sqlparse import parse
 
 from tests.sql._support.create_from_sql_protocol import CatalogConnection, CatalogCursor
+from tests.sql._support.read_column_stream import frame_column_stream
 from tests.sql._support.retries import (
     AmbiguousColumn,
     CloseFailureConnection,
@@ -117,13 +118,18 @@ def test_execute_sql_gp_failure_preserves_original_exception_and_rolls_back(
             self.connection.executed.append(query)
             raise original_error
 
+        def close(self) -> None:
+            self.connection.cursor_close_calls += 1
+
     class FailingGpConnection(FakeConnection):
         def __init__(self) -> None:
             super().__init__("gp")
             self.executed: list[str] = []
             self.commit_calls = 0
+            self.cursor_close_calls = 0
 
-        def cursor(self) -> FailingCursor:
+        def cursor(self, *args, **kwargs) -> FailingCursor:
+            del args, kwargs
             return FailingCursor(self)
 
         def commit(self) -> None:
@@ -136,22 +142,19 @@ def test_execute_sql_gp_failure_preserves_original_exception_and_rolls_back(
         lambda connection_type: connection,
     )
 
-    try:
+    with pytest.raises(RuntimeError) as caught:
         execute_sql_module.execute_sql(
             "gp",
             "select 1",
             retry_cnt=1,
             timeout_increment=0,
         )
-    except RuntimeError as exc:
-        assert exc is original_error
-    else:
-        raise AssertionError("Expected original database exception.")
-
+    assert caught.value is original_error
     assert connection.executed == ["select 1"]
     assert connection.rollback_calls == 1
     assert connection.close_calls == 1
     assert connection.commit_calls == 0
+    assert connection.cursor_close_calls == 1
 
 
 def test_execute_sql_retries_whole_flow_with_fresh_connection(monkeypatch) -> None:
@@ -405,7 +408,7 @@ def test_read_sql_does_not_retry_undefined_object(monkeypatch) -> None:
         )
 
     gp_adapter = read_sql_module.get_backend_adapter("gp")
-    monkeypatch.setattr(gp_adapter, "read_dataframe", fake_read_gp)
+    monkeypatch.setattr(gp_adapter, "iter_read_columns", fake_read_gp)
 
     try:
         read_sql_module.read_sql(
@@ -451,7 +454,7 @@ def test_read_sql_does_not_retry_undefined_table(monkeypatch) -> None:
         raise FakeUndefinedTableError('relation "missing_table" does not exist')
 
     gp_adapter = read_sql_module.get_backend_adapter("gp")
-    monkeypatch.setattr(gp_adapter, "read_dataframe", fake_read_gp)
+    monkeypatch.setattr(gp_adapter, "iter_read_columns", fake_read_gp)
 
     try:
         read_sql_module.read_sql(
@@ -478,12 +481,16 @@ def test_read_sql_retries_whole_flow_with_fresh_gp_connection(monkeypatch) -> No
     connections = [first_connection, second_connection]
     attempts: list[str] = []
     print_flags: list[bool] = []
-    expected = pd.DataFrame({"value": [1]})
+    expected = pd.DataFrame({"value": pd.array([1], dtype="Int64")})
 
     monkeypatch.setattr(
         read_sql_module,
         "get_sql_connection",
         lambda connection_type: connections.pop(0),
+    )
+
+    monkeypatch.setattr(
+        read_sql_module, "_maybe_print_query", lambda _query, enabled: print_flags.append(enabled)
     )
 
     def fake_read_gp(
@@ -493,16 +500,15 @@ def test_read_sql_retries_whole_flow_with_fresh_gp_connection(monkeypatch) -> No
         print_queries: bool = True,
         print_query: object | None = None,
         read_dbapi_query: object | None = None,
-    ) -> pd.DataFrame:
-        del query, print_query, read_dbapi_query
+    ):
+        del query, print_queries, print_query, read_dbapi_query
         attempts.append(conn.name)
-        print_flags.append(print_queries)
         if conn.name == "first":
             raise RuntimeError("temporary failure")
-        return expected
+        return frame_column_stream(expected)
 
     gp_adapter = read_sql_module.get_backend_adapter("gp")
-    monkeypatch.setattr(gp_adapter, "read_dataframe", fake_read_gp)
+    monkeypatch.setattr(gp_adapter, "iter_read_columns", fake_read_gp)
 
     result = read_sql_module.read_sql(
         "gp",

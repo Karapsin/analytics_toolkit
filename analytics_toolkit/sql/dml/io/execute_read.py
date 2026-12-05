@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 from analytics_toolkit.general import time_print
+from analytics_toolkit.sql.backends.models import ReadColumnResult
 from analytics_toolkit.sql.backends.row_limits import apply_row_limit
 
 from ...backends import get_backend_adapter
@@ -23,7 +24,7 @@ from ...execution.operation_runner import (
 )
 from ...execution.plans import SqlOperationMetadata, SqlOperationResult
 from ...execution.query_timing import run_timed_query
-from .dataframes import column_result_from_rows, dataframe_from_column_result
+from .dataframes import _dataframe_from_owned_column_result
 from .execute_sql import (
     _iterate_statements_with_progress,
     _maybe_print_query,
@@ -231,11 +232,36 @@ def _read_dbapi_cursor(
 
     def read_query() -> pd.DataFrame:
         cursor.execute(query)
-        columns = [str(column[0]) for column in cursor.description or []]
-        rows = cursor.fetchall()
-        return dataframe_from_column_result(column_result_from_rows(columns, rows))
+        names = tuple(str(column[0]) for column in cursor.description or [])
+        columns: tuple[list[Any], ...] = tuple([] for _ in names)
+        count = 0
+        while rows := cursor.fetchmany(10_000):
+            for row in rows:
+                for column, value in zip(columns, row):
+                    column.append(value)
+            count += len(rows)
+        return _dataframe_from_owned_column_result(ReadColumnResult(names, columns, count))
 
     return run_timed_query(connection_type, read_query, phase="read")
+
+
+def _read_connection_result(
+    connection: Any, query: str, connection_type: str, *, print_queries: bool
+) -> pd.DataFrame:
+    """Read the final statement on the setup connection using bounded transport pages."""
+    from .read_sql import _read_backend  # noqa: PLC0415 -- shared public-read codec path.
+
+    return cast(
+        "pd.DataFrame",
+        _read_backend(
+            connection_type,
+            connection,
+            query,
+            print_queries=print_queries,
+            output_type="df",
+            phase="read",
+        ),
+    )
 
 
 def _execute_read_backend(

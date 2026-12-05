@@ -114,7 +114,7 @@ class FakeDbapiConnection:
         self.rollback_calls = 0
         self.close_calls = 0
 
-    def cursor(self) -> FakeDbapiCursor:
+    def cursor(self, **_kwargs) -> FakeDbapiCursor:
         cursor = FakeDbapiCursor(self)
         self.cursors.append(cursor)
         return cursor

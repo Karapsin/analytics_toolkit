@@ -28,8 +28,8 @@ def arrange_facade_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
     primary_error: BaseException | None,
-) -> tuple[FailingCloseConnection, list[str]]:
-    connection = FailingCloseConnection()
+) -> tuple[list[FailingCloseConnection], list[str]]:
+    connections: list[FailingCloseConnection] = []
     calls: list[str] = []
     modules = {
         "table_info": table_info_module,
@@ -52,13 +52,21 @@ def arrange_facade_cleanup(
         return results.get(operation)
 
     module = modules[operation]
-    monkeypatch.setattr(module, "get_sql_connection", lambda _key: connection)
+
+    def open_connection(_key: str) -> FailingCloseConnection:
+        connection = FailingCloseConnection()
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(module, "get_sql_connection", open_connection)
     adapter = module.get_backend_adapter("gp")
     monkeypatch.setattr(adapter, methods[operation], perform)
+    if operation == "column_names":
+        monkeypatch.setattr(adapter, "get_table_column_types", perform)
     if operation == "table_info":
         monkeypatch.setattr(adapter, "table_exists", lambda *_a, **_k: True)
         monkeypatch.setattr(adapter, "count_table_rows", lambda *_a, **_k: 42)
-    return connection, calls
+    return connections, calls
 
 
 def invoke_cleanup_facade(operation: str) -> Any:

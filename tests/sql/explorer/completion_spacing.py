@@ -159,7 +159,7 @@ def test_namespace_completion_reuses_existing_dot_and_preserves_following_table(
 @pytest.mark.parametrize("backend", ["gp", "ch", "trino"])
 @pytest.mark.parametrize("prefix", ["", "select *\n\n\n"])
 @pytest.mark.parametrize("trailing", ["", " ", "  \t"])
-def test_select_star_shortcut_uses_trino_catalog_and_preserves_indentation(
+def test_select_star_shortcut_opens_catalog_menu_and_preserves_indentation(
     backend: str, prefix: str, trailing: str
 ) -> None:
     async def exercise() -> None:
@@ -173,7 +173,7 @@ def test_select_star_shortcut_uses_trino_catalog_and_preserves_indentation(
             row = prefix.count("\n")
             editor.cursor_location = (row, len("  SELECT" + trailing))
             await pilot.press("tab", "tab")
-            expected = prefix + "  SELECT *\n  from " + ("iceberg." if backend == "trino" else "")
+            expected = prefix + "  SELECT *\n  from "
             assert editor.text == expected
             assert editor.cursor_location == (row + 1, len(expected.splitlines()[row + 1]))
             editor.action_undo()

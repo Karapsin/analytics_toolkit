@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from rich.style import Style
     from textual import events
     from textual.app import ComposeResult
+    from textual.strip import Strip
 
     from .app import SqlExplorerApp
     from .statements import ExplorerExecutionPlan
@@ -554,13 +555,14 @@ class CompletionMenu(OptionList):
     """Cursor-adjacent SQL completion overlay."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "close", "Close completion", show=False),
+        Binding("escape", "dismiss", "Close completion", show=False),
         Binding("enter", "accept", "Accept completion", show=False),
     ]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.suggestions: tuple[str, ...] = ()
+        self._completion_content_width = 0
 
     @property
     def is_open(self) -> bool:
@@ -570,9 +572,20 @@ class CompletionMenu(OptionList):
         self.suggestions = suggestions
         self.clear_options()
         self.add_options(suggestions)
+        self._completion_content_width = self.scrollable_content_region.width
         self.highlighted = 0 if suggestions else None
         self.styles.display = "block" if suggestions else "none"
         self.styles.height = min(12, len(suggestions) + 2)
+
+    def render_line(self, y: int) -> Strip:
+        # Textual caches rows added while hidden at width zero. Layout can
+        # paint the newly visible list before its queued Resize invalidates
+        # those rows, so rebuild at the actual width before that first paint.
+        width = self.scrollable_content_region.width
+        if width != self._completion_content_width:
+            self._completion_content_width = width
+            self._refresh_lines()
+        return super().render_line(y)
 
     def move_highlight(self, offset: int) -> None:
         if not self.suggestions:
@@ -597,6 +610,11 @@ class CompletionMenu(OptionList):
 
     def action_accept(self) -> None:
         cast("SqlExplorerApp", self.app).action_complete()
+
+    def action_dismiss(self) -> None:
+        from .workspace import workspace_for  # noqa: PLC0415 -- avoids widget import cycle.
+
+        cast("SqlExplorerApp", self.app)._dismiss_completion(workspace_for(self))  # noqa: SLF001
 
 
 class FindReplaceBar(Vertical):

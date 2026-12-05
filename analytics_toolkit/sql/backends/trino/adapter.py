@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from string import Formatter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.sql.execution.cursor_cleanup import cursor_scope
 
@@ -19,6 +19,10 @@ from . import insert as _insert
 from . import operations as _operations
 from . import parquet_stage as _parquet_stage
 from . import time_values as _time_values
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 
 _TRINO_MAX_DECIMAL_PRECISION = 38
 
@@ -519,8 +523,9 @@ class TrinoAdapter(DbApiBackendAdapter):
 
         from ...dml.io.execute_read import (
             _execute_setup_statements,
-            _read_dbapi_cursor,
+            _read_connection_result,
         )
+        from .execution import _execute_and_consume  # noqa: PLC0415 -- backend registry cycle.
 
         time_print(
             f"Executing {max(len(statements) - 1, 0)} setup statement(s) and reading final query",
@@ -532,15 +537,15 @@ class TrinoAdapter(DbApiBackendAdapter):
                     cursor,
                     statements[:-1],
                     connection_type=self.backend,
-                    execute_statement=lambda cursor, statement: cursor.execute(statement),
+                    execute_statement=_execute_and_consume,
                     print_queries=print_queries,
                     progress=progress,
                 )
-                return _read_dbapi_cursor(
-                    cursor,
+                return _read_connection_result(
+                    connection,
                     statements[-1],
                     self.backend,
-                    print_queries,
+                    print_queries=print_queries,
                 )
             except Exception:
                 time_print(f"Failed SQL:\n{statements[-1]}", backend=self.backend)
@@ -577,7 +582,7 @@ class TrinoAdapter(DbApiBackendAdapter):
         connection: Any,
         table_name: str,
         columns: Sequence[str],
-        rows: Sequence[Sequence[Any]],
+        rows: Iterable[Sequence[Any]],
         *,
         target_column_types: dict[str, str] | None,
         trino_insert_chunk_size: int | None,
@@ -614,7 +619,7 @@ class TrinoAdapter(DbApiBackendAdapter):
         query_label: str | None = None,
         on_progress: Callable[[int], None] | None = None,
     ) -> None:
-        rows = list(batch.itertuples(index=False, name=None))
+        rows = batch.itertuples(index=False, name=None)
         self._insert_rows(
             connection,
             table_name,
@@ -632,7 +637,7 @@ class TrinoAdapter(DbApiBackendAdapter):
         connection: Any,
         table_name: str,
         columns: Sequence[str],
-        rows: Sequence[Sequence[Any]],
+        rows: Iterable[Sequence[Any]],
         *,
         target_column_types: dict[str, str] | None = None,
         trino_insert_chunk_size: int | None = None,

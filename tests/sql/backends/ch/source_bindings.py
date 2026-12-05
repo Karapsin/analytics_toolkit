@@ -14,6 +14,8 @@ from analytics_toolkit.sql.backends.ch.routing import ChClusterRouting, wrap_cli
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from sqlglot import exp, parse_one
 
+from tests.sql._support.read_columns import column_stream
+
 
 @pytest.fixture
 def routed_queries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -28,7 +30,13 @@ def routed_queries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             row_count=1,
         )
 
-    raw = SimpleNamespace(query=query, close=lambda: None)
+    raw = SimpleNamespace(
+        query=query,
+        query_column_stream=lambda statement, **kwargs: column_stream(
+            query(statement, column_oriented=True, **kwargs)
+        ),
+        close=lambda: None,
+    )
     connection = wrap_client(
         raw, SimpleNamespace(cluster_routing=ChClusterRouting("core"), database="default")
     )

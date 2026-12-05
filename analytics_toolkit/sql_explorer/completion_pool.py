@@ -134,9 +134,24 @@ class CompletionCoordinatorPool:
                         "Metadata is incomplete; retaining the last complete names."
                     )
                 )
-            coordinator.discovery.start()
+            discovery = coordinator.discovery
+            discovery.start(seed_top_level=False)
+
+            def startup_finished(_result: CompletionResult) -> None:
+                discovery.finish_startup()
+
+            def startup_failed(result: CompletionResult, exc: Exception) -> None:
+                discovery.finish_startup()
+                report_result(result, exc)
+
+            coordinator.start_bootstrap(
+                on_success=startup_finished,
+                on_error=startup_failed,
+                refresh=True,
+            )
         except Exception as exc:  # noqa: BLE001 -- interactive discovery remains available.
             report(exc)
+            coordinator.start_bootstrap(on_error=report_result, refresh=True)
 
     def _notify(
         self,

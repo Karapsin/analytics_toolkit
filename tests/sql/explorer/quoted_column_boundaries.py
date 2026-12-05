@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 import sqlglot
@@ -49,11 +50,17 @@ def test_quoted_column_boundaries_preserve_unavailable_identifier_completion(
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             workspace = app.active_workspace
             editor = workspace.editor
             assert isinstance(workspace.completion, CompletionCoordinator)
+            monkeypatch.setattr(
+                workspace.completion.provider,
+                "resolve_reference",
+                lambda *_args, **_kwargs: ("", "public"),
+            )
             editor.focus()
             if warm_cache:
                 editor.text = "SELECT warm FROM t"
@@ -91,6 +98,7 @@ def test_quoted_column_boundaries_refuse_a_stale_keyword_menu_acceptance(monkeyp
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             workspace = app.active_workspace
@@ -143,6 +151,7 @@ def test_quoted_column_boundaries_keep_unquoted_keyword_and_indent_behavior(
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             editor = app.active_workspace.editor

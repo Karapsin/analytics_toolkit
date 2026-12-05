@@ -12,18 +12,19 @@ from analytics_toolkit import sql
 from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.models import SourceColumn
-from analytics_toolkit.sql.dml import query_input
+from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.dml import query_input, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
 
 create = importlib.import_module("analytics_toolkit.sql.dml.table.create_table_from_sql")
 
 
-def disable_staging():
+def enable_staging():
     path = Path(".connections")
     configs = json.loads(path.read_text())
     for config in configs.values():
-        config["transfer_staging_schema"] = None
+        config["transfer_staging_schema"] = "sandbox"
     path.write_text(json.dumps(configs))
     set_connections_path(path)
 
@@ -34,9 +35,90 @@ def record_native_copy(state, _backend, _connection, table, query, schema, **_kw
     return 42
 
 
+def _install_native_stage(monkeypatch, state, backend):
+    frozen_rows = []
+
+    def native_stage(_backend, _connection, _table, _frame, **kwargs):
+        stage = "sandbox.native_checkpoint"
+        kwargs["on_stage_candidate"](stage)
+        kwargs["on_resource_created"](stage)
+        return stage
+
+    def native_insert(_connection, table, query, schema, **_kwargs):
+        if table == "sandbox.native_checkpoint":
+            if schema["id"] == "SMALLINT" and any(row[0] > 32767 for row in state.rows):
+                error = ValueError("native integer out of range")
+                error.analytics_toolkit_sql_retry_safe = False
+                raise error
+            frozen_rows[:] = list(state.rows)
+            if schema["id"] == "TIMESTAMP(3) WITH TIME ZONE":
+                frozen_rows[:] = [(row[0].replace(microsecond=123000),) for row in state.rows]
+            state.events.append("certified")
+        else:
+            state.native_copies.append((table, query, schema))
+            state.inserts.append(list(frozen_rows))
+            if state.fail_insert and len(state.inserts) == 1:
+                state.rows = ((999,),)
+                message = "lost data acknowledgement"
+                raise ConnectionError(message)
+        return len(frozen_rows)
+
+    monkeypatch.setattr(query_native_checkpoint, "create_stage_table", native_stage)
+    monkeypatch.setattr(
+        query_native_checkpoint, "supports_created_resource_identity", lambda _a: False
+    )
+    monkeypatch.setattr(query_native_checkpoint, "cleanup_acknowledged_stages", lambda *_a: None)
+
+    def count_failures(_connection, query, **_kwargs):
+        if "AS SMALLINT" in query or "32768" in query:
+            return sum(row[0] > 32767 for row in frozen_rows)
+        return 0
+
+    monkeypatch.setattr(get_backend_adapter(backend), "count_source_rows", count_failures)
+    monkeypatch.setattr(get_backend_adapter(backend), "insert_from_query", native_insert)
+    monkeypatch.setattr(
+        get_backend_adapter(backend), "count_table_rows", lambda *_a, **_k: len(frozen_rows)
+    )
+
+
+def _metadata_connection(state):
+    class MetadataCursor:
+        string_types = None
+        tzinfo_factory = dt.timezone
+
+        def execute(self, *_args, **_kwargs):
+            pytest.fail("Known source types must not need catalog queries")
+
+        def fetchone(self):
+            pytest.fail("Decoder inspection must not fetch source values")
+
+        def fetchmany(self, _size=None):
+            pytest.fail("Decoder inspection must not fetch source values")
+
+        def fetchall(self):
+            pytest.fail("Decoder inspection must not fetch source values")
+
+        def close(self):
+            state.metadata_closed += 1
+
+    def metadata_cursor():
+        state.metadata_opened += 1
+        return MetadataCursor()
+
+    return SimpleNamespace(
+        close=lambda: None, rollback=lambda: None, cursor=metadata_cursor, string_types=None
+    )
+
+
+def _assert_metadata_closed(states):
+    for state in states:
+        assert state.metadata_opened == state.metadata_closed
+
+
 @pytest.fixture
 def install(monkeypatch):
-    disable_staging()
+    enable_staging()
+    states = []
 
     def setup(backend, *, rows=((1,), (127,)), native_type="BIGINT"):
         state = SimpleNamespace(
@@ -49,8 +131,11 @@ def install(monkeypatch):
             fail_insert=False,
             forbid_read=False,
             rows=rows,
+            metadata_opened=0,
+            metadata_closed=0,
         )
-        connection = SimpleNamespace(close=lambda: None, rollback=lambda: None)
+        states.append(state)
+        connection = _metadata_connection(state)
         monkeypatch.setattr(create, "get_sql_connection", lambda _key: connection)
         monkeypatch.setattr(create, "table_exists", lambda *_a: False)
 
@@ -94,9 +179,11 @@ def install(monkeypatch):
         monkeypatch.setattr(query_input, "insert_rows_batch", insert)
         monkeypatch.setattr(create, "_cleanup_attempt_target", lambda **_kwargs: True)
         monkeypatch.setattr(create, "insert_from_query", partial(record_native_copy, state))
+        _install_native_stage(monkeypatch, state, backend)
         return state
 
-    return setup
+    yield setup
+    _assert_metadata_closed(states)
 
 
 def run(backend, *, schema=None, source="SELECT id FROM sandbox.source", retry_cnt=2, **kwargs):
@@ -125,7 +212,7 @@ def test_generic_query_validates_all_values_before_authoritative_creation(instal
 @pytest.mark.parametrize("backend", ["gp", "trino"])
 def test_generic_query_last_extreme_rejects_before_drop_or_create(install, backend):
     state = install(backend, rows=((1,), (32768,)))
-    with pytest.raises(ValueError, match="authoritative integer"):
+    with pytest.raises(InvalidSqlInputError, match="not lossless"):
         run(backend, schema={"id": "SMALLINT"}, drop_target_if_exists=True)
     assert "drop" not in state.events
     assert "create" not in state.events
@@ -155,7 +242,7 @@ def test_generic_certified_retry_replays_same_rows_without_requery(install, back
     state = install(backend)
     state.fail_insert = True
     result = run(backend, schema={"id": "SMALLINT"})
-    assert state.reads == 1
+    assert state.reads == 0
     assert state.inspections == 1
     assert state.inserts == [[(1,), (127,)], [(1,), (127,)]]
     assert result.rows == 2
@@ -209,10 +296,11 @@ def test_trino_self_source_calendar_copy_still_freezes_before_destructive_creati
     result = run("trino", source="SELECT id FROM sandbox.events", drop_target_if_exists=True)
 
     assert result.rows == 2
-    assert state.reads == state.inspections == 1
+    assert state.reads == 0
+    assert state.inspections == 1
     assert state.events.index("certified") < state.events.index("drop")
     assert state.inserts == [list(rows)]
-    assert state.native_copies == []
+    assert len(state.native_copies) == 1
     assert state.schema == {"id": native}
 
 
@@ -223,8 +311,9 @@ def test_trino_calendar_schema_adaptation_certifies_values_before_target_creatio
     result = run("trino", schema={"id": "TIMESTAMP(3) WITH TIME ZONE"})
 
     assert result.rows == 1
-    assert state.reads == state.inspections == 1
+    assert state.reads == 0
+    assert state.inspections == 1
     assert state.events.index("certified") < state.events.index("create")
     assert state.inserts == [[(value.replace(microsecond=123000),)]]
-    assert state.native_copies == []
+    assert len(state.native_copies) == 1
     assert state.schema == {"id": "TIMESTAMP(3) WITH TIME ZONE"}

@@ -308,7 +308,7 @@ class SqlExplorerApp(
             return
         menu = workspace.completion_menu
         if menu.is_open:
-            menu.action_close()
+            self._dismiss_completion(workspace)
             return
         self._cancel_completion_request(workspace)
         editor = workspace.editor
@@ -339,14 +339,10 @@ class SqlExplorerApp(
         if isinstance(self.focused, CommandInput):
             self.focused.request_completion()
             return
+        if isinstance(self.focused, SqlEditor) and self._complete_select_shortcut(self.focused):
+            return
         if self.active_workspace.completion_menu.is_open:
             self._accept_completion()
-        elif isinstance(self.focused, SqlEditor) and self.focused.select_shortcut(
-            default_catalog=(
-                "iceberg" if self.active_workspace.session.database.backend == "trino" else None
-            )
-        ):
-            return
         elif isinstance(self.focused, SqlEditor) and not self._request_completion():
             self.focused.action_indent()
 
@@ -583,6 +579,7 @@ class SqlExplorerApp(
             if len(self.screen_stack) > 1:
                 return
             self._refresh_open_completion(workspace)
+            self._queue_automatic_completion(workspace)
             self._update_status(workspace)
 
     def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
@@ -590,6 +587,7 @@ class SqlExplorerApp(
             workspace = workspace_for(event.text_area)
             self._update_editor_status(workspace)
             self._refresh_open_completion(workspace)
+            self._queue_automatic_completion(workspace)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if isinstance(event.option_list, CompletionMenu):

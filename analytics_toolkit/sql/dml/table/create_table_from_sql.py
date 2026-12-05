@@ -18,6 +18,7 @@ from analytics_toolkit.sql.dml.ddl_options import (
 )
 from analytics_toolkit.sql.dml.query_input import (
     cached_query_schema,
+    direct_native_query_sql,
     mark_query_input_mutation,
     prepare_generic_query_input,
     query_input_scope,
@@ -593,7 +594,9 @@ def _execute_generic_create_table_from_sql_attempt(
                     options.target_backend,
                     target_connection,
                     options.target_table,
-                    options.source_sql,
+                    direct_native_query_sql(prepared)
+                    if prepared is not None
+                    else options.source_sql,
                     target_column_types,
                     query_label=options.query_label,
                 )

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 TABLE = ("table", "", "sales")
 
 
-def test_usage_waits_24_hours_and_is_consumed_once(tmp_path: Path) -> None:
+def test_successful_usage_refreshes_immediately_and_is_consumed_once(tmp_path: Path) -> None:
     ledger = MetadataLedger(MetadataStore(tmp_path, "gp"))
     ledger.ensure([TABLE])
     ticket = ledger.claim(100)
@@ -30,8 +30,7 @@ def test_usage_waits_24_hours_and_is_consumed_once(tmp_path: Path) -> None:
     assert ledger.finish(ticket, (), 100)
     assert ledger.consume(1, 101, {TABLE: ""}, [("table", "", "sales", "orders")])
     assert not ledger.consume(1, 101, {TABLE: "ddl"}, [])
-    assert ledger.claim(100 + REFRESH_SECONDS - 1) is None
-    ticket = ledger.claim(100 + REFRESH_SECONDS)
+    ticket = ledger.claim(102)
     assert ticket is not None
     assert ledger.finish(ticket, ("orders",), 100 + REFRESH_SECONDS)
     assert ledger.claim(100 + 2 * REFRESH_SECONDS) is None
@@ -87,8 +86,7 @@ def test_query_arriving_during_scan_is_not_lost(tmp_path: Path) -> None:
     assert ticket is not None
     ledger.consume(1, 101, {TABLE: ""}, [])
     assert ledger.finish(ticket, ("orders",), 102)
-    assert ledger.claim(102 + REFRESH_SECONDS - 1) is None
-    assert ledger.claim(102 + REFRESH_SECONDS) is not None
+    assert ledger.claim(103) is not None
 
 
 def test_concurrent_claims_renewal_crash_recovery_and_stale_owner(tmp_path: Path) -> None:
@@ -133,8 +131,6 @@ def test_only_used_schema_is_refreshed_under_used_catalog() -> None:
     }
     scopes, objects = event_usage(event, snapshots, {}, lambda name, context: None)
     assert scopes == {
-        ("catalog", "", ""): "",
-        ("schema", "lake", ""): "",
         ("table", "lake", "sales"): "",
     }
     assert objects == [("table", "lake", "sales", "orders")]
@@ -149,7 +145,7 @@ def test_unknown_object_and_ddl_only_queue_affected_namespace() -> None:
     }
     scopes, _ = event_usage(event, snapshots, {}, lambda name, context: None)
     assert scopes[TABLE] == "ddl"
-    assert scopes[("schema", "", "")] == ""
+    assert ("schema", "", "") not in scopes
     event["statements"] = describe_sql("select * from new_schema.new_table", "gp")
     scopes, _ = event_usage(event, snapshots, {}, lambda name, context: None)
     assert scopes[("schema", "", "")] == "missing"
@@ -190,6 +186,10 @@ def test_scan_once_across_relaunch_and_successful_query_wakes_missing_scan(tmp_p
     errors = []
     first = BackgroundMetadata("gp", "gp", provider, store, journal=journal, on_error=errors.append)
     first.start()
+    _wait_for(lambda: first.cached("schema") == ("sales",))
+    assert first.cached("table", schema="sales") is None
+    with journal.action("gp", "gp", "user", user_sql="select * from sales.orders"):
+        pass
     _wait_for(lambda: first.cached("table", schema="sales") == ("orders",))
     first.stop()
     _wait_for(lambda: first.is_stopped)
@@ -197,16 +197,17 @@ def test_scan_once_across_relaunch_and_successful_query_wakes_missing_scan(tmp_p
     second = BackgroundMetadata(
         "gp", "gp", provider, store, journal=journal, on_error=errors.append
     )
-    # A deterministic idle pass performs no database queries.
+    # Activation refreshes top-level names, preserving saved tables.
+    assert second._discover(0)
     assert not second._discover(0)
-    assert provider.scans == ["schemas", "sales"]
+    assert provider.scans == ["schemas", "sales", "schemas"]
     second.start()
     try:
         provider.names = ("new_table", "orders")
         with journal.action("gp", "gp", "user", user_sql="select * from sales.new_table"):
             pass
         _wait_for(lambda: second.cached("table", schema="sales") == provider.names)
-        assert provider.scans == ["schemas", "sales", "sales"]
+        assert provider.scans == ["schemas", "sales", "schemas", "sales"]
         assert not errors
     finally:
         second.stop()
@@ -234,5 +235,6 @@ def test_history_checkpoint_replay_ignores_other_identity_and_backend(tmp_path: 
         on_error=lambda exc: None,
     )
     discovery._consume_history()
-    assert discovery.ledger.checkpoint() == 2
+    assert discovery._history_sequence == 2
+    assert discovery.ledger.checkpoint() == 0
     assert discovery.ledger.claim(datetime.now(timezone.utc).timestamp()) is None

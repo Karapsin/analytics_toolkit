@@ -33,6 +33,9 @@ def _install_metadata_client(monkeypatch):
     def execute(query):
         statements.append(query)
         selected.append(_metadata_catalog(query))
+        batches[:] = [[(selected[-1], "mart", "orders", 17, None)], []]
+
+    batches = []
 
     cursor = SimpleNamespace(
         description=[
@@ -43,7 +46,7 @@ def _install_metadata_client(monkeypatch):
             ("table_size_bytes",),
         ],
         execute=execute,
-        fetchall=lambda: [(selected[-1], "mart", "orders", 17, None)],
+        fetchmany=lambda _size: batches.pop(0),
         close=lambda: closed.append("cursor"),
     )
     connection = SimpleNamespace(

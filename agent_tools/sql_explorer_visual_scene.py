@@ -55,6 +55,7 @@ from analytics_toolkit.sql_explorer.widgets import (
     FileNavigationScreen,
     ResultTable,
 )
+from analytics_toolkit.sql_explorer.workspace import SqlExplorerWorkspace
 from rich.text import Text
 from textual.app import ScreenStackError
 from textual.color import Color
@@ -739,6 +740,13 @@ class VisualConnectionsPickerApp(ConnectionsPickerApp):
 
 def _scene_control_readiness(app: Any, screen: Any, details: dict[str, Any]) -> None:
     scene = app.visual_scene_id
+    workspace = getattr(app, "active_workspace", None)
+    if isinstance(workspace, SqlExplorerWorkspace) and len(app.screen_stack) == 1:
+        details["conditions"]["automatic_completion_settled"] = (
+            workspace.completion_auto_timer is None
+        )
+        if workspace.completion_menu.is_open:
+            _completion_readiness(app, details)
     if scene in {"save-changes", "save-changes-cancel"}:
         _save_readiness(app, screen, details)
     elif scene == "directory-armed":

@@ -139,7 +139,7 @@ class CatalogConnection(FakeDbapiConnection):
     def identity(table):
         return table.db or "public", table.name
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         cursor = CatalogCursor(self)
         self.cursors.append(cursor)
         return cursor

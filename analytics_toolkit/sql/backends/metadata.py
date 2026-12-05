@@ -225,6 +225,7 @@ def build_gp_reference_query(name: str, search_path: list[str] | None = None) ->
 
 
 CH_CURRENT_DATABASE_QUERY = "SELECT currentDatabase()"
+GP_CURRENT_SCHEMA_QUERY = "SELECT current_schema()"
 CH_DATABASES_QUERY = "SELECT name FROM system.databases ORDER BY name"
 TRINO_CURRENT_NAMESPACE_QUERY = "SELECT current_catalog, current_schema"
 

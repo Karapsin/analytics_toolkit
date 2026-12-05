@@ -53,15 +53,11 @@ def normalize_transfer_slices(
     if transfer_key_values is None:
         raise ValueError("transfer_keys requires explicit transfer_key_values.")
     values_by_key = normalize_transfer_key_values(keys, transfer_key_values)
-    values_product = list(product(*(values_by_key[key.name] for key in keys)))
-    if not values_product:
-        raise ValueError("transfer_key_values must generate at least one slice.")
-
-    seen_values: set[tuple[Any, ...]] = set()
-    for values in values_product:
-        if values in seen_values:
+    # Every dimension is nonempty. Its Cartesian product is unique exactly
+    # when each dimension is unique; validation need not retain every tuple.
+    for values in values_by_key.values():
+        if len(set(values)) != len(values):
             raise ValueError("transfer_key_values generated duplicate key tuples.")
-        seen_values.add(values)
 
     stripped_source_sql = strip_one_trailing_semicolon(source_sql)
     validate_single_source_statement(stripped_source_sql)
@@ -74,8 +70,11 @@ def normalize_transfer_slices(
             transfer_keys=keys,
             values=values,
         )
-        for index, values in enumerate(values_product)
+        for index, values in enumerate(product(*(values_by_key[key.name] for key in keys)))
     ]
+    if not slices:
+        message = "transfer_key_values must generate at least one slice."
+        raise ValueError(message)
     key_names = [key.name for key in keys]
     key_expressions = {key.name: key.expression for key in keys}
     return key_names, key_expressions, values_by_key, slices, resolved_concurrency

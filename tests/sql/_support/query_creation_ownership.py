@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from copy import copy
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from sqlglot import exp, parse_one
 
@@ -31,6 +34,19 @@ class QueryOwnershipClient(CatalogClickHouseClient):
         )
         self.state._create(self.host, source, [(1, Decimal("1.25"))])
         self.state.created.clear()
+
+    def _metadata(self, name, hosts):
+        rows = super()._metadata(name, hosts)
+        if name == "system.databases":
+            rows.extend(
+                {
+                    "_shard_num": position,
+                    "name": "analytics_toolkit_transfer",
+                    "engine": "Atomic",
+                }
+                for position, _host in enumerate(hosts, 1)
+            )
+        return rows
 
     def _query_schema(self, query):
         source = query.args.get("from_")
@@ -193,6 +209,13 @@ class QueryOwnershipClient(CatalogClickHouseClient):
 
 
 def install_query_ownership_client(monkeypatch, client, *, source=None):
+    # Scoped native creation receipts must describe the fake's actual endpoint.
+    path = Path(".connections")
+    configurations = json.loads(path.read_text())
+    configurations["ch"].update(host=client.host, database="analytics", cluster_routing=None)
+    path.write_text(json.dumps(configurations))
+    set_connections_path(path)
+
     def acquire(key):
         if key != "ch" and source is not None:
             return source
@@ -201,6 +224,9 @@ def install_query_ownership_client(monkeypatch, client, *, source=None):
         return connection
 
     monkeypatch.setattr(create_module, "get_sql_connection", acquire)
+    monkeypatch.setattr(
+        "analytics_toolkit.sql.dml.query_native_checkpoint.get_sql_connection", acquire
+    )
     monkeypatch.setattr(
         "analytics_toolkit.sql.backends.ch.create_table_as.get_sql_connection", acquire
     )

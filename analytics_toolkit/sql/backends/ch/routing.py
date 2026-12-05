@@ -26,6 +26,7 @@ from .managed_routing import ManagedPairResolver, ManagedTableRoute
 from .outage_context import LOGICAL_STATISTICS, WRITING
 from .source_binding import preserve_source_bindings
 from .upsert_storage import upsert_storage_resolver
+from .validation_rows import dataframe_rows
 
 _RoutingClickHouse = ClickHouseDialect
 
@@ -328,6 +329,9 @@ class ClusterRoutingClient:
     def query_df_stream(self, sql: str, **kwargs: Any) -> Any:
         return self._client.query_df_stream(self.route(sql), **kwargs)
 
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        return self._client.query_column_stream(self.route(sql), **kwargs)
+
     def insert(
         self,
         table: str,
@@ -454,7 +458,9 @@ class ClusterRoutingClient:
         **kwargs: Any,
     ) -> Any:
         if column_oriented:
-            data = list(data.itertuples(index=False, name=None))
+            data = dataframe_rows(data)
+            for _ in data:
+                pass
             column_oriented = False
         context = self._client.create_insert_context(
             table=original_table,

@@ -26,6 +26,7 @@ _ICEBERG_NANO_VERSION = 3
 
 class TrinoTimestampCapabilityError(ValueError):
     analytics_toolkit_sql_retry_safe = False
+    native_ddl_invalid = False
 
 
 class _StorageReceipt(TypedDict):
@@ -223,7 +224,9 @@ def _read_storage_receipt(
                 "Wide high-precision Iceberg timestamps require a verified format-v3 "
                 "native nanosecond column; no automatic format migration is performed."
             )
-            raise TrinoTimestampCapabilityError(message)
+            error = TrinoTimestampCapabilityError(message)
+            error.native_ddl_invalid = True
+            raise error
     elif connector != "memory":
         message = (
             "Cannot certify wide Trino timestamp storage for this connector; "
@@ -263,6 +266,25 @@ def require_timestamp_capabilities(  # noqa: PLR0913 -- preserve explicit schema
         )
         cache["pending_timestamp_capabilities"] = pending
         return pending
+    receipt = _require_timestamp_storage_receipt(
+        connection, table, schema, cache, creating=creating, properties=properties
+    )
+    if receipt["connector"] == "iceberg":
+        _validate_iceberg_nanos(schema, profiles)
+    cache.pop("pending_timestamp_capabilities", None)
+    return {**receipt, "columns": names}
+
+
+def _require_timestamp_storage_receipt(  # noqa: PLR0913 -- existing connector, schema and planned layout authorities.
+    connection: Any,
+    table: str,
+    schema: Mapping[str, str],
+    cache: dict[str, Any],
+    *,
+    creating: bool,
+    properties: Mapping[str, Any] | None = None,
+) -> _StorageReceipt:
+    """Certify metadata independently of value width, sharing normal retry receipts."""
     catalog, relation = _relation(connection, table)
     records = cache.setdefault("trino_timestamp_capabilities", {})
     key = (relation, creating, tuple(schema.items()))
@@ -277,11 +299,7 @@ def require_timestamp_capabilities(  # noqa: PLR0913 -- preserve explicit schema
         checked = [] if previous is None else previous[1]
         checked.append(connection)
         records[key] = (receipt, checked)
-    receipt = cast("_StorageReceipt", records[key][0])
-    if receipt["connector"] == "iceberg":
-        _validate_iceberg_nanos(schema, profiles)
-    cache.pop("pending_timestamp_capabilities", None)
-    return {**receipt, "columns": names}
+    return cast("_StorageReceipt", records[key][0])
 
 
 def _validate_iceberg_nanos(

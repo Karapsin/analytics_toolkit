@@ -66,6 +66,7 @@ def test_settings_save_applies_all_preferences(tmp_path: Path) -> None:
             screen.query_one("#settings-run-binding", Input).value = " F9 "
             screen.query_one("#settings-confirm", Checkbox).value = False
             screen.query_one("#settings-keyboard", Checkbox).value = True
+            screen.query_one("#settings-autocomplete", Checkbox).value = False
             screen.query_one("#settings-orientation", Select).value = "vertical"
             screen.query_one("#settings-horizontal-size", Input).value = "12"
             screen.query_one("#settings-vertical-size", Input).value = "48"
@@ -74,6 +75,7 @@ def test_settings_save_applies_all_preferences(tmp_path: Path) -> None:
                 run_binding="f9",
                 confirm_mutations=False,
                 keyboard_mode=True,
+                aggressive_autocomplete=False,
                 results_orientation="vertical",
                 horizontal_size=12,
                 vertical_size=48,
@@ -272,14 +274,16 @@ def test_keyboard_navigation_and_connections_action(
             await pilot.press("tab")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("space", "tab")
-            assert app.focused is screen.query_one("#settings-keyboard")
+            assert app.focused is screen.query_one("#settings-autocomplete")
             await pilot.press("up")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("down")
-            assert app.focused is screen.query_one("#settings-keyboard")
+            assert app.focused is screen.query_one("#settings-autocomplete")
             await pilot.press("shift+tab")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("down", "tab")
+            assert app.focused is screen.query_one("#settings-keyboard")
+            await pilot.press("tab")
             assert app.focused is screen.query_one("#settings-orientation")
             await pilot.press("enter", "down", "enter")
             assert screen.query_one("#settings-orientation", Select).value == "vertical"

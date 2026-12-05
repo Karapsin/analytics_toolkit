@@ -65,12 +65,14 @@ class FakeDbapiConnection:
         self.rollback_calls = 0
         self.close_calls = 0
 
-    def cursor(self) -> FakeDbapiCursor:
-        return FakeDbapiCursor(
+    def cursor(self, name: str | None = None, **_kwargs: Any) -> FakeDbapiCursor:
+        cursor = FakeDbapiCursor(
             self,
             rows=self.rows.copy(),
             description=self.description.copy(),
         )
+        cursor.name = name
+        return cursor
 
     def commit(self) -> None:
         self.commit_calls += 1

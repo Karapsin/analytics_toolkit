@@ -224,15 +224,26 @@ def _start_dbapi_query_with_retry(
         try:
             if attempt > 1:
                 replace_connection(connection_key, connection_ref)
-            cursor = connection_ref["connection"].cursor()
-            cursor = execute_exact_source_query(
-                connection_backend,
-                connection_ref["connection"],
-                cursor,
-                query,
-                source_columns=connection_ref.get("exact_source_columns"),
-                source_description=connection_ref.get("exact_source_description"),
-            )
+            connection = connection_ref["connection"]
+            opener = getattr(get_backend_adapter(connection_backend), "open_source_cursor", None)
+            if opener is not None:
+                cursor = opener(
+                    connection,
+                    query,
+                    source_columns=connection_ref.get("exact_source_columns"),
+                    source_description=connection_ref.get("exact_source_description"),
+                    execute_query=execute_exact_source_query,
+                )
+            else:
+                cursor = connection.cursor()
+                cursor = execute_exact_source_query(
+                    connection_backend,
+                    connection,
+                    cursor,
+                    query,
+                    source_columns=connection_ref.get("exact_source_columns"),
+                    source_description=connection_ref.get("exact_source_description"),
+                )
             columns = [column[0] for column in cursor.description or []]
             return cursor, columns
         except Exception as exc:

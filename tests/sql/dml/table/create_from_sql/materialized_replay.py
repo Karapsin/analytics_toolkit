@@ -51,10 +51,12 @@ def test_public_materialized_self_replacement_reuses_acknowledged_source_on_retr
     assert database.tables[("public", "events")].rows == public_rows
     assert len(publications) == 2
     assert database.selected_reads == 1
-    # The script stage and its ordinal snapshot are separate, acknowledged
-    # roles. Each is materialized once; retries use the certified replay spool.
-    assert len(database.snapshot_creates) == 2
-    assert len(set(database.snapshot_creates)) == 2
+    # The script result is materialized once; native typed checkpoints retain
+    # the selected generation across publication retries without a Python scan.
+    assert len(database.snapshot_creates) == 1
+    assert len(set(database.snapshot_creates)) == 1
+    assert database.python_reads == []
+    assert database.bound_rows == []
     assert len(database.setup_sessions) == 1
     assert set(database.tables) == {
         ("archive", "events"),

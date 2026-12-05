@@ -278,6 +278,17 @@ class JournalStore:
                 result.append(event)
             return result
 
+    def latest_completion_sequence(self) -> int:
+        """Position a new metadata subscriber after existing history without replay."""
+        if not self.path.exists():
+            return 0
+        with self.connect() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence),0) FROM completion_events"
+                ).fetchone()[0]
+            )
+
     def start_submission(self, action_id: str, item: dict[str, Any]) -> None:
         with self.connect(write=True) as connection:
             connection.execute(

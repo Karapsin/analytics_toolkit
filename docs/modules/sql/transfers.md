@@ -73,6 +73,12 @@ source query schema should create a target table before any optional insert.
 
 ## Batching
 
+Greenplum source reads use named server-side cursors, so the driver does not
+buffer the entire selected result before `fetchmany` begins. Exact source codecs
+and any zero-row schema discovery are prepared separately from the one-shot
+named data query. Closing the stream closes the portal; an existing source
+transaction remains owned by its caller.
+
 `batch_size` is the initial fetch and insert size. Adaptive batching is enabled
 by default and adjusts later batches from successful insert latency. The default
 rows-per-second mode probes a smaller batch first; when that does not improve
@@ -162,6 +168,11 @@ destination hash or a different full transfer ID never authorizes deletion.
 Explicit cleanup requires reviewing the retained resource names and scopes.
 
 ## Lazy scheduling and resource bounds
+
+Keyed planning validates duplicate values per dimension and builds the slice
+list directly from the Cartesian iterator. It does not retain a second full
+product list or product-sized duplicate-check set. The existing slice-plan list
+and normalized input values remain available for planning and retry bookkeeping.
 
 Readers dynamically claim pending keys. A reader releases its source connection
 after CTAS/count and after each batch read, before it can wait on a full queue.

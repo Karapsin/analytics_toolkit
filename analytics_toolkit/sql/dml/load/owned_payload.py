@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from analytics_toolkit.sql.backends.dataframe_types import inferred_dataframe_values
 from analytics_toolkit.sql.backends.native_values import requires_native_assignment
 
 if TYPE_CHECKING:
@@ -33,6 +32,7 @@ def prepare_owned_load_dataframe(
         freeze_assignment_identity(options)
     owned = cache.get("owned_load_dataframe")
     if owned is None:
+        conversions = None
         if (
             options.table_schema is None
             and not state.original_target_exists
@@ -42,7 +42,9 @@ def prepare_owned_load_dataframe(
             cache["owned_load_inferred_metadata"] = [
                 dict(item) for item in cache["inferred_type_metadata"]
             ]
-            frame = inferred_dataframe_values(frame, cache["inferred_column_conversions"])
+            conversions = tuple(
+                resolution.convert for resolution in cache["inferred_column_conversions"]
+            )
         schema = (
             options.table_schema or state.target_column_types or cache.get("inferred_schema") or {}
         )
@@ -51,7 +53,14 @@ def prepare_owned_load_dataframe(
             for name, native in schema.items()
             if requires_native_assignment(native, options.connection_backend)
         )
-        owned = freeze_dataframe_values(frame, opaque_columns=opaque)
+        if conversions is None:
+            owned = freeze_dataframe_values(frame, opaque_columns=opaque)
+        else:
+            from analytics_toolkit.sql.core.owned_frames import (  # noqa: PLC0415 -- fused producer.
+                _freeze_dataframe_values,
+            )
+
+            owned = _freeze_dataframe_values(frame, opaque_columns=opaque, conversions=conversions)
         cache["owned_load_dataframe"] = owned
     state.prepared_json_dataframe = cast("pd.DataFrame", owned)
     return state.prepared_json_dataframe

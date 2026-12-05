@@ -24,13 +24,28 @@ from tests.sql._support.ch_create_table_as import (
     _SingletonDropScopeState,
     fake_client,
 )
-from tests.sql._support.ch_drop_scope import _DropConnection
 
 __all__ = ["fake_client"]
 
 ch_ctas_module = importlib.import_module("analytics_toolkit.sql.backends.ch.create_table_as")
 ch_ctas_impl = ch_ctas_module
 sql_module = importlib.import_module("analytics_toolkit.sql")
+
+
+def _target_drops(client):
+    statements = [
+        parse_one(_strip_query_label(statement), read=ClickHouseDialect)
+        for statement in client.commands
+        if _strip_query_label(statement).startswith("DROP TABLE")
+    ]
+    return [
+        statement
+        for statement in statements
+        if any(
+            table.db == "default" and table.name in {"events_result", "events_result_shard"}
+            for table in statement.args.get("tables") or [statement.this]
+        )
+    ]
 
 
 def test_ch_create_table_as_is_exported() -> None:
@@ -152,29 +167,22 @@ def test_ch_create_table_as_recreates_only_verified_existing_pair(
         TARGET_SHARD_TABLE,
     )
     state._create(state.remote, foreign_physical, [(date(2026, 1, 1), 101, Decimal("8.0000"))])
+    fake_client.enable_native_storage(state)
     before = state.snapshot()
-    fake_client.ownership_connection = _DropConnection(state, state.coordinator, native=False)
     ch_ctas_module.ch_create_table_as("ch", TARGET_TABLE, QUERY)
 
-    drops = [
-        parse_one(_strip_query_label(statement), read=ClickHouseDialect)
-        for statement in fake_client.commands[:2]
-    ]
+    drops = _target_drops(fake_client)
     assert all(isinstance(statement, exp.Drop) for statement in drops)
     assert [
         (table.db, table.name, statement.find(exp.OnCluster).this.name)
         for statement in drops
         for table in statement.args.get("tables") or [statement.this]
     ] == [("default", "events_result", "core"), ("default", "events_result_shard", "core")]
-    assert len(fake_client.commands) == 6
-    assert fake_client.commands[2].startswith(f"CREATE TABLE {TARGET_SHARD_TABLE}")
-    assert len(fake_client.data_inserts) == 1
-    inserted_table, inserted_columns, inserted_rows = fake_client.data_inserts[0]
-    inserted_target = parse_one(inserted_table, read=ClickHouseDialect, into=exp.Table)
-    assert (inserted_target.db, inserted_target.name) == ("default", "events_result")
-    assert inserted_columns == ["dt", "id", "amount"]
+    assert any(
+        command.startswith(f"CREATE TABLE {TARGET_SHARD_TABLE}") for command in fake_client.commands
+    )
+    assert fake_client.data_inserts == []
     expected_rows = [(date(2026, 1, 1), 1, Decimal("1.2500"))]
-    assert inserted_rows == expected_rows
     assert f"SHOW CREATE TABLE {TARGET_TABLE}" in fake_client.queries
     assert any(query.startswith("SELECT create_table_query") for query in fake_client.queries)
     assert state.snapshot()[state.remote] == before[state.remote]
@@ -197,11 +205,16 @@ def test_ch_create_table_as_recreates_only_verified_existing_pair(
     )
     assert any(settings == {"skip_unavailable_shards": 0} for settings in state.query_settings)
     assert fake_client.close_calls == 1
+    assert all(session.close_calls == 1 for session in fake_client.native_sessions)
+    assert {
+        name for name in state.host_tables[state.coordinator] if name.startswith("default.")
+    } == {TARGET_TABLE, TARGET_SHARD_TABLE, "default.events_source"}
 
 
 def test_ch_create_table_as_table_schema_overrides_inferred_types(
     fake_client: FakeClickHouseClient,
 ) -> None:
+    state = fake_client.enable_native_storage()
     ch_ctas_module.ch_create_table_as(
         "ch",
         TARGET_TABLE,
@@ -209,13 +222,24 @@ def test_ch_create_table_as_table_schema_overrides_inferred_types(
         table_schema={"dt": "String", "id": "String", "amount": "Float64"},
     )
 
-    shard_sql = fake_client.commands[0]
-    assert "`dt` String" in shard_sql
-    assert "`id` String" in shard_sql
-    assert "`amount` Float64" in shard_sql
-    assert "`dt` Date" not in shard_sql
+    shard_sql = next(
+        command
+        for command in fake_client.commands
+        if command.startswith(f"CREATE TABLE {TARGET_SHARD_TABLE}")
+    )
+    assert {
+        column.this.name: column.args["kind"].sql(dialect=ClickHouseDialect)
+        for column in parse_one(shard_sql, read=ClickHouseDialect).find_all(exp.ColumnDef)
+    } == {"dt": "String", "id": "String", "amount": "Float64"}
     assert f"DESCRIBE TABLE ({QUERY})" in fake_client.queries
-    assert fake_client.data_inserts[-1][2] == [(b"2026-01-01", b"1", 1.25)]
+    assert fake_client.data_inserts == []
+    assert state.rows(state.coordinator, TARGET_TABLE) == [("2026-01-01", "1", 1.25)]
+    assert state.host_tables[state.coordinator][TARGET_TABLE].schema == {
+        "dt": "String",
+        "id": "String",
+        "amount": "Float64",
+    }
+    assert all(session.close_calls == 1 for session in fake_client.native_sessions)
 
 
 def test_ch_create_table_as_dry_run_uses_table_schema() -> None:
@@ -386,6 +410,7 @@ def test_ch_create_table_as_schema_inference_cte_unknown_table_adds_hint(
 def test_ch_create_table_as_only_shard_executes_drop_create_and_metadata(
     fake_client: FakeClickHouseClient,
 ) -> None:
+    state = fake_client.enable_native_storage()
     result = ch_ctas_module.ch_create_table_as(
         "ch",
         TARGET_TABLE,
@@ -394,13 +419,15 @@ def test_ch_create_table_as_only_shard_executes_drop_create_and_metadata(
         return_metadata=True,
         table_schema={"dt": "Date", "id": "UInt64", "amount": "Float64"},
     )
-    assert fake_client.commands[0].startswith(f"CREATE TABLE {TARGET_TABLE}")
-    assert fake_client.data_inserts == [
-        (TARGET_TABLE, ["dt", "id", "amount"], [(date(2026, 1, 1), 1, 1.25)])
-    ]
-    assert not any(command.startswith("DROP TABLE") for command in fake_client.commands)
+    assert any(
+        command.startswith(f"CREATE TABLE {TARGET_TABLE}") for command in fake_client.commands
+    )
+    assert fake_client.data_inserts == []
+    assert state.rows(state.coordinator, TARGET_TABLE) == [(date(2026, 1, 1), 1, 1.25)]
+    assert _target_drops(fake_client) == []
     assert result.metadata.statement_count == 2
     assert fake_client.close_calls == 1
+    assert all(session.close_calls == 1 for session in fake_client.native_sessions)
 
 
 def test_ch_create_table_as_explicit_schema_failure_adds_cte_note(
@@ -489,6 +516,7 @@ def test_ch_create_table_as_schema_result_validation_and_type_fallback() -> None
 def test_ch_create_table_as_explicit_types_missing_blank_and_valid(
     fake_client: FakeClickHouseClient,
 ) -> None:
+    fake_client.enable_native_storage()
     with pytest.raises(ValueError, match=r"missing SQL type for column.*amount"):
         ch_ctas_module.ch_create_table_as(
             "ch",
@@ -497,6 +525,8 @@ def test_ch_create_table_as_explicit_types_missing_blank_and_valid(
             table_schema={"dt": "Date", "id": "UInt64"},
         )
     assert fake_client.close_calls == 1
+    assert fake_client.commands == []
+    assert fake_client.data_inserts == []
 
     with pytest.raises(ValueError, match="SQL type for column 'id' must not be empty"):
         ch_ctas_module.ch_create_table_as(

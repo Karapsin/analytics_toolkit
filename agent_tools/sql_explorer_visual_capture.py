@@ -195,7 +195,12 @@ async def capture_scene(scene: str, evidence: Path, manifest: Path, screenshot: 
         for _attempt in range(100):
             await pilot.pause(0.1)
             if _scene_ready(app) and _geometry_ready(evidence):
-                break
+                # A debounced popup or queued layout can start while draining
+                # an apparently settled editor. Keep that transition inside
+                # the bounded wait, and export only its settled final state.
+                await pilot.pause()
+                if _scene_ready(app) and _geometry_ready(evidence):
+                    break
         else:
             details = _timeout_diagnostics(app, scene, evidence, manifest)
             _write_timeout_diagnostics(evidence, details)
@@ -205,8 +210,6 @@ async def capture_scene(scene: str, evidence: Path, manifest: Path, screenshot: 
                 f"readiness_diagnostics={diagnostics}"
             )
             raise RuntimeError(message)
-        # Drain queued editor/layout events, then validate the frame being exported.
-        await pilot.pause()
         _capture_frame(app, scene, evidence, manifest, screenshot)
 
 

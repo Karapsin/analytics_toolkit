@@ -123,7 +123,7 @@ class Cursor:
     def __init__(self, store: MemoryGreenplum) -> None:
         self.store = store
         self.frame = pd.DataFrame()
-        self.description: list[Any] = []
+        self.description: list[Any] | None = None
         self.casters: dict[int, Any] = {}
 
     def _relation_identity(self, sql: str, args: Any) -> bool:

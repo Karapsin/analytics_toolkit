@@ -57,7 +57,7 @@ class AliasConnection(ColumnConnection):
         assert table == "sandbox.events"
         self._store_encoded(column_names, list(df.itertuples(index=False, name=None)))
 
-    def insert(self, *, table, data, column_names, column_type_names):
+    def insert(self, *, table, data, column_names, column_type_names=None):
         assert table == "sandbox.events"
         self._store_encoded(column_names, list(data), column_type_names)
 

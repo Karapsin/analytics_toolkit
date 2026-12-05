@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from analytics_toolkit.sql_explorer.app import SqlExplorerApp
@@ -106,6 +107,7 @@ def test_no_matching_cte_or_metadata_keeps_the_editor_unchanged() -> None:
 def test_alias_dot_waits_for_completion_key_and_preserves_qualifier(backend, key) -> None:
     async def exercise() -> None:
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         session.database.backend = backend
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from analytics_toolkit.sql.backends.models import ReadColumnResult
+
 from tests._support.source import called_names, function_tree
 from tests.sql._support.adapters import (
     FakeDbapiConnection,
@@ -16,6 +18,7 @@ from tests.sql._support.adapters import (
     read_sql_module,
     sql_module,
 )
+from tests.sql._support.read_column_stream import frame_column_stream
 
 
 def test_backend_adapters_execute_operations_like_existing_table_ops() -> None:
@@ -153,12 +156,20 @@ def test_backend_adapters_read_dataframes_for_dbapi_and_clickhouse() -> None:
 @pytest.mark.parametrize("backend", ["gp", "trino", "ch"])
 def test_sql_backend_dispatch_uses_adapter_boundary(monkeypatch, backend: str) -> None:
     connection = object()
-    result = pd.DataFrame({"value": [1]})
+    result = pd.DataFrame({"value": pd.array([1], dtype="Int64")})
     calls = []
+    printed = []
+    monkeypatch.setattr(
+        read_sql_module,
+        "_maybe_print_query",
+        lambda query, enabled: printed.append((query, enabled)),
+    )
 
     def record(method):
         def operation(*args, **kwargs):
             calls.append((method, args, kwargs))
+            if method == "iter_read_columns":
+                return frame_column_stream(result)
             return result
 
         return operation
@@ -167,8 +178,7 @@ def test_sql_backend_dispatch_uses_adapter_boundary(monkeypatch, backend: str) -
         **{
             method: record(method)
             for method in (
-                "read_dataframe",
-                "read_columns",
+                "iter_read_columns",
                 "execute_sql",
                 "execute_read_sql",
                 "insert_dataframe_batch",
@@ -200,26 +210,27 @@ def test_sql_backend_dispatch_uses_adapter_boundary(monkeypatch, backend: str) -
         "query_label": "test",
         "on_progress": None,
     }
-    assert (
+    pd.testing.assert_frame_equal(
         read_sql_module._read_backend(
             backend,
             connection,
             "SELECT value",
             print_queries=True,
             output_type="df",
-        )
-        is result
+        ),
+        result,
     )
-    assert (
-        read_sql_module._read_backend(
-            backend,
-            connection,
-            "SELECT value",
-            print_queries=True,
-            output_type="dict",
-        )
-        is result
+    column_result = read_sql_module._read_backend(
+        backend,
+        connection,
+        "SELECT value",
+        print_queries=True,
+        output_type="dict",
     )
+    assert isinstance(column_result, ReadColumnResult)
+    assert column_result.column_names == ("value",)
+    assert column_result.columns == ([1],)
+    assert column_result.row_count == 1
     assert (
         execute_sql_module._execute_backend(
             backend,
@@ -249,8 +260,8 @@ def test_sql_backend_dispatch_uses_adapter_boundary(monkeypatch, backend: str) -
     )
     assert selected == [backend] * 6
     assert [call[0] for call in calls] == [
-        "read_dataframe",
-        "read_columns",
+        "iter_read_columns",
+        "iter_read_columns",
         "execute_sql",
         "execute_read_sql",
         "insert_dataframe_batch",
@@ -274,11 +285,8 @@ def test_sql_backend_dispatch_uses_adapter_boundary(monkeypatch, backend: str) -
         "gp_insert_page_size_getter": None,
         "on_gp_insert_page_success": None,
     }
-    for method, _args, kwargs in calls[:2]:
-        assert kwargs["print_queries"] is True
-        assert callable(kwargs["print_query"])
-        reader = "read_dbapi_query" if method == "read_dataframe" else "read_dbapi_columns"
-        assert callable(kwargs[reader])
+    assert printed == [("SELECT value", True)] * 2
+    assert all(kwargs == {} for _method, _args, kwargs in calls[:2])
 
     for function in (
         read_sql_module._read_backend,

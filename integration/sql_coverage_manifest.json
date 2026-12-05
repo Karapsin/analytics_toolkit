@@ -4987,6 +4987,28 @@
               ]
             }
           ]
+        },
+        "export_only": {
+          "kind": "KEYWORD_ONLY",
+          "signature_default": "False",
+          "states": [
+            {
+              "state": "default",
+              "value": "False",
+              "status": "covered",
+              "tests": [
+                "tests/sql/dml/io/read/outputs.py::test_read_output_type_defaults_to_dataframe"
+              ]
+            },
+            {
+              "state": "true",
+              "status": "covered",
+              "tests": [
+                "tests/sql/dml/io/read/streaming.py::test_export_only_streams_multiple_pages_and_returns_metadata_count",
+                "tests/sql/dml/io/read/streaming.py::test_invalid_export_only_options_fail_before_connection"
+              ]
+            }
+          ]
         }
       }
     },
@@ -11534,6 +11556,104 @@
         "tests/sql/backends/ch/availability.py::test_missing_required_shard_stops_before_optional_facade_creation",
         "tests/sql/backends/ch/availability.py::test_no_shard_cluster_preserves_full_participating_cluster_requirement",
         "tests/sql/backends/ch/availability_writes.py::test_public_writes_finish_with_only_acknowledged_optional_facade_resources"
+      ]
+    },
+    "native_text.ch.exact_source": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_ch.py::test_native_text_ch_matches_exact_source_codec",
+      "backends": [
+        "ch"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/ch/native_text_encoding.py::test_native_expression_matches_exact_python_oracle",
+        "tests/sql/backends/ch/native_text_encoding.py::test_oracle_uses_real_driver_exact_decode"
+      ]
+    },
+    "native_text.gp.exact_source": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_gp.py::test_native_gp_text_matches_real_source_codec",
+      "backends": [
+        "gp"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/gp/native_text_encoding.py::test_gp_native_text_sql_matches_exact_source_carrier",
+        "tests/sql/backends/gp/native_text_encoding.py::test_gp_native_array_sql_preserves_flat_cells_dimensions_and_bounds"
+      ]
+    },
+    "audit.create.trino_native_text": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_trino.py::test_trino_native_text_matches_actual_source_carriers",
+      "backends": [
+        "trino"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/trino/native_text_encoding.py::test_native_trino_text_matches_exact_source_protocol_carriers"
+      ]
+    },
+    "audit.create.trino_native_temporal_text": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_trino_temporal.py::test_trino_native_temporal_text_matches_actual_source_carriers",
+      "backends": [
+        "trino"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/trino/native_text_temporal.py::test_native_temporal_sql_matches_exact_protocol_carrier_selection",
+        "tests/sql/backends/trino/native_text_temporal.py::test_temporal_tags_are_preserved_inside_native_container_text"
+      ]
+    },
+    "audit.create.trino_native_text_checkpoint": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_trino_checkpoint.py::test_trino_persisted_varchar_checkpoint_preserves_picoseconds_and_nested_conversion",
+      "backends": [
+        "trino"
+      ],
+      "regression_tests": [
+        "tests/sql/dml/table/create_from_sql/checkpoint_lifecycle.py::test_converted_checkpoint_must_preserve_frozen_source_row_count"
+      ]
+    },
+    "native_text.ch.global_numeric_formats": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_ch.py::test_native_text_ch_global_numeric_formats_match_old_assignment",
+      "backends": [
+        "ch"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/ch/native_text_read_formats.py::test_global_numeric_format_matches_old_sdk_profile_and_assignment"
+      ]
+    },
+    "native_text.ch.json_object_order": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_ch_opaque.py::test_native_ch_json_text_sorts_object_keys_deterministically",
+      "backends": [
+        "ch"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/ch/native_text_opaque.py::test_json_actual_source_order_depends_on_transport_block_path_promotion"
+      ]
+    },
+    "native_text.ch.dynamic_variant_source": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_text_ch_opaque.py::test_native_ch_dynamic_variant_text_matches_actual_source_conversion",
+      "backends": [
+        "ch"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/ch/native_text_opaque.py::test_http_variant_sql_matches_actual_driver_source_carriers",
+        "tests/sql/backends/ch/native_dynamic_metadata.py::test_dynamic_nested_member_inventory_is_frozen_by_path_with_only_type_strings"
+      ]
+    },
+    "native_json.ch.decoded_replay": {
+      "profile": "core",
+      "node_id": "tests/sql/integration/core/native_json_replay.py::test_native_json_replay_matches_actual_source_profile_and_transport_writer",
+      "backends": [
+        "ch"
+      ],
+      "regression_tests": [
+        "tests/sql/backends/ch/native_json_replay.py::test_decoded_json_numeric_string_replay_matches_actual_sdk_writer",
+        "tests/sql/dml/table/create_from_sql/native_route_contract.py::test_metadata_fit_json_route_follows_old_overlap_not_request_default",
+        "tests/sql/dml/table/create_from_sql/checkpoint_lifecycle.py::test_decoded_equal_json_normalizes_owned_values_before_live_publication",
+        "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_actual_source_profile_v2_writer_preserves_primitive_categories",
+        "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_map_dotted_key_matches_old_v2_unescaped_path"
       ]
     }
   },

@@ -60,7 +60,11 @@ def insert_table_batch(
 ) -> int:
     backend = resolve_connection_backend(connection_type)
     adapter = get_backend_adapter(backend)
-    normalized_batch = adapter.normalize_insert_batch(batch)
+    normalized_batch = (
+        batch
+        if getattr(adapter, "normalizes_dataframe_rows_on_insert", False)
+        else adapter.normalize_insert_batch(batch)
+    )
 
     def operation(attempt: int) -> int:
         if attempt > 1:

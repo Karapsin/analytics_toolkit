@@ -191,8 +191,9 @@ def test_explicit_query_replace_never_adopts_or_cleans_preexisting_resources(mon
             retry_cnt=3,
             timeout_increment=0,
         )
-    assert len(preflights) == 1
-    assert preflights[0].ch_replace_table
+    target_preflights = [item for item in preflights if item.table_name == "analytics.events"]
+    assert len(target_preflights) == 1
+    assert target_preflights[0].ch_replace_table
     assert error.value.analytics_toolkit_sql_retry_safe is False
     assert error.value.analytics_toolkit_sql_acknowledged_resources == ()
     assert error.value.analytics_toolkit_sql_acknowledged_creates
@@ -204,9 +205,26 @@ def test_explicit_query_replace_never_adopts_or_cleans_preexisting_resources(mon
         )
         for table in tree.find_all(exp.Table)
     ]
-    assert len(dropped) == 1
-    assert dropped[0].db == "analytics_toolkit_transfer"
-    assert dropped[0].name.endswith("__source")
+    # The certified source now lives in the database. An uncertain target
+    # acknowledgement retains that checkpoint for recovery instead of deleting
+    # it after writing a Python spool.
+    assert dropped == []
+    stage_creates = {
+        (table.db, table.name)
+        for statement in client.commands
+        if isinstance(
+            (tree := parse_one(strip_query_label(statement), read=ClickHouseDialect)), exp.Create
+        )
+        for table in tree.find_all(exp.Table)
+        if table.db == "analytics_toolkit_transfer"
+    }
+    assert len(stage_creates) == 1
+    for database, table in stage_creates:
+        retained = f"{database}.{table}"
+        assert retained in client.state.host_tables[client.state.coordinator]
+        retained_resource = client.state.host_tables[client.state.coordinator][retained]
+        assert retained_resource.rows == [(1, Decimal("1.25"))]
+    assert client.data_inserts == []
     assert {table.name for table in dropped}.isdisjoint({"events", "events_shard"})
     after = client.state.snapshot()
     coordinator, remote = client.state.coordinator, client.state.remote

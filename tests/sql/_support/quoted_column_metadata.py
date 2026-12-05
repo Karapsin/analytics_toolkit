@@ -32,7 +32,7 @@ class ColumnMetadataProbe:
     def _execute(self, statement):
         scope = current_cancellation_scope()
         assert scope is not None
-        self.markers.append(scope.marker)
+        self.markers.append(scope.markers)
         self.queries.append(statement)
         self.fetched.set()
 
@@ -53,5 +53,5 @@ class ColumnMetadataProbe:
         )
         assert [
             comment.strip() for node in statement.walk() for comment in node.comments or ()
-        ] == [f"analytics_toolkit {self.markers[0]}"]
+        ] == [f"analytics_toolkit {marker}" for marker in self.markers[0]]
         assert self.closed == ["cursor", "connection"]

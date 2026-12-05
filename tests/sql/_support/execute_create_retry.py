@@ -138,10 +138,32 @@ class RetryCreateConnection(_ExecuteCreateConnection):
 
         yield blocks()
 
+    def _select(self, select):
+        result = super()._select(select)
+        source = select.args.get("from_") if isinstance(select, exp.Select) else None
+        if (
+            source is not None
+            and isinstance(source.this, exp.Table)
+            and source.this.name == "events"
+        ):
+            self.state.native_server_snapshots.append(deepcopy(result.result_rows))
+            self.state.events.append("input_complete")
+        return result
+
     def command(self, statement, settings=None):
         body = strip_query_label(statement)
         if body.startswith(("DROP TABLE", "CREATE TABLE")):
-            self.state.events.append("mutation")
+            tree = parse_one(body, read=ClickHouseDialect)
+            targets = tree.args.get("tables") or [tree.this]
+            for item in targets:
+                target = item.this if isinstance(item, exp.Schema) else item
+                if target is not None and target.name in {
+                    "events",
+                    "events_shard",
+                    "retry_events",
+                    "retry_events_shard",
+                }:
+                    self.state.events.append("mutation")
         if body.startswith("INSERT INTO analytics.retry_events"):
             self.state.population_attempts.append((self, statement))
             snapshot = self.state.snapshot()
@@ -173,7 +195,7 @@ def execute_create_retry_target(monkeypatch, write_sql_connections, *, transport
         configured["ch"].update(
             driver=transport,
             port=9000 if transport == "native" else 8123,
-            transfer_staging_schema=None,
+            transfer_staging_schema="analytics",
         )
         return write_sql_connections(configured)
 
@@ -185,6 +207,7 @@ def execute_create_retry_target(monkeypatch, write_sql_connections, *, transport
     state.failure_mode = None
     state.empty_before_population = False
     state.source_scans = []
+    state.native_server_snapshots = []
     state.events = []
 
     def connect(config, **_kwargs):

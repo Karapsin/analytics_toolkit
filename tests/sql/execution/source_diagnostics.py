@@ -119,7 +119,7 @@ def test_query_failure_keeps_operation_metadata_and_source(
 
     cursor = types.SimpleNamespace(execute=execute, close=lambda: None)
     connection = types.SimpleNamespace(
-        cursor=lambda: cursor, close=lambda: None, rollback=lambda: None
+        cursor=lambda *args, **kwargs: cursor, close=lambda: None, rollback=lambda: None
     )
     monkeypatch.setattr(read_module, "get_sql_connection", lambda key: connection)
     with pytest.raises(RuntimeError) as caught:

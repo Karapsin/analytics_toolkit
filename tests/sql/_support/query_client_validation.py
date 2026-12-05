@@ -14,7 +14,7 @@ from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.backends.models import SourceColumn
 from analytics_toolkit.sql.connection.config import get_connection_config
 from analytics_toolkit.sql.connection.configuration_guards import check_connection_configuration
-from analytics_toolkit.sql.dml import query_input
+from analytics_toolkit.sql.dml import query_input, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input
 from analytics_toolkit.sql.dml.transfer.runtime import retry as transfer_retry
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
@@ -184,38 +184,58 @@ class QueryCodecClient:
         self.close_calls += 1
 
 
+class QueryCodecSession:
+    """Distinct connection handles over the shared fake database and SDK state."""
+
+    def __init__(self, client):
+        object.__setattr__(self, "_state", client)
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "closed", False)
+
+    def __getattr__(self, name):
+        return getattr(self._state, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._state, name, value)
+
+    def close(self):
+        assert not self.closed, "A fake query connection was closed twice."
+        object.__setattr__(self, "closed", True)
+        self._state.close()
+
+
 def install_query_client(  # noqa: PLR0913 -- select transport, raw type, input and existing-target state.
     monkeypatch, write_sql_connections, transport, native_type, values, *, exists=True
 ):
-    write_sql_connections(
-        {
-            **DEFAULT_SQL_CONNECTIONS,
-            "ch": {
-                **DEFAULT_SQL_CONNECTIONS["ch"],
-                "driver": transport,
-                "port": 9000 if transport == "native" else 8123,
-                "database": "analytics",
-                "transfer_staging_schema": None,
-                "ddl_defaults": {
-                    "regular": {
-                        "create_distributed_pair": False,
-                        "shard": {"engine": "MergeTree", "on_cluster": None},
-                    },
-                    "staging": {
-                        "create_distributed_pair": False,
-                        "shard": {"engine": "MergeTree", "on_cluster": None},
-                    },
+    configurations = {
+        **DEFAULT_SQL_CONNECTIONS,
+        "ch": {
+            **DEFAULT_SQL_CONNECTIONS["ch"],
+            "driver": transport,
+            "port": 9000 if transport == "native" else 8123,
+            "database": "analytics",
+            "transfer_staging_schema": None,
+            "ddl_defaults": {
+                "regular": {
+                    "create_distributed_pair": False,
+                    "shard": {"engine": "MergeTree", "on_cluster": None},
+                },
+                "staging": {
+                    "create_distributed_pair": False,
+                    "shard": {"engine": "MergeTree", "on_cluster": None},
                 },
             },
-        }
-    )
+        },
+    }
+    configurations["ch_source"] = deepcopy(configurations["ch"])
+    write_sql_connections(configurations)
     client = QueryCodecClient(transport, native_type, values, exists=exists)
 
     def connect(alias):
         config = get_connection_config(alias)
         check_connection_configuration(config)
         client.opens.append((alias, config.driver, config.host))
-        return client
+        return QueryCodecSession(client)
 
     def inspect(*_args):
         return [SourceColumn("payload", native_type)]
@@ -227,9 +247,10 @@ def install_query_client(  # noqa: PLR0913 -- select transport, raw type, input 
             yield RowBatch(["payload"], [(value,)])
         client.events.append("input_complete")
 
-    for module in (create, legacy, adaptive_input, transfer_retry):
+    for module in (create, legacy, adaptive_input, transfer_retry, query_native_checkpoint):
         monkeypatch.setattr(module, "get_sql_connection", connect)
     monkeypatch.setattr(query_input, "inspect_source_query_schema", inspect)
+    monkeypatch.setattr(create, "inspect_source_query_schema", inspect)
     monkeypatch.setattr(adaptive_input, "iter_source_batches", read)
     monkeypatch.setattr(get_backend_adapter("ch"), "after_create_table", lambda *_a, **_kw: None)
     return client

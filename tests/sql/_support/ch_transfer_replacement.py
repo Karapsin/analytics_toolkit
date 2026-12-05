@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 from copy import deepcopy
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from sqlglot import exp, parse_one
 from sqlglot.tokens import TokenType
 
 from tests.sql._support.assertions import strip_query_label
+from tests.sql._support.ch_native_casts import native_cast
 from tests.sql._support.reconfigure_conversion_scope import _name, _scope_sql
 from tests.sql._support.reconfigure_pair_scope import PairScopeClient
 
@@ -322,6 +324,8 @@ class _Connection:
         for host in hosts:
             if name in self.state.host_tables[host] and tree.args.get("exists"):
                 continue
+            if tree.args.get("replace"):
+                self.state.host_tables[host].pop(name, None)
             self.state._create(host, tree)
 
     def _drop_tables(self, tree, hosts):
@@ -426,12 +430,19 @@ def _predicate(expression, record):
         return _value(expression.this, record) and _value(expression.expression, record)
     if isinstance(expression, exp.Or):
         return _value(expression.this, record) or _value(expression.expression, record)
-    if isinstance(expression, exp.EQ):
-        return _value(expression.this, record) == _value(expression.expression, record)
     if isinstance(expression, exp.In):
         return _value(expression.this, record) in [
             _value(item, record) for item in expression.expressions
         ]
+    for kind, compare in (
+        (exp.EQ, operator.eq),
+        (exp.GTE, operator.ge),
+        (exp.GT, operator.gt),
+        (exp.LTE, operator.le),
+        (exp.LT, operator.lt),
+    ):
+        if isinstance(expression, kind):
+            return compare(_value(expression.this, record), _value(expression.expression, record))
     return _text_predicate(expression, record)
 
 
@@ -455,9 +466,36 @@ def _text_predicate(expression, record):
     return _UNKNOWN
 
 
+def _control_value(expression, record):
+    if isinstance(expression, exp.Neg):
+        return -_value(expression.this, record)
+    if isinstance(expression, exp.Cast):
+        return native_cast(
+            _value(expression.this, record),
+            expression.args["to"].sql(dialect=ClickHouseDialect),
+        )
+    if isinstance(expression, exp.Case):
+        return _case_value(expression, record)
+    if isinstance(expression, exp.Is):
+        return _value(expression.this, record) is _value(expression.expression, record)
+    if isinstance(expression, exp.Not):
+        return not _value(expression.this, record)
+    return _UNKNOWN
+
+
+def _case_value(expression, record):
+    for condition in expression.args.get("ifs", ()):
+        if _value(condition.this, record):
+            return _value(condition.args["true"], record)
+    return _value(expression.args["default"], record)
+
+
 def _value(expression, record):
-    if isinstance(expression, (exp.Alias, exp.Paren, exp.Cast)):
+    if isinstance(expression, (exp.Alias, exp.Paren)):
         return _value(expression.this, record)
+    control = _control_value(expression, record)
+    if control is not _UNKNOWN:
+        return control
     scalar = _literal_value(expression)
     if scalar is not _UNKNOWN:
         return scalar

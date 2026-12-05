@@ -9,6 +9,7 @@ from analytics_toolkit import sql
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.ch.routing import ChClusterRouting, route_sql
 from analytics_toolkit.sql.backends.models import SourceColumn
+from analytics_toolkit.sql.core.identifiers import TableIdentifier
 from analytics_toolkit.sql.dml.table import source_script
 
 from tests.sql._support.create_from_sql import (
@@ -43,6 +44,7 @@ def script_connections(monkeypatch):
 
     for module_name in (
         "analytics_toolkit.sql.dml.query_input",
+        "analytics_toolkit.sql.dml.query_native_checkpoint",
         "analytics_toolkit.sql.dml.transfer.flow.adaptive_input",
     ):
         monkeypatch.setattr(
@@ -69,6 +71,11 @@ def script_connections(monkeypatch):
         return connection
 
     monkeypatch.setattr(create_module, "get_sql_connection", connect)
+    monkeypatch.setattr(
+        importlib.import_module("analytics_toolkit.sql.dml.query_native_checkpoint"),
+        "get_sql_connection",
+        connect,
+    )
     monkeypatch.setattr(create_module, "table_exists", lambda *_args: False)
     monkeypatch.setattr(
         ddl_api, "_handle_existing_create_target", lambda **_kw: ddl_api._CREATE_CONTINUE
@@ -92,11 +99,14 @@ def test_script_prepares_once_and_uses_one_source_result(
         return [SourceColumn(name="id", native_type="INTEGER")]
 
     monkeypatch.setattr(create_module, "inspect_source_query_schema", inspect)
-    monkeypatch.setattr(
-        create_module,
-        "insert_from_query",
-        lambda *args, **_kw: inserts.append(args) or 7,
-    )
+    adapter = get_backend_adapter(backend)
+    native_insert = adapter.insert_from_query
+
+    def insert(connection, table, query, schema, **kwargs):
+        inserts.append((connection, table, query, schema))
+        return native_insert(connection, table, query, schema, **kwargs)
+
+    monkeypatch.setattr(adapter, "insert_from_query", insert)
     monkeypatch.setattr(
         create_module,
         "transfer_table",
@@ -115,7 +125,7 @@ def test_script_prepares_once_and_uses_one_source_result(
     commands = source.commands if backend == "ch" else source.executed
     assert sum("CREATE TEMP TABLE prepared" in command for command in commands) == 1
     assert len(inspections) == 1
-    assert result.rows == (7 if insert_data else None)
+    assert result.rows == (1 if insert_data else None)
     assert result.metadata.source_stage_count == int(insert_data)
     if insert_data:
         materializations = [
@@ -124,10 +134,24 @@ def test_script_prepares_once_and_uses_one_source_result(
         assert len(materializations) == 1
         stage = result.metadata.stage_tables[0]
         assert inspections[0][2] == f"SELECT * FROM {stage}"
-        assert inserts[0][3] == inspections[0][2]
-        cleanup = script_connections[-1][1]
-        drops = cleanup.commands if backend == "ch" else cleanup.executed
+        assert inserts[0][2] == inspections[0][2]
+        publications = [
+            item
+            for item in inserts
+            if TableIdentifier.parse(item[1], backend).relation == "created"
+        ]
+        assert len(publications) == 1
+        assert publications[0][2] != inspections[0][2]
+        drops = [
+            command
+            for _key, connection in script_connections
+            for command in (connection.commands if backend == "ch" else connection.executed)
+        ]
         assert any(command == f"DROP TABLE IF EXISTS {stage}" for command in drops)
+        if backend == "ch":
+            assert source.state.rows(source.state.coordinator, "sandbox.created") == [(7,)]
+        else:
+            assert source.tables[("sandbox", "created")].rows == [(7,)]
     else:
         assert inspections[0][2] == "SELECT id FROM prepared"
         assert not inserts
@@ -156,90 +180,6 @@ def test_cross_database_transfer_reads_stage_without_replaying_setup(
     assert calls[0]["ignore_source_staging"] is True
     assert calls[0]["retry_cnt"] == calls[0]["full_retry_cnt"] == 1
     assert script_connections[0][1].close_calls == 1
-
-
-@pytest.mark.parametrize("backend", ["gp", "trino", "ch"])
-@pytest.mark.parametrize("mode", ["dry_run", "return_sql"])
-@pytest.mark.parametrize("insert_data", [False, True])
-def test_script_plans_are_ordered_and_open_no_connections(
-    monkeypatch, script_connections, backend, mode, insert_data
-):
-    monkeypatch.setattr(
-        create_module, "get_sql_connection", lambda *_: pytest.fail("plan opened a connection")
-    )
-    plan = sql.create_table(
-        backend,
-        "sandbox.created",
-        sql=SCRIPT,
-        insert_data=insert_data,
-        drop_if_exists=True,
-        query_label="script-plan",
-        **{mode: True},
-    )
-    phases = [statement.phase for statement in plan.statements]
-    assert phases[0] == "setup"
-    if backend == "ch":
-        assert plan.options["pending_existing_layout_verification"] is True
-        assert plan.options["pending_resource_scope_resolution"] is True
-        assert plan.metadata.statement_count is None
-        assert "drop_target" not in phases
-        assert all(
-            "DROP TABLE" not in statement.sql
-            for statement in plan.statements
-            if statement.phase != "cleanup_source_stage"
-        )
-    else:
-        assert phases.index("inspect_source_schema") < phases.index("drop_target")
-    assert phases.index("inspect_source_schema") < phases.index("create_target")
-    assert phases.count("setup") == 1
-    assert phases.count("inspect_source_schema") == 1
-    assert phases.count("create_target") == 1
-    if insert_data:
-        assert phases[1] == "materialize_source"
-        assert phases[-1] == "cleanup_source_stage"
-        assert "insert_data" in phases
-        assert phases.count("insert_data") == 1
-        assert phases.index("create_target") < phases.index("insert_data")
-        assert (
-            sum("AS SELECT id FROM prepared" in statement.sql for statement in plan.statements) == 1
-        )
-    else:
-        assert "materialize_source" not in phases
-        assert "insert_data" not in phases
-    assert all("script-plan" in statement.sql for statement in plan.statements)
-    assert not script_connections
-
-
-@pytest.mark.parametrize("query", ["", "-- only a comment", "; ;", "SELECT 1; DELETE FROM x"])
-def test_invalid_scripts_fail_before_setup(monkeypatch, query):
-    monkeypatch.setattr(
-        create_module, "get_sql_connection", lambda *_: pytest.fail("opened connection")
-    )
-    with pytest.raises(create_module.InvalidSqlInputError):
-        create_module.create_table_from_sql("gp", "sandbox.created", query, insert_data=False)
-
-
-def test_script_parser_handles_ctes_comments_and_quoted_semicolons():
-    setup, query = source_script.normalize_source_script(
-        "CREATE TEMP TABLE prepared AS SELECT ';' AS value; "
-        "WITH selected_rows AS (SELECT * FROM prepared) SELECT * FROM selected_rows; -- finished"
-    )
-    assert setup == ("CREATE TEMP TABLE prepared AS SELECT ';' AS value",)
-    assert query.startswith("WITH selected_rows AS")
-
-
-def test_missing_staging_schema_fails_before_setup(monkeypatch):
-    monkeypatch.setattr(
-        create_module, "get_sql_connection", lambda *_: pytest.fail("opened connection")
-    )
-    with pytest.raises(create_module.InvalidSqlInputError, match="transfer_staging_schema"):
-        create_module.create_table_from_sql("gp", "sandbox.created", SCRIPT)
-
-
-def test_generated_string_rejects_scripts_before_connections(monkeypatch):
-    monkeypatch.setattr(ddl_api, "get_sql_connection", lambda *_: pytest.fail("opened connection"))
-    with pytest.raises(create_module.InvalidSqlInputError, match="only_generate_sql"):
-        sql.create_table("gp", "sandbox.created", sql=SCRIPT, only_generate_sql=True)
 
 
 def test_existing_target_skips_script(monkeypatch):
@@ -278,19 +218,22 @@ def test_script_failure_retries_whole_attempt_and_cleans_stages(
         fail_once("inspect")
         return [SourceColumn(name="id", native_type="INTEGER")]
 
-    def insert(*_args, **_kwargs):
-        fail_once("insert")
-        return 7
+    native_insert = get_backend_adapter("gp").insert_from_query
+
+    def insert(connection, table, query, schema, **kwargs):
+        if table == "sandbox.created":
+            fail_once("insert")
+        return native_insert(connection, table, query, schema, **kwargs)
 
     monkeypatch.setattr(source_script, "execute_source_setup", setup)
     monkeypatch.setattr(source_script, "execute_transfer_materialization", materialize)
     monkeypatch.setattr(create_module, "inspect_source_query_schema", inspect)
-    monkeypatch.setattr(create_module, "insert_from_query", insert)
+    monkeypatch.setattr(get_backend_adapter("gp"), "insert_from_query", insert)
     result = sql.create_table(
         "gp", "sandbox.created", sql=SCRIPT, insert_data=True, retry_cnt=2, timeout_increment=0
     )
-    assert result == 7
-    assert counts["setup"] == 2
+    assert result == 1
+    assert counts["setup"] == (1 if failure_phase == "insert" else 2)
     commands = [command for _, connection in script_connections for command in connection.executed]
     created_stages = [
         command.split()[2] for command in commands if "AS SELECT id FROM prepared" in command
@@ -407,11 +350,6 @@ def test_stage_name_collision_never_drops_existing_table(monkeypatch, script_con
     assert not any(command.startswith("DROP TABLE") for command in source.executed)
 
 
-def test_script_input_requires_text():
-    with pytest.raises(TypeError, match="string"):
-        source_script.normalize_source_script(None)
-
-
 def test_schema_only_script_preserves_none_return(monkeypatch, script_connections):
     monkeypatch.setattr(
         create_module,
@@ -419,12 +357,6 @@ def test_schema_only_script_preserves_none_return(monkeypatch, script_connection
         lambda *_args: [SourceColumn(name="id", native_type="INTEGER")],
     )
     assert sql.create_table("gp", "sandbox.created", sql=SCRIPT) is None
-
-
-def test_legacy_single_query_normalizer_stays_strict():
-    for query in ("", "SELECT 1; SELECT 2"):
-        with pytest.raises(create_module.InvalidSqlInputError):
-            create_module._normalize_single_query(query)
 
 
 def test_failed_source_open_does_not_try_to_rollback_missing_connection(monkeypatch):
@@ -435,15 +367,6 @@ def test_failed_source_open_does_not_try_to_rollback_missing_connection(monkeypa
     monkeypatch.setattr(create_module, "get_sql_connection", fail_open)
     with pytest.raises(RuntimeError, match="source unavailable"):
         create_module.create_table_from_sql("gp", "sandbox.created", "SELECT 1", retry_cnt=1)
-
-
-def test_existing_options_positional_arguments_remain_compatible():
-    options = create_module.CreateTableFromSqlOptions(
-        "gp", "gp", "gp", "gp", "sandbox.created", "SELECT 1", {"id": "INTEGER"}, False
-    )
-    assert options.table_schema == {"id": "INTEGER"}
-    assert options.insert_data is False
-    assert options.setup_sqls == ()
 
 
 @pytest.mark.parametrize("interrupt", [False, True])

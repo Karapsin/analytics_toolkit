@@ -30,6 +30,8 @@ from analytics_toolkit.sql.connection.errors import (
 )
 from sqlglot import exp
 
+from tests.sql._support.read_columns import column_stream
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
@@ -115,10 +117,15 @@ class _HttpClient:
         self.streams.append(sql)
         return _Stream()
 
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        return column_stream(self.query(sql, column_oriented=True, **kwargs))
+
     def create_insert_context(self, *, table: str, **_kwargs: Any) -> _InsertContext:
         return _InsertContext(table)
 
     def data_insert(self, context: _InsertContext) -> _InsertContext:
+        # Consume the replayable carrier at the fake transport boundary.
+        context.data = [tuple(row) for row in context.data]
         self.insert_contexts.append(context)
         return context
 

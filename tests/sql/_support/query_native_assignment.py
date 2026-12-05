@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib
 import ipaddress
+import json
 from copy import deepcopy
+from pathlib import Path
 
+from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends.models import SourceColumn
-from analytics_toolkit.sql.dml import query_native_assignment
+from analytics_toolkit.sql.dml import query_native_assignment, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input, attempt
 from analytics_toolkit.sql.dml.transfer.runtime import retry as transfer_retry
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
@@ -254,14 +257,22 @@ class QueryNativeConnection(NativeTransferConnection):
         super().__init__(database)
         self.alias = alias
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         return QueryNativeCursor(self)
 
     def close(self):
         self.database.closed.append(self)
 
 
-def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True):
+def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True, staging=True):
+    if staging:
+        path = Path(".connections")
+        configurations = json.loads(path.read_text())
+        configurations["gp"]["transfer_staging_schema"] = (
+            configurations["gp"].get("transfer_staging_schema") or "sandbox"
+        )
+        set_connections_path(path)
+        path.write_text(json.dumps(configurations))
     database = QueryNativeDatabase(rows, native_type=native_type, exists=exists)
     databases = {"gp": database, "gp_sandbox": database, "ch": database}
 
@@ -280,7 +291,14 @@ def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True):
             selected.python_selected_rows.append(decoded)
             yield RowBatch(columns, [decoded])
 
-    for module in (create, adaptive_input, attempt, transfer_retry, query_native_assignment):
+    for module in (
+        create,
+        adaptive_input,
+        attempt,
+        transfer_retry,
+        query_native_assignment,
+        query_native_checkpoint,
+    ):
         monkeypatch.setattr(module, "get_sql_connection", connect)
     monkeypatch.setattr(adaptive_input, "iter_source_batches", read)
     monkeypatch.setattr(attempt, "iter_source_batches", read)

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 import pandas as pd
 
 from analytics_toolkit import sql
+from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.pure_queries import is_pure_result_query
 from analytics_toolkit.sql.connection.config import get_connections_file_path
+from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
 
 from .create_table import CreateTablePlan
 from .errors import SqlExplorerConfigurationError
@@ -299,6 +302,35 @@ class ExplorerSession:
         state = self.export_state()
         if state.dataframe is not None:
             return state.dataframe.copy()
+        return cast("pd.DataFrame", self._export_result(state))
+
+    def export_to_file(self, path: Path, *, output_format: Literal["csv", "excel"]) -> None:
+        """Stream eligible uncached reads; retain cached and command export semantics."""
+        state = self.export_state()
+        selected = state.database or self.database
+        streaming = (
+            state.dataframe is None
+            and state.plan.route is ExecutionRoute.READ
+            and is_pure_result_query(
+                state.plan.full_execution_sql,
+                get_backend_adapter(selected.backend).sqlglot_dialect,
+            )
+        )
+        if streaming:
+            self._export_result(state, file_output=(path, output_format))
+            return
+        dataframe = self.export_dataframe()
+        if output_format == "excel":
+            dataframe.to_excel(path, index=False)
+        else:
+            dataframe.to_csv(path, index=False)
+
+    def _export_result(
+        self,
+        state: ExplorerExportState,
+        *,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None = None,
+    ) -> pd.DataFrame | None:
         selected = state.database or self.database
         with self.journal.action(
             selected.connection_key,
@@ -309,14 +341,19 @@ class ExplorerSession:
             context={"metadata": journal_context(selected.connection_key)},
         ) as action:
             try:
-                return self._export_dataframe()
+                return self._export_dataframe(state=state, file_output=file_output)
             except BaseException:
                 if self.last_query is not None and self.last_query.state == "cancelled":
                     action.record["cancelled"] = True
                 raise
 
-    def _export_dataframe(self) -> pd.DataFrame:
-        state = self.export_state()
+    def _export_dataframe(
+        self,
+        *,
+        state: ExplorerExportState | None = None,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None = None,
+    ) -> pd.DataFrame | None:
+        state = state or self.export_state()
 
         plan = state.plan
         operation_database = state.database or self.database
@@ -326,29 +363,16 @@ class ExplorerSession:
         self.active_query = ExplorerQueryState(query_label, plan.route, started_at, None, "running")
         self._active_database = operation_database
         self._cancellation_requested_for = None
-        common_options = {
-            "retry_cnt": 1,
-            "timeout_increment": 0,
-            "query_label": query_label,
-            "return_metadata": True,
-        }
         try:
-            if plan.route is ExecutionRoute.READ:
-                result = sql.read(
-                    operation_database.connection_key,
-                    plan.full_execution_sql,
-                    **common_options,
-                )
-            else:
-                result = sql.execute_read(
-                    operation_database.connection_key,
-                    plan.full_execution_sql,
-                    **common_options,
-                )
-            dataframe = self._result_dataframe(result)
-        except BaseException:
+            dataframe = self._invoke_export_operation(
+                plan, operation_database, query_label, file_output
+            )
+        except BaseException as exc:
             final_state: QueryState = (
-                "cancelled" if self._cancellation_requested_for == query_label else "failed"
+                "cancelled"
+                if isinstance(exc, AsyncSqlCancelled)
+                or self._cancellation_requested_for == query_label
+                else "failed"
             )
             self.last_query = ExplorerQueryState(
                 query_label, plan.route, started_at, monotonic(), final_state
@@ -368,6 +392,39 @@ class ExplorerSession:
             if self.active_query_label is None:
                 self._active_database = None
         return dataframe
+
+    @staticmethod
+    def _invoke_export_operation(
+        plan: ExplorerExecutionPlan,
+        operation_database: DatabaseSelection,
+        query_label: str,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None,
+    ) -> pd.DataFrame | None:
+        common_options = {
+            "retry_cnt": 1,
+            "timeout_increment": 0,
+            "query_label": query_label,
+            "return_metadata": True,
+        }
+        if file_output is not None:
+            path, output_format = file_output
+            sql.read(
+                operation_database.connection_key,
+                plan.full_execution_sql,
+                **common_options,
+                export_only=True,
+                **{"to_excel" if output_format == "excel" else "to_csv": str(path)},
+            )
+            return None
+        if plan.route is ExecutionRoute.READ:
+            result = sql.read(
+                operation_database.connection_key, plan.full_execution_sql, **common_options
+            )
+        else:
+            result = sql.execute_read(
+                operation_database.connection_key, plan.full_execution_sql, **common_options
+            )
+        return ExplorerSession._result_dataframe(result)
 
     @staticmethod
     def _result_dataframe(result: object) -> pd.DataFrame:

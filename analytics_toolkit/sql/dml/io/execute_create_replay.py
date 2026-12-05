@@ -78,6 +78,7 @@ def prepare_execute_create_input(
             options.source_sql,
             query_label=options.query_label,
             force_freeze=True,
+            source_values_in_python=False,
         ),
         connection_ref,
         cache,

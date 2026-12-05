@@ -30,7 +30,7 @@ def test_query_creation_rejects_unusable_positional_schema_before_ddl(monkeypatc
     client = install(monkeypatch)
     monkeypatch.setattr(query_input, "inspect_source_query_schema", lambda *_a: columns)
     with pytest.raises(InvalidSqlInputError, match="uniquely named"):
-        run()
+        run(source_key="ch")
     assert not client.commands
 
 
@@ -56,7 +56,7 @@ def test_query_recovery_manifest_failure_preserves_primary_error_checkpoint_and_
     try:
         with backend_operation() as operation:
             with pytest.raises(ConnectionError, match="uncertain structural") as caught:
-                run(schema={"id": "Int8"})
+                run(schema={"id": "Int8"}, source_key="ch_source")
             assert caught.value is primary
             assert not operation.resources.get("connection_configuration_guards")
         assert len(retained) == 1

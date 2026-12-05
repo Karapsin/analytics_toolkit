@@ -238,17 +238,34 @@ At a single caret after `select` at line end, Tab completes the line to `select 
 (including one trailing space). The next Tab inserts a new line and `from ` at
 the same indentation. Both shortcuts accept absent or existing trailing whitespace,
 including when the current SELECT follows unfinished SQL elsewhere in the editor.
-For Trino, this shortcut inserts `from iceberg.` instead, ready for a schema name.
+For Trino, this shortcut inserts `from ` and opens catalog autocomplete.
+Accepting a catalog inserts its name followed by `.` and opens its schema menu;
+accepting a schema appends `.` and opens tables from that schema.
 These two contexts are case-insensitive.
 
 In the editor, Tab is conditional:
 
-1. If the completion menu is open, Tab accepts its highlighted suggestion.
-   Otherwise the two exact SELECT shortcuts above take precedence.
+1. The two exact SELECT shortcuts above take precedence. Otherwise, if the
+   completion menu is open, Tab accepts its highlighted suggestion.
 2. If the cursor has one matching suggestion, Tab inserts it immediately.
 3. If the cursor has multiple matches, Tab opens the suggestion menu.
 4. If metadata is needed, Tab requests it and applies the same one-or-many rule.
 5. Otherwise, Tab performs normal indentation.
+
+Automatic SQL completion is enabled by default. After an edit or cursor-context
+change, a debounced popup offers eligible names even with an empty prefix. It
+never inserts a single match automatically. Suggestions inside comments and
+string literals, or with multiple cursors, are suppressed. Escape dismisses the
+popup until another edit, cursor-context change, or manual request. Disable
+**Show SQL autocomplete automatically** in Settings to keep only manual completion.
+Explicitly accepted namespace completions continue to the next menu even with
+automatic popups disabled.
+
+Candidates are filtered to the current SQL scope and typed prefix before ranking.
+The most frequently accepted suggestions appear first, with alphabetical ties.
+Counts persist locally by connection and namespace/table identity; showing a
+popup or executing SQL does not increment them. Aliases and CTEs remain limited
+to the current query scope.
 
 SQL completion menus sit below the active SQL row, or above it when space below
 is limited, and follow scrolling and terminal resizing without covering that row.
@@ -270,23 +287,27 @@ one option remains editable until Tab or Enter accepts it. Up and Down move the
 highlight, and Escape closes the menu. Local keyword completion uses lower-case
 SQL keywords and does not query a database. Backend metadata completion supports
 Trino catalogs, schemas, and tables; Greenplum schemas and tables; and ClickHouse
-databases and tables. On every launch, background discovery refreshes catalogs,
-schemas, and table names for the selected connection while saved names remain
-available. Same-request lookups from
+databases and tables. Opening a connection reads only top-level names: GP schemas,
+CH databases, or Trino catalogs. Deeper metadata is fetched only for the
+namespace/table being used, and every successful extraction is saved, including
+columns. Previously saved metadata has no timer expiry; successful user SQL
+updates only the affected objects. Same-request lookups from
 multiple tabs fan out from one metadata operation. Closing a tab removes its
 queued callbacks without affecting other subscribers. Every cursor-position or
 text change cancels that tab’s pending metadata request; the server query is
 cancelled when no other subscriber still needs it. Dismissed requests cannot
 reopen the menu, including after the cursor returns to its old position. Metadata never replaces
 the visible user-query status.
+Metadata failures remain in private diagnostics; they do not open error panes or
+replace notices in the terminal interface. A failed lookup keeps saved names.
 
 Table completion is available only after `FROM`, `JOIN`, `UPDATE`, or `INTO`.
 There is no minimum table-name prefix length. Saved snapshots are filtered
 locally; without a snapshot, Tab requests names using the complete typed prefix
 in the current catalog/database/schema. Prefixes match literally, ignoring case;
 characters such as `%` and `_` do not act as SQL wildcards. An empty prefix lists
-all names in that scope. Live-query results are cached for 60 seconds; narrower
-prefixes filter locally, and backspacing beyond the fetched prefix requests a broader result. A catalog,
+all names in that scope. Saved scoped listings are filtered locally without
+time-based refresh. A catalog,
 database, or schema change permits a new lookup; changing the SQL clause or
 cursor position reuses matching cached names.
 
@@ -314,18 +335,27 @@ closing quote, Tab leaves the quoted identifier intact.
 Escaped quote characters and dots inside a quoted name remain part of its identity.
 Database table names retain that identity when offered alongside CTEs.
 Press Tab or Ctrl+Space immediately after `alias.` to list all columns from that
-source; typing the dot alone does not open the menu. A prefix after the dot filters
-the suggestions. Aliases with or without AS work for physical tables and CTEs.
+source. With automatic autocomplete enabled, typing the dot opens the menu too.
+A prefix after the dot filters the suggestions. Aliases with or without AS work for physical tables and CTEs.
 Ambiguous unqualified
 columns are offered with their source qualifier. Tab requests columns through
 a separate `SELECT * FROM <table> LIMIT 1` probe for each uncached source table,
 without executing the editor SQL. This requires SELECT access and may read one
 row, whose values are discarded. Empty tables still provide column names.
 ClickHouse probes include materialized and alias columns; HTTP connections use
-JSON metadata so empty results retain their names. Suggestions remain sorted
-alphabetically. Failed probes use the existing completion error notice, with no
-catalog-query fallback or automatic retry. Results share the database metadata
-queue/cache and expire after 60 seconds or when DDL invalidates the cache.
+JSON metadata so empty results retain their names. A failed probe, or one exceeding
+five seconds, is cancelled before a fresh metadata-only fallback. Failures remain
+in private diagnostics rather than terminal error notices. Successfully extracted
+column names are saved and reused across launches without timer expiry; successful
+user SQL updates the affected table's metadata. Frequency ranking uses accepted
+suggestions, with alphabetical ties.
+For an unqualified Greenplum table, the metadata worker first resolves the
+physical relation through the effective search path. A table found in `public`
+is cached under `public`, even when `current_schema()` names another schema.
+Explicit schema names never reuse another schema's columns. Successful SQL and
+DDL invalidate affected unqualified bindings so nearer relations can shadow
+older ones. Ranking reuses resolved bindings without metadata queries; CTE and
+derived outputs retain local completion identities.
 Unresolvable SQL and recursive outputs without determinable names are omitted.
 
 For example, `|` marks the caret before requesting completion:
@@ -459,7 +489,7 @@ first; Find/Replace and completion overlays close before focus navigation.
 
 Completion and namespace browsing use names-only queries, without relation-size
 functions, row counts, or distributed-statistics lookups. Catalog, schema, and
-literal name-prefix filters apply at discovery. Greenplum partition children
+namespace filters apply at discovery; literal name prefixes filter saved names locally. Greenplum partition children
 are hidden when their logical parent is accessible; parent tables and views
 remain available. Full `sql.show_tables` calls retain their statistics and
 output shape while explicit schema/table filters narrow their base queries.
@@ -470,54 +500,41 @@ inserting SQL. Unqualified ClickHouse table completion searches only the current
 database; an explicit database prefix searches that database. Database discovery
 uses a SELECT from `system.databases`, including with automatic cluster routing.
 
-Every launch loads saved names immediately. On first activation, a connection's
-background worker discovers visible catalogs, schemas/databases, and table names,
-one namespace at a time. Each complete successful listing, including an empty
-listing, is marked scanned. Partial cluster results never replace or prune complete
-snapshots or mark a scan successful. The last complete names remain available
-with an incomplete notice. Partial scans release their lease and retry with
-bounded backoff, even without another usage event; a complete recovery clears
-its own notice while preserving newer operation or file notices. Failed or partial
-status survives relaunch during retry backoff. Relaunching, reopening tabs, or switching back to a connection
-resumes incomplete discovery without rescanning completed namespaces.
+Every launch loads saved names immediately. On connection activation, the
+background worker reads only the top-level names: Greenplum schemas, ClickHouse
+databases, or Trino catalogs. Entering or completing a specific catalog loads
+its schemas; using a schema loads its tables; using a table loads its columns.
+Unqualified names use the effective current/default namespace. No unrelated
+namespace or descendant is scanned in advance.
 
-Successful user queries update a separate metadata ledger using the query
-journal's object references. A previously scanned namespace is refreshed only
-when it has new query activity and at least 24 hours have passed since its last
-successful scan. Table use also marks its parent schema/database and catalog as
-used. Refreshing a catalog's schema names does not rescan unused schemas; newly
-discovered namespaces receive their initial scan. Due refreshes run while the
-connection remains active and resume on its next activation.
+Every complete successful listing, including an empty one, is saved. Partial
+cluster results never replace or prune complete snapshots or mark a scan
+successful. The last complete names remain available after a failed or partial
+lookup, without a terminal error notice. Another explicit use can retry the
+missing scope; no background timer repeatedly retries inactive scopes.
 
-References missing from saved metadata receive immediate, targeted discovery.
-Successful CREATE, DROP, RENAME, ALTER, and SELECT INTO also refresh affected
-namespaces immediately and invalidate affected column caches, bypassing the
-24-hour wait. Failed, cancelled, and internal metadata queries do not count as
-usage. Form-based creation and exports that rerun SQL do count. Unsupported or
-ambiguous references never trigger a speculative full scan.
+Saved metadata has no timer expiry. Successful user SQL updates only the
+catalogs, schemas, tables and columns it references or changes. Successful
+CREATE, DROP, RENAME, ALTER and SELECT INTO invalidate or update only affected
+objects. Failed, cancelled, and internal metadata queries do not trigger metadata
+refresh or count toward completion frequency. Historical query replay never
+causes a startup namespace crawl. Form-based creation and exports that rerun SQL
+retain their successful-query metadata handling. Ambiguous references never
+trigger a speculative full scan.
 
-Names, scan state, query-use times, and journal replay checkpoints are stored transactionally in
+Names, completeness state and accepted-suggestion counts are stored locally in
 `.sql_explorer/metadata.sqlite3`, beside the selected `.connections` file.
-Snapshots and scan state are isolated by connection configuration and namespace; changing the
-connection configuration prevents reuse of its old snapshots. Credentials, SQL
-text, and query results are not stored. Configuration changes rebind every tab
-sharing the connection, and stale or cancelled workers cannot publish names or notices.
-Unavailable or corrupt storage produces
-a notice while Explorer continues with in-memory metadata.
+Snapshots are isolated by connection configuration and exact namespace/table
+identity; changing the connection configuration prevents reuse of old snapshots.
+The metadata store does not contain credentials, query SQL or result rows.
+Configuration changes rebind tabs sharing the connection, and stale or cancelled
+workers cannot publish names. Unavailable or corrupt storage is recorded in
+private diagnostics while Explorer continues with in-memory metadata.
 
-The metadata identity is versioned. Upgrading from older, potentially normalized
-metadata rebuilds names and scan state while preserving query history. Successful
-refreshes replace names, including dropped objects;
-failed refreshes retain saved names, show a notice, and retry with increasing
-delays from one minute up to one hour. Concurrent workers share scan claims.
-Query activity arriving during a scan is retained for subsequent refresh.
-
-Complete schema snapshots support local completion for any prefix. Namespaces
-without a snapshot use a live names-only query with the complete typed prefix,
-including an empty prefix. Prefix-limited and column caches still expire after 60 seconds;
-narrower prefixes reuse the fetched names across SQL clauses and tabs. Saved
-schema snapshots remain usable until refreshed. Column discovery keeps row counts
-disabled. Size/count details are fetched only by consumers that request them.
+Complete saved scoped listings support every prefix locally, including an empty
+prefix. Same-scope requests across tabs share one live operation. Column discovery
+keeps row counts disabled. Size/count details are fetched only by consumers that
+request them.
 
 ## Commands
 
@@ -653,7 +670,7 @@ N, Escape, and mouse controls remain available.
 ## Settings
 
 Enter `settings` (or `:settings`) in the command pane to edit the run shortcut,
-mutation confirmation, keyboard mode, results position, and both result-pane
+mutation confirmation, automatic autocomplete, keyboard mode, results position, and both result-pane
 sizes. Choose results below or to the right of the editor; sizes are in terminal
 rows and columns respectively. Leave a size blank for automatic sizing.
 

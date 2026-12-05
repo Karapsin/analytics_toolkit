@@ -221,6 +221,9 @@ class OutageClient:
     def query_df_stream(self, sql: str, **kwargs: Any) -> Any:
         return self._run("query_df_stream", sql, kwargs)
 
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        return self._run("query_column_stream", sql, kwargs)
+
     def insert(self, table: str, data: Any, column_names: Any, **kwargs: Any) -> Any:
         return self._binary("insert", table, data, column_names, kwargs)
 

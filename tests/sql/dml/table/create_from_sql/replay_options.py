@@ -15,9 +15,10 @@ def _create(backend, *, native="BIGINT", retry_cnt=2, chunk_size=None):
     table = "iceberg.sandbox.events" if backend == "trino" else "sandbox.events"
     column = "id" if backend == "trino" else "payload"
     return create_table_from_sql(
-        backend,
+        backend + "_source",
         table,
         f"SELECT {column} FROM {table}",
+        table_db=backend,
         table_schema={column: native},
         insert_data=True,
         drop_target_if_exists=True,

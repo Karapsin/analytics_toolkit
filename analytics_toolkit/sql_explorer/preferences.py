@@ -51,6 +51,9 @@ def apply_preferences(
         app.capture_mouse(None)
     for owner in app._workspaces.values():  # noqa: SLF001
         app._update_editor_status(owner)  # noqa: SLF001
+        if not settings.aggressive_autocomplete:
+            app._stop_automatic_completion(owner)  # noqa: SLF001
+            owner.completion_menu.action_close()
     app._install_primary_binding(settings.run_binding)  # noqa: SLF001
     workspace.results_orientation = settings.results_orientation
     workspace.result_sizes.update(

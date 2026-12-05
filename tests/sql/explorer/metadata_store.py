@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -38,3 +39,59 @@ def test_invalid_snapshot_payload_is_rejected(tmp_path: Path, payload: str) -> N
         connection.execute("UPDATE snapshots SET names = ?", (payload,))
     with pytest.raises(ValueError, match="Invalid cached metadata"):
         store.load()
+
+
+def test_column_snapshots_refresh_intent_and_acceptance_counts_are_identity_scoped(tmp_path):
+    store = MetadataStore(tmp_path, "first")
+    other = MetadataStore(tmp_path, "other")
+    key = json.dumps(("lake", "sales", "orders"))
+    assert store.column_names(key) is None
+    assert not store.columns_stale(key)
+    store.mark_columns_stale((key,))
+    assert store.columns_stale(key)
+    store.save_columns(key, ())
+    assert store.column_names(key) == ()
+    assert not store.columns_stale(key)
+    assert other.column_names(key) is None
+    store.accept_completion("orders")
+    store.accept_completion("orders")
+    assert store.acceptance_counts() == {"orders": 2}
+    assert other.acceptance_counts() == {}
+    store.mark_columns_stale((key,))
+    store.forget_columns((key,))
+    assert store.column_names(key) is None
+    assert not store.columns_stale(key)
+
+
+@pytest.mark.parametrize(
+    ("parent", "names"),
+    [
+        (("catalog", "", ""), ("other",)),
+        (("schema", "lake", ""), ("other",)),
+        (("table", "lake", "sales"), ("other",)),
+    ],
+)
+def test_complete_parent_prunes_only_removed_columns_and_refresh_markers(tmp_path, parent, names):
+    store = MetadataStore(tmp_path, "first")
+    removed = json.dumps(("lake", "sales", "orders"))
+    kept = json.dumps(("other", "other", "other"))
+    marker = json.dumps(("lake", "sales", "not_extracted"))
+    for key in (removed, kept):
+        store.save_columns(key, ("id",))
+    store.mark_columns_stale((removed, kept, marker))
+    store.update(parent, names)
+    assert store.column_names(removed) is None
+    assert not store.columns_stale(removed)
+    assert not store.columns_stale(marker)
+    assert store.column_names(kept) == ("id",)
+    assert store.columns_stale(kept)
+
+
+@pytest.mark.parametrize("payload", ["[1]", "{}", '"columns"'])
+def test_invalid_cached_column_payload_is_rejected(tmp_path, payload):
+    store = MetadataStore(tmp_path, "first")
+    store.save_columns("table", ("id",))
+    with closing(store.connect()) as connection, connection:
+        connection.execute("UPDATE column_snapshots SET names=?", (payload,))
+    with pytest.raises(ValueError, match="Invalid cached column"):
+        store.column_names("table")

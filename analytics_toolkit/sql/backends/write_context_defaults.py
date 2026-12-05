@@ -17,6 +17,13 @@ def requires_destination_timezone(adapter: Any, schema: dict[str, str]) -> bool:
     return False
 
 
+def requires_query_timezone_profile(
+    adapter: Any, source_backend: str, schema: dict[str, str]
+) -> bool:
+    """Keep historical query profiling separate from destination-zone binding."""
+    return source_backend != "ch" and adapter.requires_destination_timezone(schema)
+
+
 def requires_dataframe_timezone(adapter: Any, df: Any) -> bool:
     del adapter, df
     return False

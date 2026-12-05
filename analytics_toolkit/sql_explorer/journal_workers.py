@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
+from analytics_toolkit.general.logging import _private_time_print
 from analytics_toolkit.sql.execution.cancellation import cancel_scope_queries
 
 if TYPE_CHECKING:
@@ -82,6 +83,7 @@ class JournalMetadataProvider:
         )
 
 
+@_private_time_print()
 def cancel_metadata(
     scope: SqlCancellationScope,
     journal: QueryJournal | None,

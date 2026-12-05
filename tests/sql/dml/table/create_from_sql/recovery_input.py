@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import shutil
 from copy import deepcopy
 
 import pytest
 from analytics_toolkit import sql
-from analytics_toolkit.sql.core.replay_spool import ReplaySpool
 
 from tests.conftest import DEFAULT_SQL_CONNECTIONS
 from tests.sql._support.adaptive_transfer import track_spools
@@ -48,21 +46,24 @@ def test_public_self_replacement_retains_certified_input_after_terminal_publicat
             )
 
         assert caught.value is failure
+        retained = failure.analytics_toolkit_sql_retained_query_checkpoints
+        assert retained["row_count"] == len(rows)
+        assert retained["final_stage"]
         assert submissions
-        assert database.python_selected_rows == rows
-        assert len(database.python_reads) == 1
-        assert len(paths) == 1
-        manifest = paths[0].parent / "manifest.json"
-        assert manifest.is_file(), "Certified self-source input was discarded after mutation"
-        recovered = ReplaySpool.open_retained(manifest)
-        try:
-            assert [row for batch in recovered.iter_batches(1) for row in batch.rows] == rows
-            assert recovered.row_count == 2
-        finally:
-            recovered.close()
-        assert "Retained certified query input checkpoint" in capsys.readouterr().out
+        assert database.python_selected_rows == []
+        assert database.python_reads == []
+        assert paths == []
+        checkpoints = {
+            identity: table
+            for identity, table in database.tables.items()
+            if identity not in {("sandbox", "events"), ("sandbox", "source_rows")}
+        }
+        assert checkpoints, "Certified native self-source was discarded after mutation"
+        assert any(
+            table.rows == [{"payload": row[0]} for row in rows] for table in checkpoints.values()
+        )
+        assert "Retaining native query checkpoints" in capsys.readouterr().out
         assert database.opened
         assert len(database.closed) == len(database.opened)
     finally:
-        for path in paths:
-            shutil.rmtree(path.parent, ignore_errors=True)
+        assert paths == []

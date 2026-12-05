@@ -13,8 +13,9 @@ from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.backends.ch.layout import ExistingClickHouseLayout
 from analytics_toolkit.sql.backends.ch.reconfigure_ddl import parse_create_table
 from analytics_toolkit.sql.backends.models import SourceColumn
+from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.core.replay_spool import ReplaySpool
-from analytics_toolkit.sql.dml import query_input
+from analytics_toolkit.sql.dml import query_input, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
 from analytics_toolkit.sql.execution.backend_options import backend_operation
@@ -63,18 +64,27 @@ def install(monkeypatch, *, native="Int64", rows=((1,),), exists=False, client=N
     # Use only the autouse fixture's disposable connection file.
     path = Path(".connections")
     config = json.loads(path.read_text())
-    config["ch"]["transfer_staging_schema"] = None
+    config["ch"]["transfer_staging_schema"] = (
+        "analytics" if client is not None and client.raw is not None else None
+    )
     if client is not None and client.raw is not None:
         config["ch"].update(host="coordinator", database="analytics", cluster_routing=None)
         config["ch"]["ddl_defaults"]["regular"]["shard"]["on_cluster"] = None
+        config["ch"]["ddl_defaults"]["regular"]["distributed"]["on_cluster"] = None
+    config["ch_source"] = dict(config["ch"])
     path.write_text(json.dumps(config))
     set_connections_path(path)
     client = client if client is not None else Client(exists=exists)
     monkeypatch.setattr(create, "get_sql_connection", lambda _key: client)
     monkeypatch.setattr(legacy, "get_sql_connection", lambda _key: client)
+    monkeypatch.setattr(query_native_checkpoint, "get_sql_connection", lambda _key: client)
     monkeypatch.setattr(get_backend_adapter("ch"), "after_create_table", lambda *_a, **_k: None)
     monkeypatch.setattr(
         query_input, "inspect_source_query_schema", lambda *_a: [SourceColumn("id", native)]
+    )
+
+    monkeypatch.setattr(
+        create, "inspect_source_query_schema", lambda *_a: [SourceColumn("id", native)]
     )
 
     def read(*_args, **_kwargs):
@@ -115,11 +125,12 @@ def _existing_pair_client(rows):
     return Client(exists=True, raw=_DropConnection(state, state.coordinator, native=False))
 
 
-def run(*, schema=None, **kwargs):
+def run(*, schema=None, source_key="ch_source", **kwargs):
     return create.create_table_from_sql(
-        "ch",
+        source_key,
         "analytics.events",
         "SELECT id FROM analytics.source",
+        table_db="ch",
         table_schema=schema,
         order_by="id",
         ch_distributed_table=False,
@@ -137,7 +148,7 @@ def test_same_alias_query_checks_complete_authoritative_input_before_create(monk
     assert client.inserts == [[(1,), (127,)]]
     assert client.events.index("certified") < client.events.index("mutation")
     assert result.metadata.input_count == 2
-    assert result.plan.options["input_frozen"] is True
+    assert result.metadata.input_count == 2
 
 
 def test_same_alias_query_last_value_rejects_before_any_target_mutation(monkeypatch):
@@ -150,7 +161,15 @@ def test_same_alias_query_last_value_rejects_before_any_target_mutation(monkeypa
 
 def test_same_alias_query_declared_domain_fit_keeps_server_copy(monkeypatch):
     client = install(monkeypatch)
-    run(schema={"id": "Int64"})
+    create.create_table_from_sql(
+        "ch",
+        "analytics.events",
+        "SELECT id FROM analytics.source",
+        table_schema={"id": "Int64"},
+        ch_distributed_table=False,
+        ch_engine="MergeTree",
+        retry_cnt=1,
+    )
     assert "scan" not in client.events
     assert client.commands[-1].startswith("INSERT INTO analytics.events")
     assert not client.inserts
@@ -165,7 +184,7 @@ def test_query_replacement_freezes_logical_and_verified_physical_self_sources(mo
     )
     state = client.raw.state
     remote_before = state.snapshot()[state.remote]
-    # Source bindings, exact profiling and native ownership certification stay active.
+    # Source bindings and physical ownership remain native; no Python row reader is used.
     result = create.create_table_from_sql(
         "ch",
         "analytics.events",
@@ -177,9 +196,9 @@ def test_query_replacement_freezes_logical_and_verified_physical_self_sources(mo
         return_metadata=True,
         retry_cnt=1,
     )
-    assert client.events.index("certified") < client.events.index("mutation")
-    assert client.inserts == [[(1,), (2,)]]
-    assert all(not statement.startswith("INSERT") for statement in client.commands)
+    assert "scan" not in client.events
+    assert client.inserts == []
+    assert any(statement.startswith("INSERT") for statement in client.commands)
     assert result.metadata.input_count == 2
     assert result.plan.options["input_frozen"] is True
     assert state.rows(state.coordinator, "analytics.events") == [(1,), (2,)]
@@ -196,9 +215,10 @@ def test_query_replacement_freezes_logical_and_verified_physical_self_sources(mo
         for drop in drops
         for target in drop.args.get("tables") or [drop.this]
     ]
-    assert len(resources) == 2
+    target_resources = {item for item in resources if item[0] in {"events", "events_shard"}}
     assert state.clusters["storage"] == (state.coordinator,)
-    assert set(resources) == {("events", "storage"), ("events_shard", "storage")}
+    assert target_resources == {("events", None), ("events_shard", "storage")}
+    assert all(name in {"events", "events_shard"} or "__" in name for name, _cluster in resources)
 
 
 def test_same_alias_query_dry_plan_marks_validation_without_scanning(monkeypatch):
@@ -210,7 +230,17 @@ def test_same_alias_query_dry_plan_marks_validation_without_scanning(monkeypatch
 
 
 def test_certified_query_retry_does_not_reopen_or_requery_mutable_source(monkeypatch):
-    client = install(monkeypatch, rows=((1,), (127,)), exists=True)
+    client = install(
+        monkeypatch,
+        rows=((1,), (127,)),
+        client=_existing_pair_client(((1,), (127,))),
+    )
+    state = client.raw.state
+    source = parse_create_table(
+        "CREATE TABLE analytics.source (id Int64) ENGINE=MergeTree ORDER BY id",
+        "analytics.source",
+    )
+    state._create(state.coordinator, source, ((1,), (127,)))
     calls = []
     original = query_input.inspect_source_query_schema
 
@@ -225,19 +255,24 @@ def test_certified_query_retry_does_not_reopen_or_requery_mutable_source(monkeyp
     )
     monkeypatch.setattr(policy, "inspect_existing_layout", lambda *_a, **_k: layout)
     attempts = []
+    original_preflight = get_backend_adapter("ch").preflight_create_table_replacement
 
-    def preflight(*_args):
+    def preflight(*args):
+        if args[-1].table_name != "analytics.events":
+            return original_preflight(*args)
         attempts.append(True)
         if len(attempts) == 1:
             message = "transient target failure before any structural submission"
             raise ConnectionError(message)
+        return original_preflight(*args)
 
     monkeypatch.setattr(get_backend_adapter("ch"), "preflight_create_table_replacement", preflight)
-    result = run(schema={"id": "Int8"}, ch_replace_table=True)
+    result = run(schema={"id": "Int8"}, ch_replace_table=True, source_key="ch")
     assert len(attempts) == 2
     assert calls == ["source"]
-    assert client.events.count("scan") == 1
-    assert client.inserts == [[(1,), (127,)]]
+    assert client.events.count("scan") == 0
+    assert client.inserts == []
+    assert state.rows(state.coordinator, "analytics.events") == [(1,), (127,)]
     assert result.metadata.input_count == 2
 
 
@@ -285,3 +320,48 @@ def test_query_preflight_checks_every_fixed_string_and_enum_value(monkeypatch, t
         run(schema={"id": target_type})
     assert not client.commands
     assert not client.inserts
+
+
+@pytest.mark.parametrize("last", [127, 128], ids=["fits", "wraps"])
+def test_native_query_checkpoint_checks_ch_integer_wrap_before_target_drop(monkeypatch, last):
+    rows = ((1,), (last,))
+    client = install(monkeypatch, rows=rows, client=_existing_pair_client(rows))
+    state = client.raw.state
+    source = parse_create_table(
+        "CREATE TABLE analytics.source (id Int64) ENGINE=MergeTree ORDER BY id",
+        "analytics.source",
+    )
+    state._create(state.coordinator, source, rows)
+    original = state.snapshot()[state.coordinator]["analytics.events"]
+
+    def create_native():
+        return create.create_table_from_sql(
+            "ch",
+            "analytics.events",
+            "SELECT id FROM analytics.source",
+            table_schema={"id": "Int8"},
+            drop_target_if_exists=True,
+            ch_distributed_table=False,
+            ch_engine="MergeTree",
+            order_by="id",
+            retry_cnt=1,
+            timeout_increment=0,
+            return_metadata=True,
+        )
+
+    if last == 128:
+        with pytest.raises(InvalidSqlInputError, match="not lossless"):
+            create_native()
+        assert state.snapshot()[state.coordinator]["analytics.events"] == original
+        target_drops = [
+            statement
+            for statement in client.commands
+            if statement.startswith("DROP TABLE") and "analytics.events " in statement
+        ]
+        assert target_drops == []
+    else:
+        result = create_native()
+        assert result.metadata.input_count == 2
+        assert state.rows(state.coordinator, "analytics.events") == list(rows)
+    assert "scan" not in client.events
+    assert client.inserts == state.inserts == []

@@ -27,6 +27,7 @@ class RecordingCursor:
         self.enter_calls = 0
         self.exit_calls = 0
         self.exit_error: BaseException | None = None
+        self._rows: list[tuple[int]] = []
 
     def __enter__(self):
         self.enter_calls += 1
@@ -43,9 +44,15 @@ class RecordingCursor:
         self.connection.executed.append((statement, parameters))
         if self.connection.execute_error is not None:
             raise self.connection.execute_error
+        self._rows = [(1,)]
 
     def fetchall(self) -> list[tuple[int]]:
-        return [(1,)]
+        return self.fetchmany(len(self._rows))
+
+    def fetchmany(self, size: int = 1) -> list[tuple[int]]:
+        rows = self._rows[:size]
+        self._rows = self._rows[size:]
+        return rows
 
     def close(self) -> None:
         self.close_calls += 1
@@ -76,7 +83,8 @@ class RecordingConnection:
         self.close_calls = 0
         self.bulk_rows: list[tuple[Any, ...]] = []
 
-    def cursor(self) -> RecordingCursor:
+    def cursor(self, *args: Any, **kwargs: Any) -> RecordingCursor:
+        del args, kwargs
         self.cursor_calls += 1
         if self.cursor_error is not None:
             raise self.cursor_error

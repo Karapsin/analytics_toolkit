@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 from contextlib import nullcontext
+from copy import copy
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -13,9 +14,13 @@ from typing import Any
 import pandas as pd
 import pytest
 from analytics_toolkit.general import set_connections_path
+from analytics_toolkit.sql.backends.ch.reconfigure_ddl import parse_create_table
+from sqlglot import exp
 
 from tests.sql._support.assertions import strip_query_label as _strip_query_label
 from tests.sql._support.ch_drop_scope import DropScopeState, _DropConnection
+from tests.sql._support.ch_transfer_replacement import _Result
+from tests.sql.backends.ch._support.native_text_engine import NativeTextEngine
 
 ch_ctas_module = importlib.import_module("analytics_toolkit.sql.backends.ch.create_table_as")
 
@@ -70,6 +75,86 @@ class _SingletonDropScopeState(DropScopeState):
         return super().insert_rows(host, table, rows)
 
 
+class _CtasEngine(NativeTextEngine):
+    @staticmethod
+    def _cast(value, native):
+        if value is None:
+            return None
+        if native == "Float64":
+            return float(value)
+        if native == "String":
+            return value if isinstance(value, bytes) else str(value)
+        if native.startswith("Decimal"):
+            return Decimal(str(value))
+        return value
+
+    def _case(self, node, environment):
+        for branch in node.args["ifs"]:
+            if self.evaluate(branch.this, environment):
+                return self.evaluate(branch.args["true"], environment)
+        default = node.args.get("default")
+        return self.evaluate(default, environment) if default is not None else None
+
+    def evaluate(self, node, environment):
+        def evaluate(item):
+            return self.evaluate(item, environment)
+
+        if isinstance(node, exp.Cast):
+            return self._cast(evaluate(node.this), node.args["to"].sql(dialect="clickhouse"))
+        if isinstance(node, exp.Case):
+            return self._case(node, environment)
+        if isinstance(node, exp.Is):
+            return evaluate(node.this) is evaluate(node.expression)
+        if isinstance(node, exp.In):
+            return evaluate(node.this) in [evaluate(item) for item in node.expressions]
+        if isinstance(node, exp.Literal) and not node.is_string:
+            return Decimal(node.this) if "." in node.this else int(node.this)
+        return super().evaluate(node, environment)
+
+
+class _CtasConnection(_DropConnection):
+    def _metadata(self, name, hosts):
+        records = super()._metadata(name, hosts)
+        if name == "system.databases":
+            records += [
+                {"_shard_num": position, "name": "default", "engine": "Atomic"}
+                for position, _host in enumerate(hosts, 1)
+            ]
+        return records
+
+    def _select(self, select):
+        if isinstance(select, exp.Subquery):
+            return self._select(select.this)
+        if (
+            select.args.get("from_") is None
+            or any(table.db == "system" for table in select.find_all(exp.Table))
+            or any(
+                item.name.lower() in {"serveruuid", "tcpport", "hostname"}
+                for item in select.find_all(exp.Anonymous)
+            )
+        ):
+            return super()._select(select)
+        records, names = self._source(select)
+        engine = _CtasEngine(None)
+        where = select.args.get("where")
+        if where is not None:
+            records = [record for record in records if engine.evaluate(where.this, record)]
+        expressions = select.expressions
+        if len(expressions) == 1 and isinstance(expressions[0], exp.Count):
+            return _Result([(len(records),)], [expressions[0].alias_or_name])
+        if len(expressions) == 1 and isinstance(expressions[0], exp.Star):
+            rows = [tuple(record[name] for name in names) for record in records]
+        else:
+            names = [item.alias_or_name for item in expressions]
+            rows = [
+                tuple(engine.evaluate(item, record) for item in expressions) for record in records
+            ]
+        limit = select.args.get("limit")
+        if limit is not None:
+            rows = rows[: int(limit.expression.this)]
+        return _Result(rows, names)
+
+
 class FakeClickHouseClient:
     def __init__(self) -> None:
         self.commands: list[str] = []
@@ -82,6 +167,35 @@ class FakeClickHouseClient:
         self.table_ddls: dict[str, str] = {}
         self.data_inserts: list[tuple[str, list[str], list[tuple[Any, ...]]]] = []
         self.ownership_connection: _DropConnection | None = None
+        self.native_sessions: list[FakeClickHouseClient] = []
+
+    def enable_native_storage(self, state=None):
+        state = state or _SingletonDropScopeState()
+        state.clusters.update(core=(state.coordinator,), **{"{cluster}": (state.coordinator,)})
+        source = parse_create_table(
+            "CREATE TABLE default.events_source (dt Date, id UInt64, amount Decimal(18, 4)) "
+            "ENGINE=MergeTree ORDER BY id",
+            "default.events_source",
+        )
+        state._create(state.coordinator, source, [(date(2026, 1, 1), 1, Decimal("1.2500"))])
+        self.ownership_connection = _CtasConnection(state, state.coordinator, native=False)
+        self.native_sessions.append(self)
+        path = Path(".connections")
+        config = json.loads(path.read_text())
+        config["ch"].update(host="coordinator", transfer_staging_schema="default")
+        path.write_text(json.dumps(config))
+        set_connections_path(path)
+        return state
+
+    def checkpoint_connection(self):
+        assert self.ownership_connection is not None
+        session = copy(self)
+        session.close_calls = 0
+        session.ownership_connection = _CtasConnection(
+            self.ownership_connection.state, self.ownership_connection.host, native=False
+        )
+        self.native_sessions.append(session)
+        return session
 
     def command(
         self,
@@ -93,7 +207,7 @@ class FakeClickHouseClient:
         self._track_table_ddl(sql)
         body = _strip_query_label(sql)
         if self.ownership_connection is not None and body.startswith(
-            ("CREATE TABLE", "DROP TABLE")
+            ("CREATE TABLE", "DROP TABLE", "INSERT INTO")
         ):
             self.ownership_connection.command(sql, settings=settings)
         if self.insert_error is not None and sql.startswith("INSERT INTO"):
@@ -157,6 +271,7 @@ class FakeClickHouseClient:
         raise AssertionError(message)
 
     def query_df_stream(self, query: str) -> Any:
+        assert not self.native_sessions, "Native SQL copy must not read source payloads"
         self.queries.append(query)
         frame = pd.DataFrame({"dt": [date(2026, 1, 1)], "id": [1], "amount": [Decimal("1.2500")]})
         return nullcontext(iter([frame]))
@@ -217,5 +332,11 @@ def fake_client(monkeypatch: pytest.MonkeyPatch) -> FakeClickHouseClient:
         ch_ctas_module,
         "get_sql_connection",
         lambda connection_key: client,
+    )
+    checkpoint = importlib.import_module("analytics_toolkit.sql.dml.query_native_checkpoint")
+    monkeypatch.setattr(
+        checkpoint,
+        "get_sql_connection",
+        lambda *_args, **_kwargs: client.checkpoint_connection(),
     )
     return client

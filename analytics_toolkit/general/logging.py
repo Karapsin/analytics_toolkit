@@ -20,6 +20,17 @@ _TIME_PRINT_LOGGER_NAME = "analytics_toolkit"
 _time_print_level = "info"
 _time_print_sink = "print"
 _time_print_clock: Callable[[], datetime] = datetime.now
+_time_print_private: ContextVar[bool] = ContextVar("time_print_private", default=False)
+
+
+@contextmanager
+def _private_time_print() -> Iterator[None]:
+    """Keep internal metadata diagnostics out of the caller's terminal/log sink."""
+    token = _time_print_private.set(True)
+    try:
+        yield
+    finally:
+        _time_print_private.reset(token)
 
 
 @dataclass(frozen=True)
@@ -53,7 +64,7 @@ def time_print(
     """Print a timestamped message with optional filtering and context."""
 
     normalized_level = _normalize_time_print_level(level)
-    if not enabled or not _should_print_level(normalized_level):
+    if _time_print_private.get() or not enabled or not _should_print_level(normalized_level):
         return
 
     current_time = _time_print_clock()

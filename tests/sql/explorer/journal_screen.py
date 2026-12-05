@@ -76,7 +76,11 @@ def test_journal_filter_search_preview_and_open_preserve_editor(tmp_path: Path) 
             await pilot.click("#journal-filter")
             await wait_for_ui_workers(pilot, screen.workers)
             await pilot.pause()
-            assert len(screen.records) == 2
+            assert sum(record["origin"] == "user" for record in screen.records) == 1
+            assert sum(record["origin"] == "background" for record in screen.records) == 1
+            assert all(
+                record["origin"] in {"user", "background", "metadata"} for record in screen.records
+            )
             search = screen.query_one("#journal-search", Input)
             search.value = "orders"
             await pilot.pause()

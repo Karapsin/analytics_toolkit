@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -110,7 +111,18 @@ def test_outage_native_batch_survives_a_sqlglot_dialect_gap(outage: Any, monkeyp
     configure(cluster_routing=None)
     module = importlib.import_module("analytics_toolkit.sql.backends.ch.outage_client")
     original = module.parse_one
+    original_stream = Client.query_column_stream
     submitted = []
+    closed = []
+
+    @contextmanager
+    def stream(client: Any, statement: str, **kwargs: Any) -> Any:
+        submitted.append(statement)
+        with original_stream(client, statement, **kwargs) as batches:
+            try:
+                yield batches
+            finally:
+                closed.append(statement)
 
     def parse(statement: str, **kwargs: Any) -> Any:
         if statement == "SELECT 1":
@@ -119,11 +131,15 @@ def test_outage_native_batch_survives_a_sqlglot_dialect_gap(outage: Any, monkeyp
         return original(statement, **kwargs)
 
     monkeypatch.setattr(module, "parse_one", parse)
+    monkeypatch.setattr(Client, "query_column_stream", stream)
     monkeypatch.setattr(
-        Client, "command", lambda _client, value, **_kwargs: submitted.append(value)
+        Client,
+        "command",
+        lambda *_args, **_kwargs: pytest.fail("Discarded SELECT used eager command transport"),
     )
     sql.execute("ch", "SELECT 1", retry_cnt=1)
     assert submitted == ["SELECT 1"]
+    assert closed == ["SELECT 1"]
 
 
 def test_outage_native_deep_sql_is_not_rejected_by_frontend_grouping_limits(

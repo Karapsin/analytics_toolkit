@@ -215,6 +215,11 @@ class NativeClickHouseClient:
     ) -> AbstractContextManager[Iterator[pd.DataFrame]]:
         return _NativeDataFrameStream(self._client, sql, settings)
 
+    def query_column_stream(self, sql: str, *, settings: Any = None) -> Any:
+        from .column_stream import native_columns  # noqa: PLC0415 -- native transport cycle.
+
+        return native_columns(self._client, sql, settings=settings)
+
     def insert_df(
         self,
         table: str,
@@ -223,7 +228,9 @@ class NativeClickHouseClient:
         settings: Mapping[str, Any] | None = None,
     ) -> Any:
         query = _insert_query(table, column_names)
-        rows = list(df.itertuples(index=False, name=None))
+        for _ in df.itertuples(index=False, name=None):
+            pass
+        rows = (row for row in df.itertuples(index=False, name=None))
         kwargs = {"settings": dict(settings)} if settings else {}
         return self._client.execute(query, rows, **kwargs)
 
@@ -238,20 +245,11 @@ class NativeClickHouseClient:
         if column_type_names is not None and len(column_type_names) != len(column_names):
             message = "column_type_names must match column_names."
             raise ValueError(message)
-        if column_type_names is not None:
-            from .insert import normalize_typed_row  # noqa: PLC0415
+        from .native_insert_rows import driver_rows  # noqa: PLC0415 -- native codec initialization.
 
-            types = dict(zip(column_names, column_type_names))
-            data = [normalize_typed_row(column_names, row, types) for row in data]
-        data, string_settings = _prepare_binary_string_insert(
-            self._client,
-            data,
-            column_type_names,
-        )
-        execution_settings = dict(settings or {})
-        execution_settings.update(string_settings or {})
-        kwargs = {"settings": execution_settings} if execution_settings else {}
-        return self._client.execute(_insert_query(table, column_names), data, **kwargs)
+        rows = driver_rows(self._client, data, column_names, column_type_names, _as_insert_bytes)
+        kwargs = {"settings": dict(settings)} if settings else {}
+        return self._client.execute(_insert_query(table, column_names), rows, **kwargs)
 
     def close(self) -> None:
         if self._closed:

@@ -676,7 +676,7 @@ class SqlEditor(TextArea):
             if event.key == "enter":
                 application.action_complete()
             elif event.key == "escape":
-                menu.action_close()
+                application._dismiss_completion(workspace_for(self))  # noqa: SLF001 -- editor/app lifecycle.
             else:
                 menu.move_highlight(-1 if event.key == "up" else 1)
             return

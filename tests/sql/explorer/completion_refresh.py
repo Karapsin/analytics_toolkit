@@ -183,7 +183,8 @@ def test_metadata_notice_clears_on_finish_cancel_and_preserves_newer_notice() ->
                 workspace.completion_epoch,
             )
             assert "Loading" not in str(notice.render())
-            assert "metadata failed" in str(notice.render())
+            assert "metadata failed" not in str(notice.render())
+            assert not workspace.metadata_incomplete_notice
 
     asyncio.run(exercise())
 

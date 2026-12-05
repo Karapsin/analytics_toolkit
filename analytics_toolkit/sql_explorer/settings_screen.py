@@ -44,7 +44,7 @@ class SettingsScreen(ModalScreen[Optional[str]]):
     DEFAULT_CSS = """
     SettingsScreen { align: center middle; background: $background 75%; }
     #settings-dialog {
-        width: 88; max-width: 95%; height: 41; max-height: 95%;
+        width: 88; max-width: 95%; height: 42; max-height: 95%;
         border: solid $accent; background: $panel; padding: 1 2;
     }
     #settings-title { height: 1; text-style: bold; color: $accent; }
@@ -96,6 +96,11 @@ class SettingsScreen(ModalScreen[Optional[str]]):
                     id="settings-confirm",
                 )
                 yield Static("Editor", classes="settings-section")
+                yield BooleanCheckbox(
+                    "Show SQL autocomplete automatically",
+                    settings.aggressive_autocomplete,
+                    id="settings-autocomplete",
+                )
                 yield BooleanCheckbox(
                     "Keyboard mode (disable editor mouse actions)",
                     settings.keyboard_mode,
@@ -188,6 +193,7 @@ class SettingsScreen(ModalScreen[Optional[str]]):
         self.query_one("#settings-run-binding", Input).value = defaults.run_binding
         self.query_one("#settings-confirm", Checkbox).value = defaults.confirm_mutations
         self.query_one("#settings-keyboard", Checkbox).value = defaults.keyboard_mode
+        self.query_one("#settings-autocomplete", Checkbox).value = defaults.aggressive_autocomplete
         self.query_one("#settings-orientation", Select).value = defaults.results_orientation
         self.query_one("#settings-horizontal-size", Input).value = ""
         self.query_one("#settings-vertical-size", Input).value = ""
@@ -204,6 +210,7 @@ class SettingsScreen(ModalScreen[Optional[str]]):
                 ),
                 confirm_mutations=self.query_one("#settings-confirm", Checkbox).value,
                 keyboard_mode=self.query_one("#settings-keyboard", Checkbox).value,
+                aggressive_autocomplete=self.query_one("#settings-autocomplete", Checkbox).value,
                 results_orientation=str(self.query_one("#settings-orientation", Select).value),
                 horizontal_size=_result_size(
                     self.query_one("#settings-horizontal-size", Input).value, "Height"

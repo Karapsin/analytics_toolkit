@@ -3,6 +3,7 @@ from __future__ import annotations
 from analytics_toolkit import sql
 from analytics_toolkit.sql.execution.retry_cleanup import cleanup_preserving_error, mark_sql_error
 
+from tests.sql._support.read_column_stream import frame_column_stream
 from tests.sql._support.retries import (
     CloseFailureConnection,
     FakeConnection,
@@ -100,7 +101,7 @@ def test_read_preserves_terminal_error_when_rollback_and_close_fail(
         raise RuntimeError(message)
 
     adapter = read_sql_module.get_backend_adapter("gp")
-    monkeypatch.setattr(adapter, "read_dataframe", fail_read)
+    monkeypatch.setattr(adapter, "iter_read_columns", fail_read)
     monkeypatch.setattr(adapter, "rollback_quietly", fail_rollback)
 
     with pytest.raises(FakeUndefinedTableError) as caught:
@@ -121,17 +122,17 @@ def test_read_returns_established_result_when_close_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     connection = CloseFailureConnection("success")
-    expected = pd.DataFrame({"value": [1]})
+    expected = pd.DataFrame({"value": pd.array([1], dtype="Int64")})
     attempts: list[str] = []
     sleeps: list[float] = []
     monkeypatch.setattr(read_sql_module, "get_sql_connection", lambda _key: connection)
     monkeypatch.setattr(retry_module.time, "sleep", sleeps.append)
 
-    def read(conn: FakeConnection, *_args: object, **_kwargs: object) -> pd.DataFrame:
+    def read(conn: FakeConnection, *_args: object, **_kwargs: object):
         attempts.append(conn.name)
-        return expected
+        return frame_column_stream(expected)
 
-    monkeypatch.setattr(read_sql_module.get_backend_adapter("gp"), "read_dataframe", read)
+    monkeypatch.setattr(read_sql_module.get_backend_adapter("gp"), "iter_read_columns", read)
 
     result = sql.read("gp", "SELECT 1 AS value", retry_cnt=3, timeout_increment=5)
 
@@ -150,18 +151,18 @@ def test_read_retries_original_transient_failure_despite_failed_close(
     connections = [first, second]
     attempts: list[str] = []
     sleeps: list[float] = []
-    expected = pd.DataFrame({"value": [2]})
+    expected = pd.DataFrame({"value": pd.array([2], dtype="Int64")})
     monkeypatch.setattr(read_sql_module, "get_sql_connection", lambda _key: connections.pop(0))
     monkeypatch.setattr(retry_module.time, "sleep", sleeps.append)
 
-    def read(conn: FakeConnection, *_args: object, **_kwargs: object) -> pd.DataFrame:
+    def read(conn: FakeConnection, *_args: object, **_kwargs: object):
         attempts.append(conn.name)
         if conn is first:
             message = "temporary connection failure"
             raise ConnectionError(message)
-        return expected
+        return frame_column_stream(expected)
 
-    monkeypatch.setattr(read_sql_module.get_backend_adapter("gp"), "read_dataframe", read)
+    monkeypatch.setattr(read_sql_module.get_backend_adapter("gp"), "iter_read_columns", read)
 
     result = sql.read("gp", "SELECT 2 AS value", retry_cnt=2, timeout_increment=5)
 

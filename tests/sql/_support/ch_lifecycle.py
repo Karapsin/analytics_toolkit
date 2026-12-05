@@ -14,6 +14,7 @@ from tests.sql._support.ch_transfer_replacement import (
     _Result,
     _validate_memory_storage,
 )
+from tests.sql._support.read_columns import column_stream
 from tests.sql._support.reconfigure_conversion_scope import _name, _scope_sql
 
 
@@ -37,6 +38,9 @@ def _validate_storage_columns(create):
 
 
 class LifecycleConnection(_DropConnection):
+    def query_column_stream(self, statement, **kwargs):
+        return column_stream(self.query(statement, **kwargs))
+
     def query(self, statement, settings=None, **kwargs):
         body = strip_query_label(statement)
         prefix = "DESCRIBE TABLE ("

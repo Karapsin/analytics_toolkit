@@ -136,16 +136,21 @@ def test_coordinator_uses_one_lookup_and_filters_extensions_locally() -> None:
     longer = replace(request, prefix="sample_o")
     shorter = replace(request, prefix="sam")
     assert coordinator.cached(longer) == ("sample_one",)
-    assert coordinator.cached(shorter) is None
+    assert coordinator.cached(shorter) == (
+        "sample_one",
+        "sample_two",
+        "sampletable_one",
+        "sampletable_two",
+    )
     coordinator.enqueue(longer)
     coordinator.enqueue(shorter)
-    _wait_for(lambda: len(provider.table_calls) == 2)
+    assert len(provider.table_calls) == 1
 
     changed = replace(request, schema="other")
     changed_done = Event()
     coordinator.enqueue(changed, on_success=lambda _result: changed_done.set())
     assert changed_done.wait(2)
-    assert len(provider.table_calls) == 3
+    assert len(provider.table_calls) == 2
     coordinator.stop()
 
 
@@ -172,23 +177,25 @@ def test_duplicate_requests_are_skipped_while_one_request_is_in_flight() -> None
     coordinator.stop()
 
 
-def test_trino_bootstrap_runs_catalog_then_each_schema_serially() -> None:
+def test_trino_bootstrap_reads_catalogs_without_descendant_scans() -> None:
     provider = FakeProvider()
     coordinator = CompletionCoordinator("trino", "trino", provider=provider)
     coordinator.start_bootstrap()
-    _wait_for(lambda: len(provider.calls) == 3 and coordinator.snapshot()[2] is False)
+    _wait_for(lambda: len(provider.calls) == 1 and coordinator.snapshot()[2] is False)
 
     assert provider.calls[0] == "catalog"
-    assert set(provider.calls[1:]) == {"schema:iceberg", "schema:hive"}
+    assert provider.calls[1:] == []
     assert provider.max_active == 1
     assert coordinator.known_catalogs() == ("hive", "iceberg")
-    assert coordinator.cached_schemas("iceberg") == ("analytics", "sandbox")
+    assert coordinator.cached_schemas("iceberg") is None
     coordinator.stop()
 
 
 def test_conditional_tab_completion_navigation_acceptance_and_escape() -> None:
     async def exercise() -> None:
-        application = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        application = SqlExplorerApp(session)
         async with application.run_test() as pilot:
             editor = application.query_one(SqlEditor)
             editor.text = "SEL"
@@ -358,7 +365,7 @@ def test_app_table_lookup_uses_full_prefix_and_rejects_stale_result() -> None:
             await pilot.press("ctrl+space")
             _wait_for(lambda: len(provider.table_calls) == 1)
             await pilot.pause()
-            assert provider.table_calls[0][0] == "sampletable"
+            assert provider.table_calls[0][0] == ""
 
             application.query_one(CompletionMenu).action_close()
             editor.text = "SELECT * FROM other_context"
@@ -380,12 +387,15 @@ def test_cursor_change_cancels_inflight_and_fresh_cache_handles_backspace() -> N
         def list_tables(self, **kwargs: object) -> tuple[str, ...]:
             started.set()
             release.wait(2)
-            return super().list_tables(**kwargs)
+            super().list_tables(**kwargs)
+            return ("sample_one", "sample_other", "sample_two")
 
     provider = SlowProvider()
 
     async def exercise() -> None:
-        application = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        application = SqlExplorerApp(session)
         async with application.run_test() as pilot:
             assert application._completion is not None
             application._completion.stop()
@@ -415,7 +425,7 @@ def test_cursor_change_cancels_inflight_and_fresh_cache_handles_backspace() -> N
             editor.text = "SELECT * FROM sampl"
             editor.cursor_location = (0, len(editor.text))
             await pilot.press("ctrl+space")
-            _wait_for(lambda: len(provider.table_calls) == 3)
+            _wait_for(lambda: len(provider.table_calls) == 2)
             await pilot.pause()
             assert menu.is_open
 
@@ -424,7 +434,7 @@ def test_cursor_change_cancels_inflight_and_fresh_cache_handles_backspace() -> N
             editor.cursor_location = (0, len(editor.text))
             await pilot.press("ctrl+space")
             await pilot.pause()
-            assert len(provider.table_calls) == 3
+            assert len(provider.table_calls) == 2
 
     asyncio.run(exercise())
 
@@ -447,7 +457,9 @@ def test_metadata_failure_does_not_remove_local_keyword_completion() -> None:
 
 def test_app_completion_request_defensive_paths() -> None:
     async def exercise() -> None:
-        application = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        application = SqlExplorerApp(session)
         async with application.run_test() as pilot:
             stub = _install_stub(application)
             editor = application.query_one(SqlEditor)

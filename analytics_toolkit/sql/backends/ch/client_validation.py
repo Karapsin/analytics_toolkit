@@ -629,21 +629,12 @@ def _prepare_row(codecs: _ClientCodecs, row: Sequence[Any]) -> tuple[Any, ...]:
     return prepared
 
 
-def _prepared_batch(codecs: _ClientCodecs, batch: Any) -> list[tuple[Any, ...]]:
-    import pandas as pd  # noqa: PLC0415 -- dataframe input is already in memory.
+def _prepared_batch(codecs: _ClientCodecs, batch: Any) -> Sequence[Sequence[Any]]:
+    from .validation_rows import prepared_rows  # noqa: PLC0415 -- lazy publication geometry.
 
-    from .insert import normalize_typed_batch  # noqa: PLC0415 -- actual dataframe publication.
-
-    if isinstance(batch, pd.DataFrame):
-        names = [name for name, _native in codecs.schema]
-        if len(batch.columns) != len(names) or set(batch.columns) != set(names):
-            message = "ClickHouse encoder dataframe does not match the actual writer schema."
-            raise ClientWriteValidationError(message)
-        batch = normalize_typed_batch(
-            batch, codecs.normalization, native_transport=codecs.driver == "native"
-        ).loc[:, names]
-        return [_prepare_row(codecs, row) for row in batch.itertuples(index=False, name=None)]
-    return [_prepare_row(codecs, row) for row in batch]
+    return prepared_rows(
+        batch, [name for name, _native in codecs.schema], lambda row: _prepare_row(codecs, row)
+    )
 
 
 def _encode_http_batch(codecs: _ClientCodecs, rows: Sequence[Sequence[Any]]) -> list[int]:
@@ -673,8 +664,8 @@ def _encode_http_batch(codecs: _ClientCodecs, rows: Sequence[Sequence[Any]]) -> 
 def _native_batch_context(
     codecs: _ClientCodecs, rows: Sequence[Sequence[Any]]
 ) -> tuple[Any, Sequence[Sequence[Any]]]:
-    from .native_client import (  # noqa: PLC0415 -- exact preprocessing also used by publication.
-        _prepare_binary_string_insert,
+    from .validation_rows import (  # noqa: PLC0415 -- shared publication String codec.
+        binary_prepared_rows,
     )
 
     if codecs.active_context is None:
@@ -683,12 +674,12 @@ def _native_batch_context(
     base_settings = _native_base_settings(codecs.connection)
     if base_settings is not None:
         context.client_settings, context.settings = base_settings
-    rows, settings = _prepare_binary_string_insert(
+    context.client_settings = dict(context.client_settings)
+    rows = binary_prepared_rows(
         SimpleNamespace(client_settings=context.client_settings),
         rows,
         [codecs.normalization[name] for name, _native in codecs.schema],
     )
-    context.client_settings = {**context.client_settings, **(settings or {})}
     return context, rows
 
 

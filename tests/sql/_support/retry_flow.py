@@ -49,7 +49,7 @@ class FailingSourceConnection:
         self.cursor_obj = FailingSourceCursor(error)
         self.rollback_calls = 0
 
-    def cursor(self) -> FailingSourceCursor:
+    def cursor(self, **_kwargs) -> FailingSourceCursor:
         return self.cursor_obj
 
     def rollback(self) -> None:

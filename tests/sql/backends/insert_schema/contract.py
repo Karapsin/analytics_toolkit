@@ -235,7 +235,7 @@ def test_insert_dataframe_batch_delegates_normalized_rows(
 
     assert calls[0][0:3] == ("adapter", "connection", "schema.target")
     assert list(calls[0][3]) == ["id", "value"]
-    assert calls[0][4] == [(1, "a"), (2, "b")]
+    assert list(calls[0][4]) == [(1, "a"), (2, "b")]
     assert calls[0][-1]["trino_insert_chunk_size"] == 10
 
 

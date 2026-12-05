@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from struct import pack
 from types import SimpleNamespace
 from typing import Any
 
@@ -46,3 +47,17 @@ def http_query_context(**kwargs: Any) -> Any:
         context.query_tz = None
         context.active_tz = None
     return context
+
+
+def http_dynamic_wire(member: str, payload: bytes, extra_prefix: bytes = b"") -> bytes:
+    """Match the selected SDK's Dynamic discriminator ordering from its prefix."""
+    from clickhouse_connect.datatypes.registry import get_from_name  # noqa: PLC0415
+
+    encoded = member.encode()
+    prefix = pack("<Q", 2) + bytes([1, len(encoded)]) + encoded + pack("<Q", 0) + extra_prefix
+    state = get_from_name("Dynamic").read_column_prefix(http_source(prefix), http_query_context())
+    member_name = get_from_name(member).name
+    discriminator = next(
+        index for index, datatype in enumerate(state.variant_types) if datatype.name == member_name
+    )
+    return prefix + bytes([discriminator]) + payload
