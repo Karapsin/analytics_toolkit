@@ -460,6 +460,28 @@ Only an explicit user waiver for the current batch permits
 the reason in the commit without creating a successful validation receipt; it
 does not bypass path safety, signatures, writer leases, or GitHub merge gates.
 
+### Owner waiver for source review
+
+An owner can accept the named findings and listed unfinished scopes for one
+exact signed feature commit. First fold the feature's changelog with
+`git-workflow waiver-fold`, commit the two reported paths using the normal
+checks, and freeze the review plan for that head. Run
+`git-workflow waiver-request` and inspect its private owner preview, which
+contains every finding and unfinished scope. The exact owner command in that
+preview must be posted by the repository owner on a repository issue, followed
+by a blank line and the reason for accepting the listed risks.
+
+Use `git-workflow waiver-bind --waiver-comment-id <id>` to verify the decision.
+Complete any required SQL Explorer visual review, then use
+`git-workflow waiver-push`. Source-first visuals bind to the verified owner
+decision. GitHub checks the owner comment at admission and again before merge,
+and the merge commit records the waiver ID and PR. Editing or deleting the
+decision, changing the commit or dev base, or changing the local review
+evidence requires fresh authorization. Protected policy and release
+preparation still require independent review. The feature needs exact-head
+fast checks, and the release still needs the full validation and both index
+verifications.
+
 SQL Explorer production or visual-harness changes also require the private
 visual receipt created by `visual-workflow`. The capture runs headlessly on the
 current Linux, macOS, or Windows host, using the checkout's Python environment.

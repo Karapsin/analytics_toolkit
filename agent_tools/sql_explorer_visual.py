@@ -186,10 +186,11 @@ def visual_review_required(paths: list[str]) -> bool:
 
 
 def _source_approval(root: Path) -> dict[str, str] | None:
-    """Bind source-first captures to the final signed, converged source approval."""
+    """Bind source-first captures to the final source review or owner decision."""
     from agent_tools import (  # noqa: PLC0415 - reviewer imports visual helpers.
         local_review,
         sessions,
+        source_waiver,
     )
 
     if not sessions.load(root):
@@ -199,13 +200,19 @@ def _source_approval(root: Path) -> dict[str, str] | None:
             return None
         sessions.clean(root)
         head = sessions.run(root, "git", "rev-parse", "HEAD")
-        receipt = local_review.verified(root, head)
+        if source_waiver.active(root, head):
+            waiver = source_waiver.verified(root)
+            payload = waiver["request"]["subject"]
+            identity = source_waiver.protocol(root).digest(waiver)
+        else:
+            receipt = local_review.verified(root, head)
+            payload = receipt["payload"]
+            identity = local_review.protocol(root).digest(receipt)
         if sessions.run(root, "git", "rev-parse", "HEAD") != head:
             raise VisualReviewError("Source changed while verifying final source approval")
-        payload = receipt["payload"]
         return {
             **{key: str(payload[key]) for key in ("head", "base", "tree", "task_digest")},
-            "receipt_sha256": local_review.protocol(root).digest(receipt),
+            "receipt_sha256": identity,
         }
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         raise VisualReviewError(

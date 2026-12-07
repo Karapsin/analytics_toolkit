@@ -388,6 +388,36 @@ def _ordered_results(wave: dict[str, Any]) -> list[dict[str, Any]]:
     return [latest[chunk["id"]] for chunk in wave["manifest"]["chunks"] if chunk["id"] in latest]
 
 
+def waiver_inventory(
+    root: Path, subject: dict[str, str], plan: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Read authenticated discovery evidence without creating a review verdict."""
+    state = _read(root)
+    plan_sha = review_chunks.plan_digest(plan)
+    waves = [
+        wave
+        for wave in state["waves"]
+        if wave["subject"] == subject and wave["plan_sha256"] == plan_sha
+    ]
+    outcomes = {
+        event["chunk_id"]: (event.get("result"), wave["iteration"]["recorded_findings"])
+        for wave in waves
+        for event in wave["outcomes"]
+    }
+    unfinished = {}
+    for chunk in plan["chunks"]:
+        scope = chunk["id"]
+        if scope not in outcomes:
+            unfinished[scope] = "no-result"
+            continue
+        result, known = outcomes[scope]
+        if result is not None and _findings([result]):
+            unfinished[scope] = "findings"
+        elif result is None or not _complete_chunk(result["payload"], known):
+            unfinished[scope] = "incomplete"
+    return _known(root, subject, state), unfinished
+
+
 def _complete_chunk(payload: dict[str, Any], known: list[dict[str, Any]]) -> bool:
     if _iterations()._complete_discovery(payload, known):  # noqa: SLF001 - shared completion contract.
         return True
