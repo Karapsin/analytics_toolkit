@@ -1715,6 +1715,49 @@ def _source_review_workflow_result(
     }
 
 
+_WAIVER_ACTIONS = frozenset({"waiver-fold", "waiver-request", "waiver-bind", "waiver-push"})
+
+
+def _waiver_workflow_result(root: Path, action: str, comment_id: int | None) -> dict[str, Any]:
+    from agent_tools import source_waiver  # noqa: PLC0415 - session/reviewer dependency cycle.
+
+    if action == "waiver-fold":
+        return source_waiver.fold(root)
+    if action == "waiver-request":
+        return source_waiver.request(root)
+    if action == "waiver-bind":
+        if comment_id is None:
+            msg = "An owner waiver comment ID is required"
+            raise ValueError(msg)
+        return source_waiver.bind(root, comment_id)
+    return sessions.push(root, waiver=True)
+
+
+def _git_session_action(root: Path, inputs: dict[str, Any]) -> dict[str, Any]:
+    action, sha, pr = (inputs[key] for key in ("action", "sha", "pr"))
+    try:
+        if action in _WAIVER_ACTIONS:
+            result = _waiver_workflow_result(root, action, inputs["waiver_comment_id"])
+        elif action == "review-plan":
+            result = _session_workflow_result(root, action, sha, pr, inputs["review_plan_path"])
+        else:
+            result = _session_workflow_result(root, action, sha, pr)
+        summary = (
+            str(result.get("summary") or result.get("message") or "Review plan installed.")
+            if action == "review-plan"
+            else "Session workflow completed."
+        )
+        return _tool_output("git_workflow", inputs, summary=summary, result=result)
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        return _tool_output(
+            "git_workflow",
+            inputs,
+            ok=False,
+            summary="Session workflow blocked.",
+            blockers=[{"phase": action, "message": str(exc)}],
+        )
+
+
 def git_workflow(  # noqa: C901, PLR0911, PLR0912, PLR0913 - workflow coordinator.
     action: str,
     message: str | None = None,
@@ -1727,6 +1770,7 @@ def git_workflow(  # noqa: C901, PLR0911, PLR0912, PLR0913 - workflow coordinato
     validation_waiver: str | None = None,
     pr: int | None = None,
     review_plan_path: str | None = None,
+    waiver_comment_id: int | None = None,
 ) -> dict[str, Any]:
     """Run repository git workflow actions with structured blockers."""
     root_path = _resolve_root(root)
@@ -1742,6 +1786,7 @@ def git_workflow(  # noqa: C901, PLR0911, PLR0912, PLR0913 - workflow coordinato
         "validation_waiver": validation_waiver,
         "pr": pr,
         "review_plan_path": review_plan_path,
+        "waiver_comment_id": waiver_comment_id,
     }
     if detail not in DETAIL_LEVELS:
         return _tool_output(
@@ -1769,36 +1814,21 @@ def git_workflow(  # noqa: C901, PLR0911, PLR0912, PLR0913 - workflow coordinato
                 {"phase": "validate", "message": "review_plan_path is required for review-plan"}
             ],
         )
-    if action in {
-        "start",
-        "review",
-        "discover",
-        "review-plan",
-        "feedback",
-        "refresh",
-        "sync",
-        "handoff",
-    }:
-        try:
-            result = (
-                _session_workflow_result(root_path, action, sha, pr, review_plan_path)
-                if action == "review-plan"
-                else _session_workflow_result(root_path, action, sha, pr)
-            )
-            summary = (
-                str(result.get("summary") or result.get("message") or "Review plan installed.")
-                if action == "review-plan"
-                else "Session workflow completed."
-            )
-            return _tool_output("git_workflow", input_summary, summary=summary, result=result)
-        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            return _tool_output(
-                "git_workflow",
-                input_summary,
-                ok=False,
-                summary="Session workflow blocked.",
-                blockers=[{"phase": action, "message": str(exc)}],
-            )
+    if (
+        action
+        in {
+            "start",
+            "review",
+            "discover",
+            "review-plan",
+            "feedback",
+            "refresh",
+            "sync",
+            "handoff",
+        }
+        | _WAIVER_ACTIONS
+    ):
+        return _git_session_action(root_path, input_summary)
     if action not in {"checks", "commit", "push"}:
         return _tool_output(
             "git_workflow",
@@ -1808,7 +1838,7 @@ def git_workflow(  # noqa: C901, PLR0911, PLR0912, PLR0913 - workflow coordinato
             blockers=[
                 {
                     "phase": "validate",
-                    "message": "action must be checks, commit, push, start, review, discover, review-plan, feedback, refresh, sync, or handoff",
+                    "message": "Choose a checks, publication, source review, or owner waiver action.",
                 }
             ],
         )
@@ -2684,6 +2714,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI mirro
             "refresh",
             "sync",
             "handoff",
+            "waiver-fold",
+            "waiver-request",
+            "waiver-bind",
+            "waiver-push",
         ],
     )
     git_parser.add_argument("--message")
@@ -2696,6 +2730,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI mirro
     )
     git_parser.add_argument(
         "--pr", type=int, help="Explicit PR target for optional read-only feedback"
+    )
+    git_parser.add_argument(
+        "--waiver-comment-id", type=int, help="GitHub comment ID for an authenticated owner waiver"
     )
     git_parser.add_argument(
         "--validation-waiver",
@@ -2721,6 +2758,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI mirro
             sha=args.sha,
             pr=args.pr,
             review_plan_path=args.review_plan_path,
+            waiver_comment_id=args.waiver_comment_id,
             validation_waiver=args.validation_waiver,
             check_timeout_seconds=args.check_timeout_seconds,
             wait_seconds=args.wait_seconds,

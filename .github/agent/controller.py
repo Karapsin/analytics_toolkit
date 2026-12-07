@@ -19,6 +19,8 @@ from typing import Any, Literal, overload
 from urllib.parse import quote
 
 REVIEW = "agent-review"
+SOURCE_WAIVER_MARKER = "atk-source-waiver:v1"
+WAIVER_ADMITTED = "Admitted by owner source waiver"
 WRITER = "agent:writing"
 STATE_TITLE = "GitHub agent integration monitor"
 REPAIR_BRANCH = "codex/integration-repair-"
@@ -182,6 +184,42 @@ def _required(summary: str) -> dict[str, Any]:
     return {"state": "required", "summary": summary}
 
 
+def source_waiver_admission(gh: GitHub, pr: dict[str, Any], base: str,
+                            metadata: dict[str, Any]) -> dict[str, Any] | None:
+    if SOURCE_WAIVER_MARKER not in (pr.get("body") or ""):
+        return None
+    proto = trusted_module("source_waiver")
+    receipt = proto.extract(pr.get("body") or "")
+    if receipt is None:
+        return None
+    if (pr["user"].get("type") != "User"
+            or pr["head"]["ref"].startswith("codex/release-")
+            or trusted_module("local_review").extract(pr.get("body") or "") is not None):
+        raise ValueError("Owner waiver requires an ordinary feature with no other source approval")
+    paths = gh.pages(f"pulls/{pr['number']}/files?per_page=100")
+    if any(policy_path(path) for item in paths
+           for path in (item["filename"], item.get("previous_filename", ""))):
+        raise ValueError("Protected policy changes require independent source review")
+    directory, allowed = os.environ.get("AGENT_CONTROL_DIR"), os.environ.get("AGENT_ALLOWED_SIGNERS")
+    if not directory or not allowed:
+        raise ValueError("Host-owned waiver enrollment is unavailable")
+    head = pr["head"]["sha"]
+    if not signed_head(gh.repository, head):
+        raise ValueError("Owner waiver requires an enrolled feature commit")
+    tree = command("git", "rev-parse", head + "^{tree}", cwd=Path(directory))
+    subject = dict(repository=gh.repository, head=head, base=base, tree=tree,
+                   task_digest=metadata["task_digest"], producer_id=metadata["producer_id"])
+    request = proto.validate_receipt(receipt, subject)
+    proto.verify_signature(request, receipt["signature"], Path(allowed))
+    comment = gh.api(f"issues/comments/{receipt['comment_id']}")
+    reason = proto.verify_decision(receipt, comment)
+    identity = proto.digest(request)
+    summary = (f"Owner accepted {len(request['findings'])} named findings and "
+               f"{len(request['unfinished'])} unfinished scopes for this exact head and dev base.\n\n"
+               f"Waiver: {identity}\nOwner decision: {comment['html_url']}\nReason: {reason}")
+    return {"state": "waived", "summary": summary, "waiver_id": identity}
+
+
 def admission(gh: GitHub, pr: dict[str, Any], base: str, metadata: dict[str, Any]) -> dict[str, Any]:
     """Classify a head: receipted, Pi fix on a receipted head, or not admissible.
 
@@ -189,6 +227,9 @@ def admission(gh: GitHub, pr: dict[str, Any], base: str, metadata: dict[str, Any
     provenance raises; a merely uncovered head is "required" (never a failure).
     """
     head = pr["head"]["sha"]
+    waiver = source_waiver_admission(gh, pr, base, metadata)
+    if waiver is not None:
+        return waiver
     if pr["user"].get("type") == "Bot":
         chain = first_parent_chain(head, base)
         if not chain or not all(pi_commit(gh, sha, metadata["user_task"]) for sha in chain):
@@ -286,7 +327,10 @@ def admit_local_review(gh: GitHub, pr: dict[str, Any], base: str, metadata: dict
             result = dict(result, state="rejected", verdict=stored["reason"])
     if not _current_discovery_target(gh, pr, base):
         raise ValueError("PR changed during local review verification")
-    if result["state"] == "admitted":
+    if result["state"] == "waived":
+        controls.assess(gh.repository, number, head, metadata["task_digest"], result["summary"])
+        _post_review(gh, pr, base, existing, "success", WAIVER_ADMITTED, result["summary"])
+    elif result["state"] == "admitted":
         controls.assess(gh.repository, number, head, metadata["task_digest"], result["summary"])
         _post_review(gh, pr, base, existing, "success", ADMITTED, result["summary"]
                      + "\n\nReviewer: " + result["reviewer"] + "; receipt: " + result["receipt"])
@@ -585,6 +629,19 @@ def approval_ready(pr: dict[str, Any], checks: list[dict[str, Any]], base: str, 
     return ready(candidate, checks, base, app_id)
 
 
+def merge_waiver(gh: GitHub, pr: dict[str, Any], base: str, metadata: dict[str, Any],
+                 check: dict[str, Any]) -> str | None:
+    """Return the current owner decision for a waived merge, or fail closed."""
+    title = (check.get("output") or {}).get("title")
+    if title != WAIVER_ADMITTED and SOURCE_WAIVER_MARKER not in (pr.get("body") or ""):
+        return None
+    waiver = source_waiver_admission(gh, pr, base, metadata)
+    if (title != WAIVER_ADMITTED or waiver is None
+            or check["output"].get("summary") != waiver["summary"]):
+        raise ValueError("Owner waiver changed after GitHub admission")
+    return waiver["waiver_id"]
+
+
 def monitor(gh: GitHub) -> tuple[int, dict[str, Any]]:
     cached = _stored_state()
     if cached is not None:
@@ -871,7 +928,10 @@ def discover(gh: GitHub, app_id: int) -> dict[str, Any]:
         if kind == "review":
             # Admission state: no Pi model reviews source. A verified local receipt,
             # or Pi fixes on a receipted head accepted by the fraud check, admit it.
-            if existing and existing.get("status") == "completed" and existing.get("conclusion") == "success":
+            possible_waiver = (SOURCE_WAIVER_MARKER in (pr.get("body") or "")
+                               or ((existing or {}).get("output") or {}).get("title") == WAIVER_ADMITTED)
+            if (existing and existing.get("status") == "completed" and existing.get("conclusion") == "success"
+                    and not possible_waiver):
                 if approval_required:
                     paths = sorted({path for item in files for path in (item["filename"], item.get("previous_filename", ""))
                                     if policy_path(path)})
@@ -879,7 +939,10 @@ def discover(gh: GitHub, app_id: int) -> dict[str, Any]:
                 continue
             try:
                 outcome = admit_local_review(gh, pr, base, metadata, existing)
-            except (RuntimeError, ValueError, OSError) as error:
+            except (KeyError, RuntimeError, ValueError, OSError) as error:
+                if possible_waiver:
+                    _post_review(gh, pr, base, existing, "action_required", RECEIPT_REQUIRED, str(error))
+                    continue
                 rejection_check(gh, pr, base, str(error), pr.get("title", "Local review provenance"))
                 continue
             if outcome["state"] == "fraud":
@@ -1502,6 +1565,13 @@ def merge_selected(
             continue  # Pending renewed planning also gates an earlier green review.
         if not ready(pr, checks, base, app_id):
             continue
+        review = review_check(checks, base, app_id)
+        if review is None:
+            continue
+        try:
+            waiver_id = merge_waiver(gh, pr, base, metadata, review)
+        except (KeyError, OSError, RuntimeError, ValueError):
+            continue
         # Folding/rebasing must already have happened before final review.
         files = gh.pages(f"pulls/{pr['number']}/files?per_page=100")
         if any(item["filename"].startswith("agent_tools/changelog/") and item.get("status") != "removed" for item in files):
@@ -1517,7 +1587,18 @@ def merge_selected(
             state["candidates"][candidate_key] = {"head": head, "base": base}
             save_monitor(gh, state)
         # GitHub protection also enforces fast checks; expected head rejects races.
-        result = gh.api(f"pulls/{pr['number']}/merge", "PUT", {"sha": head, "merge_method": "squash"})
+        merge = {"sha": head, "merge_method": "squash"}
+        if waiver_id:
+            try:
+                fresh = gh.pull(pr["number"])
+                if (fresh["head"]["sha"] != head or gh.base() != base
+                        or controls.paused(gh, fresh)
+                        or merge_waiver(gh, fresh, base, task_metadata(gh, fresh), review) != waiver_id):
+                    continue
+            except (KeyError, OSError, RuntimeError, ValueError):
+                continue
+            merge["commit_message"] = f"Source-Review-Waiver: {waiver_id}\nSource-Review-Waiver-PR: {pr['number']}"
+        result = gh.api(f"pulls/{pr['number']}/merge", "PUT", merge)
         if result.get("merged"):
             trusted_module("branch_cleanup").cleanup(
                 gh, work, active_branches=protected_branches, force=True)

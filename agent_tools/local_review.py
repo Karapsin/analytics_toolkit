@@ -53,8 +53,8 @@ _PROVENANCE_LOCK = RLock()
 _PROTOCOL_MODULES: dict[tuple[str, str], Any] = {}
 
 
-def protocol(root: Path) -> Any:
-    data = trusted_source(root, sessions.load(root)["base"], ".github/agent/local_review.py")
+def protocol(root: Path, name: str = "local_review") -> Any:
+    data = trusted_source(root, sessions.load(root)["base"], f".github/agent/{name}.py")
     digest = hashlib.sha256(data).hexdigest()
     identity = (str(root.resolve()), digest)
     with _PROVENANCE_LOCK:
