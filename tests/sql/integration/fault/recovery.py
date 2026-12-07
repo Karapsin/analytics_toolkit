@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
@@ -24,7 +24,9 @@ from tests.sql.integration._support.backends import (
 )
 from tests.sql.integration._support.faults import FaultController, FaultGate
 from tests.sql.integration._support.normalization import assert_exact_frame
-from tests.sql.integration._support.resources import ResourceRegistry
+
+if TYPE_CHECKING:
+    from tests.sql.integration._support.resources import ResourceRegistry
 
 pytestmark = [pytest.mark.integration, pytest.mark.integration_fault]
 SERVICES = {"gp": "greenplum", "trino": "trino", "ch": "clickhouse"}
@@ -94,42 +96,44 @@ def test_target_restart_after_first_transfer_batch_is_exact_or_contextually_ambi
     original = pd.DataFrame(
         {
             "row_id": [100],
-            "event_date": [pd.Timestamp("2026-07-10")],
+            "partition_key": [2],
             "value": ["original"],
         }
     )
     options = table_options(backend, only_shard=backend == "ch")
+    if "partition_by" in options:
+        # Keep value certification from selecting a different transfer lane.
+        options["partition_by"] = ["partition_key"]
     sql.load_df(alias, table, original, write_mode="replace", **options)
     attempt_module = importlib.import_module(
         "analytics_toolkit.sql.dml.transfer.flow.staged_attempt"
     )
     gate = FaultGate(phase="second_stage_batch", trigger_call=2, timeout=90, hold_exception=True)
-    # Hold Greenplum's driver failure before batch rollback/reconnect so recovery
-    # happens while the batch still has a retry available. Other backends must
-    # retain the ambiguous-stage outcome checkpoint.
-    if backend == "gp":
+    # Greenplum must fail before rollback/reconnect while its batch can retry.
+    # ClickHouse's non-null sort key requires frozen replay of nullable Trino
+    # input, so observe the shared insert boundary used by both transfer lanes.
+    completed_batches: list[int] = []
+    if backend in {"gp", "ch"}:
         insert_module = importlib.import_module("analytics_toolkit.sql.dml.load.load_sql_table")
-        monkeypatch.setattr(
-            insert_module,
-            "_insert_rows_backend",
-            gate.wrap(insert_module._insert_rows_backend),
-        )
+        insert_boundary = "_insert_rows_backend"
     else:
-        monkeypatch.setattr(
-            attempt_module,
-            "insert_rows_batch",
-            gate.wrap(attempt_module.insert_rows_batch),
-        )
-    transfer_options = dict(options)
-    if backend != "gp":
-        transfer_options["partition_by"] = ["event_date"]
+        insert_module = attempt_module
+        insert_boundary = "insert_rows_batch"
+    real_insert = getattr(insert_module, insert_boundary)
+
+    def record_completed_insert(*args: Any, **kwargs: Any) -> Any:
+        result = real_insert(*args, **kwargs)
+        completed_batches.append(len(args[4]))
+        return result
+
+    monkeypatch.setattr(insert_module, insert_boundary, gate.wrap(record_completed_insert))
     worker = resource_registry.worker(
         _OperationWorker(
             lambda: sql.transfer(
                 "trino_values",
                 alias,
                 (
-                    "SELECT value AS row_id, DATE '2026-07-01' AS event_date, "
+                    "SELECT value AS row_id, CAST(1 AS BIGINT) AS partition_key, "
                     "CAST(value AS VARCHAR) AS value FROM UNNEST(sequence(1, 6)) t(value)"
                 ),
                 table,
@@ -140,11 +144,12 @@ def test_target_restart_after_first_transfer_batch_is_exact_or_contextually_ambi
                 timeout_increment=1,
                 adaptive_batch_size=False,
                 target_rows_per_second=False,
-                **transfer_options,
+                **options,
             )
         ).start()
     )
     gate.wait()
+    assert completed_batches == [1], "stop only after the first physical batch succeeded"
     fault_controller.stop(SERVICES[backend])
     gate.open()
     gate.wait_for_failure()
@@ -152,15 +157,18 @@ def test_target_restart_after_first_transfer_batch_is_exact_or_contextually_ambi
     fault_controller.wait_healthy(SERVICES[backend])
     gate.resume_after_failure()
     worker.join()
-    result = sql.read(alias, f"SELECT row_id, value FROM {table} ORDER BY row_id")
+    result = sql.read(alias, f"SELECT row_id, partition_key, value FROM {table} ORDER BY row_id")
     if worker.error is not None:
         assert backend in {"trino", "ch"}, repr(worker.error)
         rendered = repr(worker.error).lower()
         assert "ambiguous" in rendered or "unsafe" in rendered
-        assert result.to_dict("records") == [{"row_id": 100, "value": "original"}]
+        assert_exact_frame(result, original)
     else:
         assert worker.result == 6
-        assert result["row_id"].tolist() == [1, 2, 3, 4, 5, 6, 100]
+        transferred = pd.DataFrame(
+            {"row_id": range(1, 7), "partition_key": [1] * 6, "value": list("123456")}
+        )
+        assert_exact_frame(result, pd.concat([transferred, original], ignore_index=True))
         assert result["row_id"].nunique() == 7
 
 
@@ -201,7 +209,18 @@ def test_service_failure_during_upsert_finalization_retries_from_fresh_connectio
 
     module = importlib.import_module("analytics_toolkit.sql.dml.load.load_df")
     gate = FaultGate(phase="finalize_target", hold_exception=True, timeout=90)
-    monkeypatch.setattr(module, "upsert_stage_table", gate.wrap(module.upsert_stage_table))
+    real_finalize = module.upsert_stage_table
+    failed_mutation_states: list[bool] = []
+
+    def record_failed_finalization(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return real_finalize(*args, **kwargs)
+        except BaseException:
+            checkpoint = kwargs["checkpoint"]
+            failed_mutation_states.append(checkpoint.mutation_started)
+            raise
+
+    monkeypatch.setattr(module, "upsert_stage_table", gate.wrap(record_failed_finalization))
     opened_connections: list[Any] = []
     real_open = module.get_sql_connection
 
@@ -241,16 +260,21 @@ def test_service_failure_during_upsert_finalization_retries_from_fresh_connectio
     assert len(opened_connections) >= 2
     assert len({id(connection) for connection in opened_connections}) == len(opened_connections)
 
-    if backend == "ch":
-        assert worker.error is not None
+    if worker.error is not None:
+        assert backend == "ch", repr(worker.error)
         assert getattr(worker.error, "analytics_toolkit_sql_retry_safe", True) is False
         expected = original
     else:
-        assert worker.error is None, repr(worker.error)
+        # This gate runs before target mutation: a failed readiness read can
+        # safely retry. Never accept successful CH replay after an unproven write.
+        if backend == "ch":
+            assert failed_mutation_states and not any(failed_mutation_states)
         assert worker.result == len(update)
         expected = pd.concat([original.iloc[:1], update], ignore_index=True)
     actual = sql.read(alias, f"SELECT row_id, event_date, value FROM {table} ORDER BY row_id")
     assert_exact_frame(actual, expected)
+    assert len(actual) == len(expected)
+    assert actual["row_id"].is_unique
     artifact_dir = Path(os.environ["SQL_INTEGRATION_ARTIFACT_DIR"])
     (artifact_dir / "operation-retry-timeline.json").write_text(
         json.dumps(gate.timeline, indent=2), encoding="utf-8"
@@ -503,12 +527,14 @@ def test_iceberg_catalog_failure_during_finalization_preserves_exact_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fault_group("staging")
-    attempt_module = importlib.import_module("analytics_toolkit.sql.dml.transfer.flow.attempt")
+    finalize_module = importlib.import_module("analytics_toolkit.sql.dml.transfer.flow.finalize")
     gate = FaultGate(phase="catalog_finalization", timeout=90)
+    # Calendar certification selects frozen replay. Both replay and ordinary
+    # transfer reach this publication boundary after stage validation.
     monkeypatch.setattr(
-        attempt_module,
-        "finalize_loaded_stage",
-        gate.wrap(attempt_module.finalize_loaded_stage),
+        finalize_module,
+        "finalize_stage_table",
+        gate.wrap(finalize_module.finalize_stage_table),
     )
     table = resource_registry.table(
         "trino_target_values",
@@ -544,6 +570,7 @@ def test_iceberg_catalog_failure_during_finalization_preserves_exact_target(
     worker.join(60)
     fault_controller.restart("iceberg-catalog-db")
     fault_controller.wait_healthy("iceberg-catalog-db")
+    assert gate.calls == 1 and gate.exception is not None
     assert worker.error is not None
     actual = sql.read(
         "trino_target_values",
@@ -560,23 +587,29 @@ def test_cleanup_failure_is_reported_without_masking_primary_failure(
 ) -> None:
     _fault_group("staging")
     attempt_module = importlib.import_module("analytics_toolkit.sql.dml.transfer.flow.attempt")
+    finalize_module = importlib.import_module("analytics_toolkit.sql.dml.transfer.flow.finalize")
     real_cleanup = attempt_module.cleanup_stage
+    primary_error = RuntimeError("injected primary finalization failure")
+    failures: list[str] = []
 
     def fail_finalization(*args: Any, **kwargs: Any) -> None:
         del args, kwargs
-        raise RuntimeError("injected primary finalization failure")
+        failures.append("primary")
+        raise primary_error
 
     def fail_after_cleanup(*args: Any, **kwargs: Any) -> None:
+        assert failures == ["primary"]
         real_cleanup(*args, **kwargs)
+        failures.append("secondary")
         raise RuntimeError("injected secondary cleanup failure")
 
-    monkeypatch.setattr(attempt_module, "finalize_loaded_stage", fail_finalization)
+    monkeypatch.setattr(finalize_module, "finalize_stage_table", fail_finalization)
     monkeypatch.setattr(attempt_module, "cleanup_stage", fail_after_cleanup)
     table = resource_registry.table(
         "trino_target_values",
         integration_table("trino", "fault_cleanup_secondary"),
     )
-    with pytest.raises(Exception, match="primary finalization failure"):
+    with pytest.raises(RuntimeError, match="primary finalization failure") as caught:
         sql.transfer(
             "trino_values",
             "trino_target_values",
@@ -591,9 +624,11 @@ def test_cleanup_failure_is_reported_without_masking_primary_failure(
             target_rows_per_second=False,
             ignore_source_staging=True,
         )
+    assert caught.value is primary_error
+    assert failures == ["primary", "secondary"]
     captured = capsys.readouterr().out
-    assert "Cleanup failed while handling transfer error" in captured
-    assert "secondary cleanup failure" in captured
+    # Cleanup logging deliberately exposes the error type, not payload-bearing text.
+    assert "Cleanup failed while handling transfer error: RuntimeError" in captured
     assert not sql.table_info("trino_target_values", table).exists
 
 

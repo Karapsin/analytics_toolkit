@@ -139,6 +139,6 @@ def target_primary_failure(monkeypatch, write_sql_connections, transport, cleanu
         state.wrappers.append(wrapped)
         return wrapped
 
-    monkeypatch.setattr(get_backend_adapter("gp"), "open_connection", connect_source)
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", connect_target)
+    monkeypatch.setitem(vars(get_backend_adapter("gp")), "open_connection", connect_source)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", connect_target)
     return source, state

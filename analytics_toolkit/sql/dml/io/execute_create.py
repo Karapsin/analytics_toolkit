@@ -431,6 +431,7 @@ def _execute_create_options(
                 retry_cnt=options.retry_cnt,
                 timeout_increment=options.timeout_increment,
                 operation=operation,
+                safe_exception_logging=True,
             ),
         )
     if options.return_metadata:
@@ -466,7 +467,17 @@ def _execute_create_attempt(
     reusing_created_target = state.creation_complete
     connection_ref = state.connection_ref or {"connection": connection}
     metadata = state.metadata or SqlOperationMetadata()
-    if options.setup_sqls:
+    from ..query_input import cached_query_schema  # noqa: PLC0415 -- replay schema authority.
+    from .execute_create_replay import (  # noqa: PLC0415 -- replay preflight cycle.
+        require_execute_create_staging,
+    )
+
+    require_execute_create_staging(options)
+    if (
+        options.setup_sqls
+        and not state.creation_complete
+        and cached_query_schema(options.input_resolution) is None
+    ):
         adapter.execute_sql(
             connection,
             _join_statements(options.setup_sqls),
@@ -478,8 +489,10 @@ def _execute_create_attempt(
     prepared = prepare_execute_create_input(options, adapter, connection_ref, metadata)
     prepare_execute_create_target(options, adapter, connection, state, prepared)
     create_sqls = options.create_sqls
-    if getattr(adapter, "requires_execute_create_schema_inference", False) and (
-        options.gp_partitions is not None
+    if (
+        prepared is None
+        and getattr(adapter, "requires_execute_create_schema_inference", False)
+        and (options.gp_partitions is not None)
     ):
         create_sqls = _build_gp_partition_create_sqls(options, connection)
     for sql in _iterate_statements_with_progress(
@@ -509,6 +522,9 @@ def _execute_create_attempt(
     if reusing_created_target:
         require_execute_create_resources(state, adapter, connection, options.table_name)
     if prepared is not None:
+        prepared.options.input_resolution["publication_ownership"] = state.ownership
+        prepared.options.input_resolution["publication_empty_target"] = True
+        prepared.options.input_resolution["publication_open_connection"] = get_sql_connection
         mark_query_input_mutation(options.input_resolution)
         return replay_query_input(prepared, connection_ref, metadata)
     if options.insert_after_create:

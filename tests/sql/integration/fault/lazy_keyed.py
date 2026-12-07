@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime as dt
 import importlib
 from typing import TYPE_CHECKING, Any
 
@@ -39,11 +38,14 @@ def _register_table(
 
 def _transfer_options(backend: str) -> dict[str, object]:
     options = table_options(backend)
+    if "partition_by" in options:
+        # The retry must enter lazy staging without a calendar-value preflight.
+        options["partition_by"] = ["partition_key"]
     if backend == "ch":
         options["table_schema"] = {
             "row_id": "Int64",
             "slice_key": "Int64",
-            "event_date": "Date",
+            "partition_key": "Int64",
             "value": "String",
         }
     return options
@@ -80,9 +82,9 @@ def _assert_transfer_result(
     ] == [(2, 2), (0, 0), (2, 2)]
     actual = sql.read(
         target_alias,
-        f"SELECT row_id, slice_key, event_date, value FROM {target_table} ORDER BY row_id",
+        f"SELECT row_id, slice_key, partition_key, value FROM {target_table} ORDER BY row_id",
     )
-    assert_exact_frame(actual, expected, date_columns=("event_date",))
+    assert_exact_frame(actual, expected)
 
 
 @pytest.mark.parametrize(
@@ -122,12 +124,7 @@ def test_lazy_keyed_source_staging_serial_and_capped_concurrent(
         {
             "row_id": [1, 2, 3, 4],
             "slice_key": [1, 1, 2, 2],
-            "event_date": [
-                dt.date(2026, 8, 1),
-                dt.date(2026, 8, 1),
-                dt.date(2026, 8, 2),
-                dt.date(2026, 8, 2),
-            ],
+            "partition_key": [1, 1, 2, 2],
             "value": ["one-a", "one-b", "two-a", "two-b"],
         }
     )
@@ -136,7 +133,7 @@ def test_lazy_keyed_source_staging_serial_and_capped_concurrent(
         source_table,
         source,
         write_mode="replace",
-        **table_options(backend),
+        **_transfer_options(backend),
     )
 
     common: dict[str, Any] = {
@@ -280,12 +277,7 @@ def test_lazy_keyed_full_retry_after_acknowledged_source_drop(
         {
             "row_id": [1, 2, 3, 4],
             "slice_key": [1, 1, 2, 2],
-            "event_date": [
-                dt.date(2026, 8, 1),
-                dt.date(2026, 8, 1),
-                dt.date(2026, 8, 2),
-                dt.date(2026, 8, 2),
-            ],
+            "partition_key": [1, 1, 2, 2],
             "value": ["one-a", "one-b", "two-a", "two-b"],
         }
     )
@@ -294,7 +286,7 @@ def test_lazy_keyed_full_retry_after_acknowledged_source_drop(
         source_table,
         source,
         write_mode="replace",
-        **table_options(backend),
+        **_transfer_options(backend),
     )
 
     pipeline = importlib.import_module(

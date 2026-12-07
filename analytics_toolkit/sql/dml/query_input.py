@@ -11,7 +11,10 @@ from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.ch.native_dynamic_metadata import pending_dynamic_columns
 from analytics_toolkit.sql.backends.ch.native_json_metadata import pending_json_columns
-from analytics_toolkit.sql.backends.ch.native_json_replay_scope import replay_json_columns
+from analytics_toolkit.sql.backends.ch.native_json_replay_scope import (
+    replay_json_columns,
+    replay_json_paths,
+)
 from analytics_toolkit.sql.backends.ch.native_text_formats import (
     require_native_numeric_source_formats,
 )
@@ -44,6 +47,7 @@ from analytics_toolkit.sql.dml.query_native_assignment import (
     prepare_python_query_assignment,
     query_assignment_recoverable,
     replay_query_assignment,
+    require_query_assignment_certificate,
     requires_query_assignment,
 )
 from analytics_toolkit.sql.dml.query_native_checkpoint import (
@@ -53,6 +57,7 @@ from analytics_toolkit.sql.dml.query_native_checkpoint import (
     replay_native_checkpoint,
     require_native_checkpoint,
 )
+from analytics_toolkit.sql.dml.query_native_replay import replay_native_population
 from analytics_toolkit.sql.dml.query_replay import replay_query_batches
 from analytics_toolkit.sql.dml.table.table_validation import validate_key_columns_in_columns
 from analytics_toolkit.sql.dml.transfer.flow.adaptive_input import (
@@ -163,15 +168,21 @@ def _prepare_native_query_input(
     )
     decoded_replay = bool(legacy_freeze or adaptive or contextual_profile)
     resolution["native_decoded_replay"] = decoded_replay
-    text_context = bind_native_text_context(
-        resolution,
-        get_connection_config(request.alias),
-        connection_ref["connection"],
-        prepared.schema,
-        source_types=source_types,
-        source_query=request.query,
+    text_context = (
+        bind_native_text_context(
+            resolution,
+            get_connection_config(request.alias),
+            connection_ref["connection"],
+            prepared.schema,
+            source_types=source_types,
+            source_query=request.query,
+            target_config=get_connection_config(options.to_db_key),
+            target_connection=target_connection_ref["connection"],
+        )
+        if decoded_replay or options.to_db_backend != "ch"
+        else None
     )
-    if options.to_db_backend == "ch":
+    if decoded_replay and options.to_db_backend == "ch":
         resolution["native_text_scopes"] = tuple(
             path
             for name, native in prepared.schema.items()
@@ -205,15 +216,30 @@ def _prepare_native_query_input(
         else set()
     )
     resolution["native_json_replay_columns"] = replay_columns
+    resolution["native_json_replay_paths"] = tuple(
+        path
+        for name in replay_columns
+        for path in replay_json_paths(
+            source_types[name],
+            prepared.schema[name],
+            (name,),
+            text_source_context(name, text_context),
+        )
+    )
     json_columns |= replay_columns
     resolution["native_json_columns"] = json_columns
     deferred_columns = dynamic_columns | json_columns
-    require_supported_native_text_copy(
-        get_backend_adapter(options.to_db_backend),
-        source_types,
-        {name: native for name, native in prepared.schema.items() if name not in deferred_columns},
-        context=text_context,
-    )
+    if decoded_replay:
+        require_supported_native_text_copy(
+            get_backend_adapter(options.to_db_backend),
+            source_types,
+            {
+                name: native
+                for name, native in prepared.schema.items()
+                if name not in deferred_columns
+            },
+            context=text_context,
+        )
     freeze_destination_timezone(
         resolution,
         options.to_db_backend,
@@ -307,6 +333,8 @@ def _reuse_prepared_query_input(
             prepared.schema,
             source_types={item.name: item.native_type for item in resolution["source_schema"]},
             source_query=prepared.options.source_sql,
+            target_config=get_connection_config(prepared.options.to_db_key),
+            target_connection=target_connection_ref["connection"],
         )
     if requires_query_assignment(prepared.schema, prepared.options.to_db_backend) or any(
         item.native_assignment_required
@@ -380,6 +408,7 @@ def prepare_query_input(
     target_ddl = (
         resolve_operation_ddl(
             target_config,
+            cluster_routed_transfer_staging=native_sql_copy,
             ch_engine=None,
             ch_cluster=None,
             ch_sharding_key=None,
@@ -455,6 +484,16 @@ def prepare_query_input(
         )
         state.stage_column_types = target_types
         resolution.update(source_schema=source_schema, native_assignment_pending=True)
+        bind_native_text_context(
+            resolution,
+            config,
+            connection_ref["connection"],
+            target_types,
+            source_types={column.name: cast("str", column.native_type) for column in source_schema},
+            source_query=request.query,
+            target_config=target_config,
+            target_connection=(target_connection_ref or connection_ref)["connection"],
+        )
         prepared = PreparedQueryInput(options, state, target_types, columns, frozen=True)
         cache["prepared_query_input"] = prepared
         _prepare_assignment(
@@ -593,7 +632,13 @@ def replay_query_input(
     options = prepared.options
     total = 0
     if options.input_resolution.get("native_checkpoint") is not None:
-        total = replay_native_checkpoint(prepared, connection_ref)
+        total = replay_native_population(
+            prepared,
+            connection_ref,
+            metadata,
+            lambda: replay_native_checkpoint(prepared, connection_ref),
+            lambda: require_native_checkpoint(prepared, connection_ref),
+        )
         prepared.describe(metadata)
         metadata.inserted_rows = metadata.affected_rows = total
         metadata.data_write_replay_possible = options.retry_cnt > 1
@@ -605,7 +650,16 @@ def replay_query_input(
         getattr(resolution, "native_assignment_required", False)
         for resolution in options.input_resolution.get("resolutions", [])
     ):
-        total = replay_query_assignment(prepared, connection_ref)
+        owned_assignment = options.input_resolution.get("query_native_assignment")
+        if owned_assignment is None or owned_assignment.certificate is None:
+            require_query_assignment_certificate(options, prepared.schema, connection_ref)
+        total = replay_native_population(
+            prepared,
+            connection_ref,
+            metadata,
+            lambda: replay_query_assignment(prepared, connection_ref),
+            lambda: require_query_assignment_certificate(options, prepared.schema, connection_ref),
+        )
         prepared.describe(metadata)
         metadata.inserted_rows = metadata.affected_rows = total
         metadata.data_write_replay_possible = options.retry_cnt > 1

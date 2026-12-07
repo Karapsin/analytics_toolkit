@@ -78,6 +78,8 @@ class CarrierProofEngine(TextProofEngine):
         name = parse_native_type(native).base.name
         if name.startswith(("uint", "int")):
             return int(value)
+        if name == "string":
+            return value if isinstance(value, bytes) else str(value)
         if name in {"ipv4", "ipv6"}:
             return str((IPv4Address if name == "ipv4" else IPv6Address)(value))
         return value
@@ -85,6 +87,14 @@ class CarrierProofEngine(TextProofEngine):
     def function(self, name, values):
         value = values[0] if values else None
         simple = {
+            "translateutf8": lambda: (
+                value.decode("utf-8") if isinstance(value, bytes) else value
+            ).translate(str.maketrans(values[1], values[2])),
+            "replaceregexpall": lambda: re.sub(
+                values[1],
+                values[2].replace("\\\\", "\\"),
+                value.decode("utf-8") if isinstance(value, bytes) else value,
+            ),
             "arrayall": lambda: all(value(item) for item in values[1]),
             "reverse": lambda: value[::-1],
             "reinterpretasuint32": lambda: int.from_bytes(value, "little"),

@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from io import BytesIO
 from struct import pack
 
 import pytest
 from analytics_toolkit.sql.backends.ch import codec_registry as codecs
-from clickhouse_connect.datatypes import geometric, registry
+from clickhouse_connect.datatypes import registry
 from clickhouse_connect.datatypes.numeric import Float64
 from clickhouse_connect.datatypes.string import String
 from clickhouse_driver.columns import service
 from clickhouse_driver.columns.intervalcolumn import IntervalDayColumn
 
-from tests.sql.backends.ch._support.exact_transport import native_context
+from tests.sql.backends.ch._support.exact_transport import (
+    http_type_or_unsupported,
+    native_context,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -54,11 +58,16 @@ def test_http_cached_nested_checks_actual_array_tuple_carrier():
     "native", ["Point", "Ring", "LineString", "Polygon", "MultiLineString", "MultiPolygon"]
 )
 def test_http_standard_geometry_checks_its_actual_sdk_carrier(native):
-    registry.get_from_name(native)
+    if http_type_or_unsupported(native, native) is None:
+        return
     assert codecs.used_codec_registry_issue("http", [native]) is None
 
 
 def test_http_geometry_custom_nested_carrier_is_guarded_without_invocation(monkeypatch):
+    if http_type_or_unsupported("Point", "Point") is None:
+        return
+    geometric = import_module("clickhouse_connect.datatypes.geometric")
+
     class CustomFloat(Float64, registered=False):
         def __init__(self, *_args, **_kwargs):
             pytest.fail("Metadata validation instantiated a custom codec")
@@ -84,6 +93,8 @@ def test_native_interval_codec_override_changes_actual_value_and_is_guarded(monk
 
 
 def test_http_dynamic_none_member_is_a_null_sentinel_not_a_codec():
+    if http_type_or_unsupported("Dynamic", "Dynamic") is None:
+        return
     assert (
         codecs.used_codec_registry_issue("http", ["Dynamic"], dynamic_types=["None", "String"])
         is None

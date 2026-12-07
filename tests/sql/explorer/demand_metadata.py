@@ -263,7 +263,8 @@ def test_unqualified_gp_metadata_uses_lazy_current_schema_instead_of_guessed_pub
         assert provider.reads == []
         assert coordinator._run(request) == ("orders", "users")
         assert provider.reads == [("current_schema",), ("table", "", "user_schema", "")]
-        assert discovery.context["schema"] == "user_schema"
+        assert "schema" not in discovery.context
+        assert coordinator._resolved_namespace == ("", "user_schema")
     finally:
         coordinator.stop()
         _wait_for(lambda: coordinator.is_stopped)

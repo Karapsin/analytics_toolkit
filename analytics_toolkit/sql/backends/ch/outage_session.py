@@ -18,7 +18,13 @@ from .cluster_functions import cluster_arguments
 from .dialect import sql_string_literal
 from .managed_routing import ManagedTableRoute
 from .metadata import extract_clickhouse_distributed_shard_table, extract_clickhouse_function_args
-from .outage_context import INSERT_KEY, LOGICAL_STATISTICS, STATISTICS_TARGETS, WRITING
+from .outage_context import (
+    INSERT_KEY,
+    LOGICAL_STATISTICS,
+    PUBLISHED_ROW_COUNT,
+    STATISTICS_TARGETS,
+    WRITING,
+)
 from .outage_ddl import provision_missing
 from .outage_topology import ClusterScope, Host, TableObject, query_rows, warn_degraded
 from .routing import ChClusterRouting, _RoutingClickHouse
@@ -258,7 +264,7 @@ class OutageSession:
             effective_intent == "physical_hosts"
             or owned_private
             or (not replicated and multi_replica)
-        )
+        ) and not (replicated and PUBLISHED_ROW_COUNT.get())
         if writing:
             sharding_key = INSERT_KEY.get() or sharding_key
             self.insert_scope, self.insert_hosts = scope, hosts

@@ -239,6 +239,12 @@ def test_timestamp_effective_keys_use_native_ticks_before_upsert_mutation(
 
     distinct = incoming.copy(deep=True)
     distinct.loc[1, "stamp"] = pd.Timestamp("1970-01-01T00:00:00.000000002Z")
+    sql.execute(
+        "ch_target",
+        f"INSERT INTO {table} VALUES (fromUnixTimestamp64Nano(1), 7, 'replace-me')",
+        retry_cnt=1,
+        query_label=label("timestamp-native-keys-seed-existing-partition"),
+    )
     assert (
         sql.load_df(
             "ch_target",

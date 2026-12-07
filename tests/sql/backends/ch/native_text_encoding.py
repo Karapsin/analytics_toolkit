@@ -236,6 +236,8 @@ def test_oracle_uses_real_driver_exact_decode(native, payload, stored, driver):
 def test_context_and_physical_wrapper_encodings(native, stored, carrier, context):
     expression = native_text_expression("payload", native, context=context)
     assert expression is not None
+    if native == "Array(FixedString(4))":
+        assert "unhex(hex(" in expression
     assert NativeTextEngine(stored).run(expression) == typed_text(
         carrier, source_backend="ch", source_type=native
     )

@@ -24,13 +24,17 @@ def capture_replacement_identity(
     """Inspect existing resources without preflighting a DROP or adopting later lookups."""
     resources = []
     for table, cluster in targets:
-        resource = inspect_resource(
-            connection,
-            table,
-            cluster,
-            "replacement target",
-            ResourceInspection(sqls=("SELECT 1",)),
-        )
+        try:
+            resource = inspect_resource(
+                connection,
+                table,
+                cluster,
+                "replacement target",
+                ResourceInspection(sqls=("SELECT 1",)),
+            )
+        except InvalidSqlInputError as exc:
+            message = "Cannot verify the original ClickHouse replacement target identity."
+            raise InvalidSqlInputError(message) from exc
         if resource is None:
             message = "Cannot verify the original ClickHouse replacement target identity."
             raise InvalidSqlInputError(message)

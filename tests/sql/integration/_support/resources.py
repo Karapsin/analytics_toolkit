@@ -15,6 +15,22 @@ from analytics_toolkit import sql
 RESOURCE_CLEANUP_ATTEMPTS = 30
 
 
+def seed_clickhouse_replacement(alias: str, table: str, *, distributed: bool) -> str:
+    storage = f"{table}_shard" if distributed else table
+    sql.execute(alias, f"INSERT INTO {storage} (row_id) VALUES (101)", retry_cnt=1)
+    assert sql.read(alias, f"SELECT count() FROM {storage}", output_type="scalar") == 1
+    return storage
+
+
+def assert_clickhouse_replacement(alias: str, storage: str, result: sql.SqlOperationResult) -> None:
+    plan = result.plan
+    assert plan is not None
+    assert plan.options["pending_existing_layout_verification"] is True
+    assert plan.options["pending_resource_scope_resolution"] is True
+    assert {statement.phase for statement in plan.statements} == {"create_table"}
+    assert sql.read(alias, f"SELECT count() FROM {storage}", output_type="scalar") == 0
+
+
 @dataclass
 class ResourceRegistry:
     root: Path

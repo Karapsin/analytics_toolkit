@@ -13,7 +13,12 @@ from analytics_toolkit.sql.backends.type_resolution import resolve_profile
 from analytics_toolkit.sql.backends.value_profiles import ColumnProfile
 from clickhouse_connect.datatypes.registry import get_from_name
 
-from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
+from tests.sql.backends.ch._support.exact_transport import (
+    http_dynamic_module,
+    http_query_context,
+    http_source,
+    http_type_or_unsupported,
+)
 from tests.sql.backends.ch.native_text_opaque import OpaqueExpressionEngine, StoredVariant
 
 _PATH = ("original", "array")
@@ -50,6 +55,9 @@ def _context(**options):
 
 
 def test_nested_json_leaf_uses_original_path_and_empty_fallback_hints():
+    if http_dynamic_module() is None:
+        assert http_type_or_unsupported("Dynamic", "Dynamic") is None
+        return
     native = "Array(JSON)"
     prefix = struct.pack("<Q", 2) + b"\x01" + _string("a")
     prefix += struct.pack("<Q", 2) + b"\x01" + _string("Int64") + struct.pack("<Q", 0)
@@ -83,9 +91,12 @@ def test_nested_dynamic_leaf_keeps_actual_member_codec_with_empty_hints(
     member, payload, database_value
 ):
     native = "Array(Dynamic)"
+    datatype = http_type_or_unsupported(native, "Dynamic")
+    if datatype is None:
+        return
     prefix = struct.pack("<Q", 2) + b"\x01" + _string(member) + struct.pack("<Q", 0)
     wire = prefix + struct.pack("<Q", 1) + b"\x00" + payload
-    source = exact_http_type(get_from_name(native), exact_source_values=True).read_column(
+    source = exact_http_type(datatype, exact_source_values=True).read_column(
         http_source(wire), 1, http_query_context()
     )[0]
     expected = _mapping(native, source).convert(source)[0]

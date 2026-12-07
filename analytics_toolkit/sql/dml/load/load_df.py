@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from .dataframe_views import ordered_column_view
+
 from analytics_toolkit.sql.backends.trino.storage import parquet_storage_options
 from analytics_toolkit.sql.backends.stage_ownership import drop_owned_resource
 from tqdm import tqdm
@@ -306,8 +308,7 @@ def load_df(
                             connection_ref["connection"],
                         ),
                     )
-                    attempt_df = attach_json_dataframe(state, prepared_json_dataframe, df)
-                    _validate_load_dataframe(options, attempt_df)
+                    attempt_df = _validated_load_input(options, state, prepared_json_dataframe, df)
                     if attempt_df.empty:
                         empty_result = _handle_empty_dataframe_load(
                             options,
@@ -693,6 +694,19 @@ def _handle_empty_dataframe_load(
     return 0
 
 
+def _validated_load_input(
+    options: LoadOptions,
+    state: LoadState,
+    prepared: pd.DataFrame | None,
+    df: pd.DataFrame,
+) -> pd.DataFrame:
+    frame = attach_json_dataframe(state, prepared, df)
+    if options.table_schema is not None and not frame.empty:
+        frame = prepare_owned_load_dataframe(options, state, frame)
+    _validate_load_dataframe(options, frame)
+    return frame
+
+
 def _validate_load_dataframe(options: LoadOptions, df: pd.DataFrame) -> None:
     if options.table_schema is not None:
         validate_table_schema_columns(options.table_schema, df.columns)
@@ -706,6 +720,7 @@ def _validate_load_dataframe(options: LoadOptions, df: pd.DataFrame) -> None:
             options.table_schema,
             options.connection_backend,
             destination_timezone=options.destination_context.get("destination_timezone"),
+            retain_conversion=True,
         )
 
     if options.gp_distributed_by_key:
@@ -749,7 +764,7 @@ def _prepare_load_target(
             connection, options.destination_table, connection_key=options.connection_key
         )
         columns = validate_complete_upsert_columns(df.columns, state.target_column_types)
-        df = df.loc[:, columns]
+        df = ordered_column_view(df, columns)
     elif state.original_target_exists and options.write_mode in {"append", "truncate_insert"}:
         state.target_column_types = get_table_column_types(
             options.connection_backend,

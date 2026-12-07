@@ -41,7 +41,7 @@ class MetadataConnection:
         self.results = iter(results)
         self.queries = []
 
-    def query(self, sql):
+    def query(self, sql, **kwargs):
         assert "SELECT DISTINCT dynamicType(" in sql
         assert "checkpoint" in sql
         self.queries.append(sql)

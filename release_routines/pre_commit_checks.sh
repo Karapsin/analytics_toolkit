@@ -84,14 +84,12 @@ run_static_gate() {
 
 configure_python_matrix() {
   require_command pyenv
-  export PYTHON39
   export PYTHON310
   export PYTHON311
   export PYTHON312
   export PYTHON313
   export PYTHON314
 
-  PYTHON39="$(pyenv_python 3.9.25)"
   PYTHON310="$(pyenv_python 3.10.20)"
   PYTHON311="$(pyenv_python 3.11.15)"
   PYTHON312="$(pyenv_python 3.12.13)"
@@ -132,7 +130,7 @@ run_matrix_gate() {
     return 2
   fi
   configure_python_matrix
-  run_stage tox-matrix tox run-parallel -p "${parallelism}" -e py39-latest,py39-min,py310-latest,py310-sdk31,py310-sdk32,py311-latest,py312-latest,py313-latest,py314-latest
+  run_stage tox-matrix tox run-parallel -p "${parallelism}" -e py310-latest,py310-min,py310-sdk31,py310-sdk32,py311-latest,py312-latest,py313-latest,py314-latest
 }
 
 run_quick_gate() {

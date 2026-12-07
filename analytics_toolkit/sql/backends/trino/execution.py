@@ -48,6 +48,10 @@ def execute_sql(
 
 def _execute_and_consume(cursor: Any, statement: str) -> Any:
     result = cursor.execute(statement)
+    discard = getattr(cursor, "discard_result", None)
+    if callable(discard):
+        discard()
+        return result
     fetch = getattr(cursor, "fetchmany", None)
     if callable(fetch):
         while fetch(1000):

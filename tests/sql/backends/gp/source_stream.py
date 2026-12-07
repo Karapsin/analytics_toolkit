@@ -10,15 +10,17 @@ from analytics_toolkit.sql.backends.gp.source_stream import open_read_cursor, op
 from tests.sql._support.gp_stream_cursor import Connection
 
 
-def test_public_stream_gets_empty_fetch_metadata_without_eager_probe():
+def test_public_stream_gets_metadata_without_draining_greenplum_portal():
     connection = Connection()
     stream = open_source_cursor(connection, "select id from source", exact=False)
     assert len(connection.cursors) == 1
     cursor = connection.cursors[0]
     assert cursor.name.startswith("atk_source_")
     assert cursor.executions == ["select id from source"]
-    assert cursor.fetches == [0]
+    assert cursor.fetches == [1]
     assert stream.description == [("id", 23)]
+    assert stream.fetchmany(0) == []
+    assert cursor.fetches == [1]
     assert stream.fetchmany(1) == [(1,)]
     assert stream.fetchmany(1) == [(2,)]
     stream.close()
@@ -83,7 +85,7 @@ def test_autocommit_is_restored_only_for_owned_read_transaction():
 def test_fully_drained_owned_autocommit_read_commits_and_restores_once():
     connection = Connection(autocommit=True)
     stream = open_source_cursor(connection, "select id from source", exact=False)
-    assert connection.commits == 0  # FETCH 0 discovers metadata only.
+    assert connection.commits == 0  # The first row is buffered for the consumer.
     assert stream.fetchmany(10) == [(1,), (2,)]
     assert connection.commits == 0
     assert stream.fetchmany(10) == []

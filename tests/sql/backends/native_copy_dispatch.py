@@ -192,14 +192,19 @@ def test_gp_domain_wire_policy_reaches_both_encoder_and_source_validation(monkey
     target = {"payload": "TEXT"}
     engine = ScalarEngine("gp", [1])
     try:
+        expected = ('"payload"', "analytics.float_domain", options)
         require_supported_native_text_copy(engine.adapter(), source, target, context=context)
+        assert received["encoding"] == [expected]
+        received["encoding"].clear()
         validate_native_copy(
             engine.adapter(), engine, "checkpoint", source, target, context=context
         )
-        query = native_copy_query(engine.adapter(), "checkpoint", source, target, context=context)
-        expected = ('"payload"', "analytics.float_domain", options)
         assert received["validation"] == [expected]
-        assert received["encoding"] == [expected] * 5
+        assert received["encoding"]
+        assert all(call == expected for call in received["encoding"])
+        received["encoding"].clear()
+        query = native_copy_query(engine.adapter(), "checkpoint", source, target, context=context)
+        assert received["encoding"] == [expected]
         assert "'domain-carrier'" in query
     finally:
         engine.close()
@@ -215,7 +220,8 @@ def test_missing_encoder_never_enables_native_cast_as_exact_text(monkeypatch):
         require_supported_native_text_copy(
             adapter, {"payload": "Array(Int64)"}, {"payload": "String"}
         )
-    require_supported_native_text_copy(adapter, {"payload": "Int64"}, {"payload": "String"})
+    with pytest.raises(InvalidSqlInputError, match="cannot fall back to Python"):
+        require_supported_native_text_copy(adapter, {"payload": "Int64"}, {"payload": "String"})
 
 
 def test_encoder_dependency_failure_is_not_hidden_as_unsupported(monkeypatch):
@@ -402,7 +408,7 @@ def test_gp_custom_registered_decoder_without_metadata_proof_fails_before_count(
         engine.close()
 
 
-@pytest.mark.parametrize("value", ["(,)", None])
+@pytest.mark.parametrize("value", ["(,)", "()", None])
 def test_gp_raw_record_output_distinguishes_all_null_fields_from_sql_null(value):
     engine = ScalarEngine("gp", [value])
     # PostgreSQL record IS NULL tests every field as well as the whole value;
@@ -418,7 +424,8 @@ def test_gp_raw_record_output_distinguishes_all_null_fields_from_sql_null(value)
             {"payload": "TEXT"},
             context={"gp_types": {"2249": {"raw_text": True}}},
         )
-        expected = "NULL" if value is None else "'(,)'"
+        assert "pg_catalog.pg_column_size" in query
+        expected = "NULL" if value is None else f"'{value}'"
         tree = parse_one(
             f"SELECT * FROM ({query}) WHERE payload IS DISTINCT FROM {expected}", read="postgres"
         )

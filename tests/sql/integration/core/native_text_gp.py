@@ -68,9 +68,9 @@ def test_native_gp_text_matches_real_source_codec():
         ("NAME[]", "ARRAY['native_identifier'::NAME, NULL]"),
         ("OID[]", "ARRAY['4294967295'::OID, NULL]"),
         ("CIDR[]", "ARRAY['192.0.2.0/24'::CIDR, NULL]"),
-        ("MACADDR[]", "'[-1:-1][3:4]={{08:00:2b:01:02:03,NULL}}'::MACADDR[]"),
-        ("INT2VECTOR[]", "ARRAY['1'::INT2VECTOR, '-2'::INT2VECTOR, NULL]"),
-        ("OIDVECTOR[]", "ARRAY['4294967295'::OIDVECTOR, NULL]"),
+        ("MACADDR[]", "'{{08:00:2b:01:02:03,NULL}}'::MACADDR[]"),
+        ("INT2VECTOR[]", '\'{"1","-2",NULL}\'::INT2VECTOR[]'),
+        ("OIDVECTOR[]", "'{\"4294967295\",NULL}'::OIDVECTOR[]"),
         ("CHARACTER(5)[]", "ARRAY['a'::CHARACTER(5), NULL]"),
         ("DOUBLE PRECISION[]", "ARRAY[1.5::DOUBLE PRECISION, 'NaN'::DOUBLE PRECISION, NULL]"),
         ("JSONB[]", "ARRAY['null'::JSONB, NULL, '{\"a\": 1}'::JSONB]"),
@@ -101,7 +101,7 @@ def test_native_gp_text_matches_real_source_codec():
         ("TIME WITH TIME ZONE[]", "'{}'::TIMETZ[]"),
         (
             "TIME WITH TIME ZONE[]",
-            "'[3:3][-2:-1]={{04:05:06.123456-03:00,NULL}}'::TIMETZ[]",
+            "'[-2:-1]={04:05:06.123456-03:00,NULL}'::TIMETZ[]",
         ),
         ("INTERVAL", "INTERVAL '-13 mons 2 days -03:04:05.123456'"),
         ("INTERVAL", "INTERVAL '2147483647 hours 59 minutes 59.123456 seconds'"),
@@ -158,3 +158,20 @@ def test_native_gp_text_matches_real_source_codec():
                 retry_cnt=1,
                 query_label=_label(f"native-gp-validation-{index}"),
             ), native
+
+    cases = (
+        ("MACADDR[]", "'[1:1][3:4]={{08:00:2b:01:02:03,NULL}}'::MACADDR[]"),
+        ("TIME WITH TIME ZONE[]", "'[3:3][-2:-1]={{04:05:06.123456-03:00,NULL}}'::TIMETZ[]"),
+    )
+    for index, (native, expression) in enumerate(cases):
+        condition = validation_condition("payload", native)
+        assert condition is not None
+        accepted = sql.read(
+            alias,
+            f"SELECT {condition} FROM (SELECT {expression} AS payload) AS invalid_array",
+            output_type="scalar",
+            retry_cnt=1,
+            query_label=_label(f"native-gp-array-driver-rejection-{index}"),
+        )
+        assert accepted is not None
+        assert not accepted

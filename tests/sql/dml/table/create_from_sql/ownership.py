@@ -165,6 +165,16 @@ def test_fast_query_create_retains_unowned_facade_and_never_deletes_it(monkeypat
 
 
 def test_explicit_query_replace_never_adopts_or_cleans_preexisting_resources(monkeypatch):
+    resources = importlib.import_module("analytics_toolkit.sql.backends.ch.created_resources")
+    captured = []
+    original_capture = resources.capture_created_resource
+
+    def capture(*args):
+        resource = original_capture(*args)
+        captured.append(resource)
+        return resource
+
+    monkeypatch.setattr(resources, "capture_created_resource", capture)
     client = QueryOwnershipClient("lost_ack")
     client.seed_existing_pair()
     before = client.state.snapshot()
@@ -195,7 +205,15 @@ def test_explicit_query_replace_never_adopts_or_cleans_preexisting_resources(mon
     assert len(target_preflights) == 1
     assert target_preflights[0].ch_replace_table
     assert error.value.analytics_toolkit_sql_retry_safe is False
-    assert error.value.analytics_toolkit_sql_acknowledged_resources == ()
+    assert error.value.analytics_toolkit_sql_acknowledged_resources == ("analytics.events_shard",)
+    acknowledged = [resource for resource in captured if resource.name == "analytics.events_shard"]
+    assert len(acknowledged) == 1
+    assert acknowledged[0].scope.cluster == "storage"
+    assert isinstance(acknowledged[0].certificate, resources.CreatedIdentity)
+    assert (
+        acknowledged[0].certificate.uuid
+        == client.state.host_tables[client.state.remote]["analytics.events_shard"].uuid
+    )
     assert error.value.analytics_toolkit_sql_acknowledged_creates
     dropped = [
         table
@@ -218,7 +236,8 @@ def test_explicit_query_replace_never_adopts_or_cleans_preexisting_resources(mon
         for table in tree.find_all(exp.Table)
         if table.db == "analytics_toolkit_transfer"
     }
-    assert len(stage_creates) == 1
+    # The decoded lane owns both the untouched source and its normalized stage.
+    assert len(stage_creates) == 2
     for database, table in stage_creates:
         retained = f"{database}.{table}"
         assert retained in client.state.host_tables[client.state.coordinator]

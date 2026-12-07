@@ -111,7 +111,11 @@ def prepare_coordinator_mirror(connection: Any, sql: str) -> tuple[str, bool]:
 
 
 def prepare_created_table(
-    connection: Any, sql: str, resource: CreatedTableResource
+    connection: Any,
+    sql: str,
+    resource: CreatedTableResource,
+    *,
+    capture_replace: bool = False,
 ) -> tuple[str, CreatedTableResource]:
     """Seed plain owned Atomic CREATEs without changing public DDL spelling APIs."""
     # ACK ownership and adapter initialization cycle.
@@ -122,7 +126,7 @@ def prepare_created_table(
         not isinstance(create, exp.Create)
         or str(create.args.get("kind", "")).upper() != "TABLE"
         or create.args.get("exists")
-        or create.args.get("replace")
+        or (create.args.get("replace") and not capture_replace)
     ):
         return sql, resource
     target = create.this.this if isinstance(create.this, exp.Schema) else create.this
@@ -144,10 +148,20 @@ def prepare_created_table(
     if properties is None:
         properties = exp.Properties(expressions=[])
         create.set("properties", properties)
-    properties.append("expressions", exp.UuidProperty(this=exp.Literal.string(str(identity))))
+    # ClickHouse parses UUID as part of the table name, before ON CLUSTER.
+    uuid_property = exp.UuidProperty(this=exp.Literal.string(str(identity)))
+    properties.set("expressions", [uuid_property, *properties.expressions])
     return create.sql(dialect=ClickHouseDialect), replace(
         resource, certificate=SubmittedGeneration(identity)
     )
+
+
+def cluster_creation_covers_coordinator(resource: CreatedTableResource) -> bool:
+    certificate = resource.certificate
+    if not isinstance(certificate, CreatedIdentity):
+        return False
+    scope = certificate.resource.scope
+    return scope is not None and scope.coordinator is not None
 
 
 def capture_created_resource(

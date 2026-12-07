@@ -141,7 +141,8 @@ def test_column_cache_and_stale_marker_failures_keep_live_physical_results_avail
         assert reads == ['"iceberg"."sales"."orders"']
         # Keep a qualified use too: invalidation must not confuse its cached
         # spelling with an unqualified search-path binding of the same table.
-        assert request_columns(coordinator, "iceberg.sales.orders") == ("new_name",)
+        assert request_columns(coordinator, "iceberg.sales.orders") == ("old_name",)
+        assert len(reads) == 1
         if journal:
             with journal.action(
                 "trino",
@@ -156,8 +157,7 @@ def test_column_cache_and_stale_marker_failures_keep_live_physical_results_avail
         assert request_columns(coordinator, "iceberg.sales.orders") == ("new_name",)
         assert reads == [
             '"iceberg"."sales"."orders"',
-            "iceberg.sales.orders",
-            "iceberg.sales.orders",
+            '"iceberg"."sales"."orders"' if journal else "iceberg.sales.orders",
         ]
         if journal:
             assert journal.take_warning() is None

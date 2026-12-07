@@ -142,13 +142,15 @@ class _CtasConnection(_DropConnection):
         expressions = select.expressions
         if len(expressions) == 1 and isinstance(expressions[0], exp.Count):
             return _Result([(len(records),)], [expressions[0].alias_or_name])
-        if len(expressions) == 1 and isinstance(expressions[0], exp.Star):
-            rows = [tuple(record[name] for name in names) for record in records]
-        else:
-            names = [item.alias_or_name for item in expressions]
-            rows = [
-                tuple(engine.evaluate(item, record) for item in expressions) for record in records
-            ]
+        projection = [
+            column
+            for item in expressions
+            for column in (
+                [exp.column(name) for name in names] if isinstance(item, exp.Star) else [item]
+            )
+        ]
+        names = [item.alias_or_name for item in projection]
+        rows = [tuple(engine.evaluate(item, record) for item in projection) for record in records]
         limit = select.args.get("limit")
         if limit is not None:
             rows = rows[: int(limit.expression.this)]

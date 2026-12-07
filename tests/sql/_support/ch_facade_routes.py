@@ -111,5 +111,5 @@ class FacadeRouteConnection(ReplicaLifecycleConnection):
 def install_facade_routes(monkeypatch, write_sql_connections, *, driver):
     install_replica_lifecycle(monkeypatch, write_sql_connections, driver=driver)
     state = FacadeRouteState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return state

@@ -117,21 +117,25 @@ def _iter_dbapi_batches(
     retry_cnt: int,
     timeout_increment: int | float,
 ) -> Iterator[RowBatch]:
-    cursor, columns = _start_dbapi_query_with_retry(
-        connection_key,
-        connection_backend,
-        connection_ref,
-        query,
-        retry_cnt=retry_cnt,
-        timeout_increment=timeout_increment,
-    )
+    size = get_batch_size()
+    cursor: Any = None
     error: BaseException | None = None
     try:
+        cursor, columns = _start_dbapi_query_with_retry(
+            connection_key,
+            connection_backend,
+            connection_ref,
+            query,
+            retry_cnt=retry_cnt,
+            timeout_increment=timeout_increment,
+            fetch_size=size,
+        )
         while True:
-            rows = cursor.fetchmany(get_batch_size())
+            rows = cursor.fetchmany(size)
             if not rows:
                 break
             yield RowBatch(columns=columns, rows=_rows_as_tuples(rows))
+            size = get_batch_size()
     except BaseException as exc:
         error = exc
         mark_sql_error(exc, connection_backend)
@@ -143,7 +147,8 @@ def _iter_dbapi_batches(
             )
         raise
     finally:
-        cleanup_preserving_error(cursor.close, error=error, phase="close_source_cursor")
+        if cursor is not None:
+            cleanup_preserving_error(cursor.close, error=error, phase="close_source_cursor")
 
 
 def _iter_clickhouse_batches(
@@ -211,6 +216,27 @@ def _iter_clickhouse_batches(
             )
 
 
+class _PrefetchedSourceCursor:
+    """A bounded first page remains inside the existing source-start retry budget."""
+
+    def __init__(self, cursor: Any, rows: Any) -> None:
+        self._cursor = cursor
+        self._first = rows
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def fetchmany(self, size: int) -> Any:
+        if self._first is None:
+            return self._cursor.fetchmany(size)
+        rows = self._first
+        self._first = None
+        if len(rows) > size:
+            self._first = rows[size:]
+            return rows[:size]
+        return rows
+
+
 def _start_dbapi_query_with_retry(
     connection_key: str,
     connection_backend: str,
@@ -218,6 +244,8 @@ def _start_dbapi_query_with_retry(
     query: str,
     retry_cnt: int,
     timeout_increment: int | float,
+    *,
+    fetch_size: int | None = None,
 ) -> tuple[Any, list[str]]:
     def operation(attempt: int) -> tuple[Any, list[str]]:
         cursor: Any | None = None
@@ -245,8 +273,9 @@ def _start_dbapi_query_with_retry(
                     source_description=connection_ref.get("exact_source_description"),
                 )
             columns = [column[0] for column in cursor.description or []]
-            return cursor, columns
-        except Exception as exc:
+            if fetch_size is not None:
+                cursor = _PrefetchedSourceCursor(cursor, cursor.fetchmany(fetch_size))
+        except BaseException as exc:
             mark_sql_error(exc, connection_backend)
             if cursor is not None:
                 cleanup_preserving_error(cursor.close, error=exc, phase="close_source_cursor")
@@ -258,6 +287,8 @@ def _start_dbapi_query_with_retry(
                 phase="rollback_source",
             )
             raise
+        else:
+            return cursor, columns
 
     return run_with_retry(
         operation_name=f"starting source query on {connection_key} ({connection_backend})",

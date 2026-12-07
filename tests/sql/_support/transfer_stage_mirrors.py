@@ -118,8 +118,10 @@ def mirror_transfer_target(monkeypatch, write_sql_connections, transport):
         return wrapped
 
     monkeypatch.setattr(extensions, "register_type", register_type)
-    monkeypatch.setattr(
-        get_backend_adapter("gp"), "open_connection", lambda *_args, **_kwargs: Connection(source)
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
+        "open_connection",
+        lambda *_args, **_kwargs: Connection(source),
     )
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", connect_ch)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", connect_ch)
     return source, state

@@ -57,7 +57,7 @@ def _install(monkeypatch, write_sql_connections, *, desired, pair=True, stage_en
     source.tables["db.source"] = pd.DataFrame(_SOURCE_ROWS, columns=["id"])
     state = ReplacementScopeState()
     source.install(monkeypatch)
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return source, state
 
 

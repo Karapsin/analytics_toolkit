@@ -265,7 +265,9 @@ def comparable_create_sql(create: exp.Create) -> str:
         ):
             arguments[1] = exp.Literal.string("<replica>")
             engine.this.set("expressions", arguments)
-    return comparable.sql(dialect="clickhouse")
+    # SHOW CREATE can elide quotes used in a generated target name. Quote both
+    # ASTs uniformly while preserving the identifier text and its boundaries.
+    return comparable.sql(dialect=ClickHouseDialect, identify=True)
 
 
 def _restore_clickhouse_rand(expression: exp.Expression) -> None:

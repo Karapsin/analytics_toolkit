@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass
 
@@ -9,6 +10,8 @@ import pytest
 from analytics_toolkit.sql.backends.native_copy_precision import native_copy_expression
 from analytics_toolkit.sql.backends.native_copy_validation import native_copy_condition
 from analytics_toolkit.sql.backends.native_nested_copy import native_nested_copy
+from analytics_toolkit.sql.backends.nested_types import nested_descriptor
+from analytics_toolkit.sql.backends.trino.parameters import normalize_value, timestamp_text
 from analytics_toolkit.sql.backends.type_resolution import ResolvedColumn, parse_native_type
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.core.exact_values import encode_value
@@ -183,6 +186,25 @@ def test_nested_native_conversions_match_existing_recursive_python_policy(source
     assert encode_value(actual_carrier) == encode_value(expected)
 
 
+def _writer_protocol(value, native):
+    """Round-trip the actual parameter writer's UTC text through the SDK reader."""
+    if value is None:
+        return None
+    kind, fields = nested_descriptor(native)
+    if kind == "array":
+        return [_writer_protocol(item, fields[0][1]) for item in value]
+    if kind == "map":
+        return {
+            _writer_protocol(key, fields[0][1]): _writer_protocol(item, fields[1][1])
+            for key, item in value.items()
+        }
+    if kind == "row":
+        return [_writer_protocol(item, child) for item, (_name, child) in zip(value, fields)]
+    if isinstance(value, dt.datetime):
+        return timestamp_text(value, int(parse_native_type(native).base.arguments[0]))
+    return _protocol(value, native)
+
+
 @pytest.mark.parametrize(
     ("source", "target", "value"),
     [
@@ -226,6 +248,8 @@ def test_common_native_helpers_preserve_nested_timestamp_conversion_policy(sourc
     expected = ResolvedColumn(
         target_type=target, target_backend="trino", source_type=source, source_backend="trino"
     ).convert(original)
+    expected = normalize_value(expected, target)
+    expected = _source(target, _writer_protocol(expected, target))
     actual_carrier = _source(target, _protocol(actual, target))
     assert encode_value(actual_carrier) == encode_value(expected)
 
@@ -414,11 +438,16 @@ def test_named_dictionary_tuple_reorders_values_and_binds_original_source_field_
     converted, valid = result
     assert _evaluate(converted, (1, "02"), "ch") == (2, "1")
     assert _evaluate(valid, (1, "02"), "ch") is True
-    assert paths == [("tuple", index) for index in (2, 1, 2, 1, 2, 1)]
+    assert paths == [("tuple", index) for index in (2, 2, 1, 1)]
 
 
-@pytest.mark.parametrize(("value", "accepted"), [(("1", 2), True), (("200", 2), False)])
-def test_named_dictionary_tuple_keeps_old_positional_profile_admission(value, accepted):
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [(("1", 2), True), (("200", 2), True), (("keep", 2), True), (("1", 128), False)],
+)
+def test_named_dictionary_tuple_validates_destination_order_after_authoritative_prepass(
+    value, accepted
+):
     adapter, convert, prove = _policies("ch")
     converted, valid = native_nested_copy(
         adapter,
@@ -429,9 +458,9 @@ def test_named_dictionary_tuple_keeps_old_positional_profile_admission(value, ac
         prove=prove,
         mapping_source=True,
     )
-    # Target-name conversion itself fits both inputs. The old positional
-    # profile rejects a='200' as the destination's first Int8 field.
-    assert _evaluate(converted, value, "ch") == (2, value[0])
+    # The authoritative dictionary prepass selects by destination name before
+    # profiling its normalized positional tuple.
+    assert _evaluate(converted, value, "ch") == (value[1], value[0])
     assert _evaluate(valid, value, "ch") is accepted
 
 

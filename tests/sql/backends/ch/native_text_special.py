@@ -17,11 +17,13 @@ from analytics_toolkit.sql.backends.ch.native_text_special import (
 )
 from analytics_toolkit.sql.backends.type_resolution import ResolvedColumn, resolve_profile
 from analytics_toolkit.sql.backends.value_profiles import ColumnProfile
-from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver.exceptions import InternalError
 from sqlglot import exp
 
-from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
+from tests.sql.backends.ch._support.exact_transport import (
+    http_query_context,
+    http_source,
+    http_type_or_unsupported,
+)
 from tests.sql.backends.ch._support.native_text_engine import NativeTextEngine
 
 
@@ -74,17 +76,10 @@ def _database_value(native, payload, decoded):
 
 
 def _source_dtype(native):
-    try:
-        datatype = get_from_name(native)
-    except InternalError as error:
-        unsupported_message = str(error)
-    else:
-        return exact_http_type(datatype, exact_source_values=True)
-    # Minimum-SDK jobs also check the genuine old factory boundary: those
-    # SDKs cannot decode these newly registered source families at all.
-    assert "Unrecognized ClickHouse type base" in unsupported_message
-    assert any(name in unsupported_message for name in ("BFloat16", "QBit", "Time", "LineString"))
-    return None
+    datatype = http_type_or_unsupported(
+        native, "BFloat16", "QBit", "Time", "Time64", "Point", "LineString", "MultiLineString"
+    )
+    return None if datatype is None else exact_http_type(datatype, exact_source_values=True)
 
 
 def _planes(words: tuple[int, ...], bits: int) -> bytes:
@@ -251,6 +246,9 @@ def test_selected_source_format_profile_and_string_conversion_are_reachable(
 
 
 def test_existing_http_interval_transport_artifact_is_admitted_by_old_string_pipeline():
+    datatype = http_type_or_unsupported("IntervalDay", "IntervalDay")
+    if datatype is None:
+        return
 
     # The server's SerializationInterval extends SerializationNumber<Int64>.
     # Legacy HTTP SDKs instead register IntervalDay as an Int32 class.
@@ -262,7 +260,7 @@ def test_existing_http_interval_transport_artifact_is_admitted_by_old_string_pip
     transform.exact_source_values = True
     result = transform.parse_response(http_source(wire), http_query_context())
     decoded = [row[0] for row in result.result_rows]
-    width = get_from_name("IntervalDay").byte_size
+    width = datatype.byte_size
     assert width in (4, 8)
     if width == 4:
         assert decoded == [5, 1]

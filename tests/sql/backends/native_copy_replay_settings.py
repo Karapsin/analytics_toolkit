@@ -19,6 +19,7 @@ _EXPECTED = {
     "input_format_try_infer_dates": "0",
     "input_format_try_infer_datetimes": "0",
     "input_format_json_try_infer_numbers_from_strings": "0",
+    "input_format_try_infer_integers": "1",
     "json_type_escape_dots_in_keys": "0",
 }
 _REPLAY = {"native_decoded_replay": True, "json_writer_serializer": "native_v2"}
@@ -38,7 +39,9 @@ def test_owned_replay_settings_are_exact_idempotent_and_keep_nested_and_other_se
     normalized = append_native_replay_settings(adapter, query, _REPLAY)
     tree = parse_one(normalized, read="clickhouse")
     assert _settings(tree) == {"max_threads": "3", **_EXPECTED}
-    assert [setting.this.name for setting in tree.args["settings"]][-6:] == list(_EXPECTED)
+    assert [setting.this.name for setting in tree.args["settings"]][-len(_EXPECTED) :] == list(
+        _EXPECTED
+    )
     nested = next(tree.find_all(exp.Subquery)).this
     assert _settings(nested) == {"input_format_try_infer_dates": "1"}
     assert append_native_replay_settings(adapter, normalized, _REPLAY) == normalized

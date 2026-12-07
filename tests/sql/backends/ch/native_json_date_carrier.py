@@ -8,14 +8,22 @@ from datetime import date
 
 from analytics_toolkit.sql.backends.type_resolution import resolve_profile
 from analytics_toolkit.sql.backends.value_profiles import ColumnProfile
-from clickhouse_connect.datatypes import dynamic
 from clickhouse_connect.datatypes.registry import get_from_name
 
-from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
+from tests.sql.backends.ch._support.exact_transport import (
+    http_dynamic_module,
+    http_query_context,
+    http_source,
+    http_type_or_unsupported,
+)
 from tests.sql.backends.ch.native_text_opaque import _native_json_wire
 
 
 def test_http_json_date_carrier_depends_on_shared_or_promoted_wire_layout():
+    dynamic = http_dynamic_module()
+    if dynamic is None:
+        assert http_type_or_unsupported("Dynamic", "Dynamic") is None
+        return
     datatype = get_from_name("JSON")
     shared_date_supported = 0x0F in getattr(dynamic, "_BINARY_DECODER_DISCRIMINATORS", ())
     encoded_date = struct.pack("<H", 1)

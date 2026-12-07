@@ -18,7 +18,7 @@ def test_writer_receipt_is_bound_only_for_decoded_paired_json(monkeypatch, decod
     called = []
     monkeypatch.setitem(native_text_context._CAPTURERS, "ch", lambda *a: {"driver": "http"})
 
-    def capture(driver):
+    def capture(driver, *, connection=None, config=None):
         called.append(driver)
         return dict(metadata)
 
@@ -80,4 +80,4 @@ def test_unpaired_json_source_does_not_capture_unused_writer_policy(monkeypatch)
         {"payload": "String"},
         source_types={"payload": "JSON"},
     )
-    assert result == {"driver": "http"}
+    assert result == {"driver": "http", "target_driver": "http", "target_strings_encoding": "utf-8"}

@@ -307,9 +307,11 @@ class SqlExplorerApp(
             bar.action_close()
             return
         menu = workspace.completion_menu
-        if menu.is_open:
+        if menu.suggestions:
+            result_focused = isinstance(self.focused, (ResultTable, ResultMessage))
             self._dismiss_completion(workspace)
-            return
+            if not result_focused:
+                return
         self._cancel_completion_request(workspace)
         editor = workspace.editor
         if editor.cursor_count > 1:
@@ -341,7 +343,10 @@ class SqlExplorerApp(
             return
         if isinstance(self.focused, SqlEditor) and self._complete_select_shortcut(self.focused):
             return
-        if self.active_workspace.completion_menu.is_open:
+        if self.active_workspace.completion_menu.is_open and (
+            isinstance(self.focused, SqlEditor)
+            or self.focused is self.active_workspace.completion_menu
+        ):
             self._accept_completion()
         elif isinstance(self.focused, SqlEditor) and not self._request_completion():
             self.focused.action_indent()
@@ -369,7 +374,10 @@ class SqlExplorerApp(
         if isinstance(self.focused, CommandInput):
             self.focused.request_completion()
             return
-        if self.active_workspace.completion_menu.is_open:
+        if self.active_workspace.completion_menu.is_open and (
+            isinstance(self.focused, SqlEditor)
+            or self.focused is self.active_workspace.completion_menu
+        ):
             self._accept_completion()
         elif isinstance(self.focused, SqlEditor):
             self._request_completion()

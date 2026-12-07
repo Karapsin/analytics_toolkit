@@ -153,6 +153,12 @@ def test_schema_one_cannot_silently_use_a_bi_deployment(bi_project, monkeypatch)
 def test_named_target_workbook_precedes_every_dependent_resource(bi_project, tmp_path):
     root = bi_project.paths.project_root
     write(root, "configs/DL objects/workbooks.json", {"team": {"name": "Team"}})
+    (root / "page.html").write_text("<p>Offline page</p>", encoding="utf-8")
+    write(
+        root,
+        "configs/DL objects/html_pages.json",
+        {"page": {"name": "Page", "content_file": "page.html"}},
+    )
     project = DataLensProject(
         root,
         tmp_path / "workbook-runtime",
@@ -160,4 +166,14 @@ def test_named_target_workbook_precedes_every_dependent_resource(bi_project, tmp
     )
     with project.session():
         registry = recipe.load_registry()
-        assert registry.order.index("workbook:team") < registry.order.index("dashboard:main")
+        for key in (
+            "connection:ch",
+            "dataset:sales",
+            "chart:trend",
+            "dashboard:main",
+            "html_page:page",
+        ):
+            resource = registry.resources[key]
+            assert "workbook:team" in resource.dependencies
+            closure, _affected = registry.closure({key})
+            assert closure.index("workbook:team") < closure.index(key)

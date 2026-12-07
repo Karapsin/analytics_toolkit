@@ -20,9 +20,10 @@ def test_private_logging_is_context_local_and_restored_after_failure(
     )
     caplog.set_level("INFO", logger="analytics_toolkit")
     entered, release = Event(), Event()
+    private_messages = []
 
     def fail_privately():
-        with _private_time_print():
+        with _private_time_print(on_error=private_messages.append):
             time_print("private metadata failure", level="error")
             entered.set()
             assert release.wait(2)
@@ -38,7 +39,7 @@ def test_private_logging_is_context_local_and_restored_after_failure(
         future = executor.submit(metadata)
         try:
             assert entered.wait(2)
-            time_print("visible user query")
+            time_print("visible user query", level="error")
         finally:
             release.set()
         future.result(timeout=2)
@@ -47,3 +48,4 @@ def test_private_logging_is_context_local_and_restored_after_failure(
     assert "private metadata failure" not in output
     assert "visible user query" in output
     assert "restored worker log" in output
+    assert private_messages == ["private metadata failure"]

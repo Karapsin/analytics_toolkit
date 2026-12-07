@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -16,13 +19,16 @@ class PreparedNativeRows:
         factory: Callable[[], Iterator[Sequence[Any]]],
         columns: Sequence[str],
         column_types: dict[str, str] | None,
+        *,
+        validate: bool = True,
     ) -> None:
         self._factory = factory
         self.columns = tuple(columns)
         self.column_types = tuple((column_types or {}).get(name, "") for name in columns)
         # Validation precedes the original INSERT; replay retains no prepared rows.
-        for _ in factory():
-            pass
+        if validate:
+            for _ in factory():
+                pass
 
     def __iter__(self) -> Iterator[Sequence[Any]]:
         return self._factory()
@@ -39,29 +45,32 @@ def prepare_rows(
     column_types: dict[str, str] | None,
 ) -> PreparedNativeRows:
     from .insert import normalize_typed_row  # noqa: PLC0415 -- adapter initialization.
+    from .row_replay import validated_factory  # noqa: PLC0415 -- preserve custom conversions.
 
     columns = tuple(columns)
     column_types = dict(column_types) if column_types is not None else None
+    replay = validated_factory(
+        factory, lambda row: normalize_typed_row(columns, row, column_types, native_transport=True)
+    )
     return PreparedNativeRows(
-        lambda: (
-            normalize_typed_row(columns, row, column_types, native_transport=True)
-            for row in factory()
-        ),
+        replay,
         columns,
         column_types,
+        validate=False,
     )
 
 
-def driver_rows(
+def driver_rows(  # noqa: PLR0913 -- driver payload and effective codec options are one boundary.
     client: Any,
     data: Iterable[Sequence[Any]],
     columns: Sequence[str],
     column_types: Sequence[str] | None,
     encode_bytes: Callable[[Any, str], Any],
+    *,
+    settings: Any = None,
 ) -> Iterator[Sequence[Any]]:
     """Prepare one generator, avoiding normalized and binary full-input lists."""
     from .insert import normalize_typed_row  # noqa: PLC0415
-    from .string_values import contains_string_type  # noqa: PLC0415
 
     types = dict(zip(columns, column_types)) if column_types is not None else None
     prepared = isinstance(data, PreparedNativeRows)
@@ -73,21 +82,25 @@ def driver_rows(
         raise ValueError(message)
     already_prepared = prepared or types is None
 
-    def factory() -> Iterator[Sequence[Any]]:
-        for row in data:
-            yield row if already_prepared else normalize_typed_row(columns, row, types)
+    factory: Callable[[], Iterator[Sequence[Any]]]
+    if not already_prepared and (iter(data) is data or type(data) not in {list, tuple, np.ndarray}):
+        # Legacy direct typed iterators need one retained normalized snapshot:
+        # they cannot be read twice and custom conversions must run only once.
+        normalized = [normalize_typed_row(columns, row, types) for row in data]
+        factory = normalized.__iter__
+    elif not already_prepared:
+        from .row_replay import validated_factory  # noqa: PLC0415 -- selected custom cells.
 
-    settings = getattr(client, "client_settings", {})
-    scans_strings = settings.get("strings_as_bytes", False) and any(
-        contains_string_type(native) for native in column_types or ()
+        factory = validated_factory(
+            lambda: iter(data), lambda row: normalize_typed_row(columns, row, types)
+        )
+    else:
+        factory = partial(iter, data)
+    effective = dict(getattr(client, "client_settings", {}))
+    effective.update(settings or {})
+    mapper = string_row_mapper(
+        client, factory(), column_types, encode_bytes, client_settings=effective
     )
-    if (scans_strings or not already_prepared) and iter(data) is data:
-        message = "Native insert validation requires replayable rows."
-        raise TypeError(message)
-    if not already_prepared:
-        for _ in factory():
-            pass
-    mapper = string_row_mapper(client, factory(), column_types, encode_bytes)
     if mapper.requires_encoding:
         for row in factory():
             mapper(row)
@@ -110,6 +123,8 @@ def string_row_mapper(
     rows: Iterable[Sequence[Any]],
     column_types: Sequence[str] | None,
     encode_bytes: Callable[[Any, str], Any],
+    *,
+    client_settings: Any = None,
 ) -> _StringRowMapper:
     """Choose the shared input-wide String wire mode without retaining rows."""
     from .string_values import (  # noqa: PLC0415 -- native codec initialization.
@@ -118,7 +133,9 @@ def string_row_mapper(
         map_string_values,
     )
 
-    settings = getattr(client, "client_settings", {})
+    settings = (
+        getattr(client, "client_settings", {}) if client_settings is None else client_settings
+    )
     string_indexes = {
         index for index, native in enumerate(column_types or ()) if contains_string_type(native)
     }

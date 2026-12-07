@@ -8,10 +8,12 @@ import math
 import re
 import struct
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import UUID
 
 import numpy as np
 import pytest
+from analytics_toolkit.sql.backends.native_text_projection import preproject_native_text
 from analytics_toolkit.sql.backends.nested_types import nested_descriptor
 from analytics_toolkit.sql.backends.trino.exact_reads import _RowMapper
 from analytics_toolkit.sql.backends.trino.native_text_encoding import (
@@ -20,6 +22,7 @@ from analytics_toolkit.sql.backends.trino.native_text_encoding import (
     validation_condition,
 )
 from analytics_toolkit.sql.backends.type_resolution import ResolvedColumn, parse_native_type
+from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from sqlglot import exp, parse_one
 
 
@@ -79,6 +82,8 @@ class TrinoExpressionEngine:
                 return None
             native = node.args["to"].sql(dialect="trino").upper()
             if native == "VARCHAR":
+                if isinstance(value, Decimal):
+                    return format(value, "f")
                 return str(value).lower() if isinstance(value, bool) else str(value)
             if native == "DOUBLE":
                 return float(value)
@@ -104,6 +109,7 @@ class TrinoExpressionEngine:
         operators = {
             exp.EQ: lambda a, b: a == b,
             exp.GTE: lambda a, b: a >= b,
+            exp.LTE: lambda a, b: a <= b,
             exp.LT: lambda a, b: a < b,
             exp.Sub: lambda a, b: a - b,
             exp.BitwiseAnd: lambda a, b: a & b,
@@ -129,6 +135,8 @@ class TrinoExpressionEngine:
         if isinstance(node, exp.RegexpReplace):
             source, pattern = evaluate(node.this), evaluate(node.expression)
             function = node.args["replacement"]
+            if isinstance(function, exp.Literal):
+                return re.sub(pattern, evaluate(function), source)
             name = function.expressions[0].name
             return re.sub(
                 pattern,
@@ -321,7 +329,22 @@ def test_native_trino_text_source_validation_accepts_supported_scalar_and_nested
     ],
 )
 def test_native_trino_text_source_validation_keeps_unknown_metadata_guard(native):
-    assert validation_condition("v", native) is None
+    assert native_text_expression("v", native) is None
+    condition = validation_condition("v", native)
+    if condition is not None:
+        assert native.startswith("MAP(")
+        for value in ({}, None):
+            assert (
+                TrinoExpressionEngine().evaluate(parse_one(condition, read="trino"), {"v": value})
+                is True
+            )
+    with pytest.raises(InvalidSqlInputError, match="unavailable for the source codec"):
+        preproject_native_text(
+            SimpleNamespace(backend="trino", quote_identifier=lambda name: f'"{name}"'),
+            "SELECT value FROM source",
+            {"value": native},
+            {"value": "VARCHAR"},
+        )
 
 
 @pytest.mark.parametrize(

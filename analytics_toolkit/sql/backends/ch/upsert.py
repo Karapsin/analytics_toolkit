@@ -336,13 +336,19 @@ def build_drop_upsert_partition_sqls(  # noqa: PLR0913 - mirrors the backend ada
     del adapter, partition_column, trino_partition_drop_sql_template
     from .adapter import ch_cluster_clause  # noqa: PLC0415 - avoid adapter cycle.
     from .lifecycle import ch_distributed_table_pair  # noqa: PLC0415 - avoid adapter cycle.
+    from .upsert_guard import bound_upsert_target  # noqa: PLC0415 -- backend registry cycle.
 
     drop_table = (
         target_table if ch_only_shard else ch_distributed_table_pair(target_table).shard_table
     )
     cluster_clause = None if ch_only_shard else ch_cluster
+    target = bound_upsert_target()
+    tuple_is_single_field = target is not None and target.selector.tuple_is_single_field
     literals = (
-        [render_partition_value(value) for value in partition_values]
+        [
+            render_partition_value(value, tuple_is_single_field=tuple_is_single_field)
+            for value in partition_values
+        ]
         if partition_values is not None
         else ["<affected partition value>"]
     )

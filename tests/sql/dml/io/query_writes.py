@@ -16,7 +16,7 @@ from analytics_toolkit.sql.backends.ch.creation_policy import (
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.execution.plans import SqlPlan, SqlStatement
 
-from tests.sql._support.create_from_sql_protocol import execute_create_pair
+from tests.sql._support.create_from_sql_protocol import CatalogConnection, execute_create_pair
 
 ddl_api_module = importlib.import_module("analytics_toolkit.sql.ddl.api")
 ddl_module = importlib.import_module("analytics_toolkit.sql.ddl")
@@ -24,8 +24,9 @@ execute_create_module = importlib.import_module("analytics_toolkit.sql.dml.io.ex
 query_writes_module = importlib.import_module("analytics_toolkit.sql.dml.io.query_writes")
 
 
-class _ExecuteCreateConnection:
+class _ExecuteCreateConnection(CatalogConnection):
     def __init__(self, *, close_error: bool = False) -> None:
+        super().__init__(description=[("id", 23, None, None, None, None)])
         self.close_error = close_error
         self.closed = 0
         self.rolled_back = 0
@@ -42,6 +43,9 @@ class _ExecuteCreateConnection:
 class _ExecuteCreateAdapter:
     supports_transactions = False
     requires_execute_create_schema_inference = False
+
+    def validate_ch_columns_in_columns(self, *args: Any, **kwargs: Any) -> None:
+        get_backend_adapter("gp").validate_ch_columns_in_columns(*args, **kwargs)
 
     def __init__(self, *, failure: Exception | None = None) -> None:
         self.failure = failure

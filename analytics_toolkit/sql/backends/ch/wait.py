@@ -633,6 +633,15 @@ def _normalize_ch_type_for_comparison(column_type: str) -> str:
     """Render canonical native aliases without altering string literal contents."""
     try:
         native = exp.DataType.build(column_type, dialect=ClickHouseDialect)
+        for datatype in native.find_all(exp.DataType):
+            if datatype.this == exp.DataType.Type.JSON:
+                for parameter in list(datatype.expressions):
+                    if isinstance(parameter, exp.EQ):
+                        name = parameter.this.sql(dialect=ClickHouseDialect)
+                        value = parameter.expression.sql(dialect=ClickHouseDialect)
+                        # system.columns uses JSON(max_dynamic_paths=0), while
+                        # the general SQL generator spaces binary equality.
+                        parameter.replace(exp.Var(this=f"{name}={value}"))
         return native.sql(dialect=ClickHouseDialect)
     except (ParseError, ValueError):
         return column_type.strip()

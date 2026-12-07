@@ -11,7 +11,9 @@ from .ch.native_text_read_formats import selected_source_context
 
 
 def _path(source_sql: str, backend: str) -> tuple[Any, ...]:
-    parsed = parse_one(source_sql, read="clickhouse" if backend == "ch" else backend)
+    parsed = parse_one(
+        source_sql, read={"ch": "clickhouse", "gp": "postgres"}.get(backend, backend)
+    )
     return (parsed.name,) if isinstance(parsed, exp.Column) else ()
 
 
@@ -64,6 +66,9 @@ class NativeChildContexts:
             **context,
             "_native_copy_path": (*path, *token),
             "_native_nested_conversion": True,
+            # A generated variable is not a physical preencoded checkpoint
+            # column, even when a user chose the same spelling for a column.
+            "preencoded_text": (),
         }
 
     def get(self, child_sql: str) -> dict[str, Any] | None:

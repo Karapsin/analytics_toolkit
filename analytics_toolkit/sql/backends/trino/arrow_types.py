@@ -12,6 +12,8 @@ from uuid import UUID
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from .parameters import timestamp_text
+
 _DECIMAL128_PRECISION = 38
 _MAP_ARITY = 2
 _HIVE_TIMESTAMP_PRECISION = 6
@@ -31,7 +33,7 @@ _FACTORIES = {
     "DOUBLE": "float64",
     "DATE": "date32",
 }
-_STRING_FAMILIES = frozenset({"VARCHAR", "CHAR", "TEXT", "UUID", "TIMESTAMPTZ"})
+_STRING_FAMILIES = frozenset({"VARCHAR", "CHAR", "TEXT", "UUID"})
 _CONTAINERS = frozenset({"ARRAY", "MAP", "STRUCT"})
 
 
@@ -261,11 +263,12 @@ def _timestamp_as_text(data_type: exp.DataType) -> bool:
 
 def _normalize_scalar(value: Any, data_type: exp.DataType) -> Any:
     family = _family(data_type)
-    if family in _STRING_FAMILIES or _timestamp_as_text(data_type):
-        precision = (
-            _timestamp_precision(data_type) if family in {"TIMESTAMP", "TIMESTAMPTZ"} else None
-        )
-        return _values().typed_text(value, fractional_scale=precision)
+    timestamp_as_text = _timestamp_as_text(data_type)
+    if timestamp_as_text or family in _STRING_FAMILIES:
+        value = _values().unwrap_enum(value)
+        if timestamp_as_text and isinstance(value, (datetime, _values().ExactTemporal)):
+            return timestamp_text(value, _timestamp_precision(data_type))
+        return _values().typed_text(value)
     if family in {"FLOAT", "DOUBLE"} and isinstance(value, Decimal):
         return float(value)
     if family == "TIMESTAMP":

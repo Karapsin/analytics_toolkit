@@ -119,12 +119,26 @@ def test_public_logical_statistics_reject_unshared_keeper_namespaces(
         server.close()
 
 
+@pytest.mark.parametrize("permuted", [False, True])
 def test_public_logical_statistics_certify_shared_keeper_replica_identity(
-    outage: Any, monkeypatch: Any
+    outage: Any,
+    monkeypatch: Any,
+    permuted: bool,
 ) -> None:
     cluster = _keeper_boundary(outage, separate=False)
     for host in ("h1", "h2"):
         cluster.tables[(host, "db.events_shard")].rows = [(9,)]
+    original = Client.query
+
+    def query(client: Any, statement: str, **kwargs: Any) -> Any:
+        result = original(client, statement, **kwargs)
+        if "system.replicas" in statement and "clusterAllReplicas" in statement:
+            rows = [(3 - row[0], *row[1:]) for row in result.result_rows]
+            return Result(rows, result.column_names, result.column_types)
+        return result
+
+    if permuted:
+        monkeypatch.setattr(Client, "query", query)
     server = install_statistics_boundary(monkeypatch, cluster)
     try:
         result = sql.show_tables("ch", schema="db", table_name="events_shard")

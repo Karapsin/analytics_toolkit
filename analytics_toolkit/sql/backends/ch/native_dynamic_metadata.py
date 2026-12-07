@@ -9,7 +9,7 @@ from sqlglot import exp, parse_one
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.execution.labels import apply_query_label
 
-from .metadata_values import decode_metadata_rows
+from .native_metadata import metadata_depth_guard, metadata_path_selected, native_metadata_rows
 from .native_text_opaque import dynamic_member_sources, dynamic_type_sources
 from .native_text_scope import text_conversion_uses, text_source_context
 
@@ -34,13 +34,16 @@ def pending_dynamic_columns(
     }
 
 
-def collect_dynamic_types(
+@metadata_depth_guard
+def collect_dynamic_types(  # noqa: PLR0913 -- frozen transport and requested metadata scopes are explicit.
     adapter: Any,
     connection: Any,
     table: str,
     source_types: dict[str, str],
     *,
     query_label: str | None = None,
+    driver: str | None = None,
+    paths: tuple[tuple[Any, ...], ...] | None = None,
 ) -> dict[tuple[Any, ...], tuple[str, ...]]:
     pending = {}
     for name, native in source_types.items():
@@ -48,9 +51,12 @@ def collect_dynamic_types(
     inventory = {}
     while pending:
         path, expression = pending.popitem()
+        if not metadata_path_selected(path, paths):
+            continue
         sql = dynamic_inventory_sql(table, expression)
-        result = connection.query(apply_query_label(sql, query_label))
-        rows = decode_metadata_rows(list(result.result_rows), (0,))
+        rows = native_metadata_rows(
+            connection, apply_query_label(sql, query_label), text_columns=(0,), driver=driver
+        )
         if any(len(row) != 1 or not isinstance(row[0], str) for row in rows):
             message = "Dynamic source type discovery returned invalid type metadata."
             raise InvalidSqlInputError(message)

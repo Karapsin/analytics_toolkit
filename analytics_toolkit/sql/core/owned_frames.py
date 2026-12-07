@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
-from .prepared_frames import inherit_prepared_payload
+from .prepared_frames import inherit_prepared_payload, remember_owned_frame
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -68,6 +68,7 @@ def _freeze_dataframe_values(
         columns[position] = pd.Series(copied, index=index, dtype=object, copy=False)
     result = pd.DataFrame(columns, index=index, copy=False)
     result.columns = frame.columns.copy(deep=True)
+    remember_owned_frame(result)
     return result
 
 

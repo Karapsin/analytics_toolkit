@@ -10,6 +10,7 @@ import pytest
 import sqlparse
 from analytics_toolkit import sql
 from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.gp import creation_identity
 
 from tests.sql.integration._support.backends import (
     backend_alias,
@@ -35,6 +36,26 @@ def _label(purpose: str) -> str:
         os.environ.get("SQL_INTEGRATION_TEST_ID", "manual"),
         purpose,
     )
+
+
+def _observe_target_creates(monkeypatch: pytest.MonkeyPatch, adapter: Any) -> list[str]:
+    submitted: list[str] = []
+    execute_command = adapter.execute_command
+    execute_owned = creation_identity.execute_created_table
+
+    def record_command(connection: Any, statement: str) -> Any:
+        if any(parsed.get_type() == "CREATE" for parsed in sqlparse.parse(statement)):
+            submitted.append(statement)
+        return execute_command(connection, statement)
+
+    def record_owned(owner: Any, connection: Any, statement: str, resource: Any) -> Any:
+        if owner is adapter:
+            submitted.append(statement)
+        return execute_owned(owner, connection, statement, resource)
+
+    monkeypatch.setattr(adapter, "execute_command", record_command)
+    monkeypatch.setattr(creation_identity, "execute_created_table", record_owned)
+    return submitted
 
 
 @pytest.mark.parametrize(
@@ -72,13 +93,6 @@ def test_complete_structured_encoding_is_validated_before_creating_a_bounded_tar
     assert not sql.table_info(target_alias, rejected).exists
     assert not sql.table_info(target_alias, fitting).exists
     adapter = get_backend_adapter(backend)
-    execute_command = adapter.execute_command
-    submitted_creates: list[str] = []
-
-    def record_command(connection: Any, statement: str) -> Any:
-        if any(parsed.get_type() == "CREATE" for parsed in sqlparse.parse(statement)):
-            submitted_creates.append(statement)
-        return execute_command(connection, statement)
 
     common = {
         "from_sql": f"SELECT row_id, items, nullable_marker FROM {source}",
@@ -95,11 +109,8 @@ def test_complete_structured_encoding_is_validated_before_creating_a_bounded_tar
     with monkeypatch.context() as target_commands:
         # Observe real command submissions; successful commands still reach the
         # backend. Cleanup cannot hide a target that was created before validation.
-        target_commands.setattr(adapter, "execute_command", record_command)
-        with pytest.raises(
-            ValueError,
-            match=r"^Selected input cannot be converted to the resolved destination schema\.$",
-        ):
+        submitted_creates = _observe_target_creates(target_commands, adapter)
+        with pytest.raises(ValueError) as failure:  # noqa: PT011 -- exact message checked below.
             sql.transfer(
                 source_alias,
                 target_alias,
@@ -108,11 +119,14 @@ def test_complete_structured_encoding_is_validated_before_creating_a_bounded_tar
                 query_label=_label("encoded-too-wide"),
                 **common,
             )
+        assert str(failure.value) == (
+            "Selected input cannot be converted to the resolved destination schema."
+        )
     assert submitted_creates == []
     assert not sql.table_info(target_alias, rejected).exists
 
     with monkeypatch.context() as target_commands:
-        target_commands.setattr(adapter, "execute_command", record_command)
+        submitted_creates = _observe_target_creates(target_commands, adapter)
         assert (
             sql.transfer(
                 source_alias,
@@ -131,7 +145,7 @@ def test_complete_structured_encoding_is_validated_before_creating_a_bounded_tar
         retry_cnt=1,
         query_label=_label("encoded-check"),
     )
-    assert list(actual.itertuples(index=False, name=None)) == [
-        (1, _ENCODED_EMPTY_ARRAY, None),
-        (2, _ENCODED_EMPTY_ARRAY, ""),
-    ]
+    assert actual["row_id"].tolist() == [1, 2]
+    assert actual["items"].tolist() == [_ENCODED_EMPTY_ARRAY, _ENCODED_EMPTY_ARRAY]
+    assert actual["nullable_marker"].isna().tolist() == [True, False]
+    assert actual["nullable_marker"].iloc[1] == ""

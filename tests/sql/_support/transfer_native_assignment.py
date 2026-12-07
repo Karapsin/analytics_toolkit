@@ -17,7 +17,10 @@ from analytics_toolkit.sql.dml.transfer.runtime import retry as transfer_retry
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
 from sqlglot import exp, parse_one
 
-from tests.sql._support.created_gp_relations import relation_catalog_result
+from tests.sql._support.created_gp_relations import (
+    is_relation_catalog_query,
+    relation_catalog_result,
+)
 from tests.sql._support.gp_cidr_casts import SHORT_DOMAIN
 from tests.sql._support.gp_inet_casts import InetDatabase
 from tests.sql._support.gp_temporal_values import TemporalConnection
@@ -172,7 +175,11 @@ class NativeTransferConnection(TemporalConnection):
     def commit(self):
         database = self.database
         statement = database._ddl_schema_prefix(database.commands[-1]) if database.commands else ""
-        tree = parse_one(statement, read="postgres") if statement else None
+        tree = (
+            parse_one(statement, read="postgres")
+            if statement and not is_relation_catalog_query(statement)
+            else None
+        )
         target_insert = isinstance(tree, exp.Insert) and database.identity(tree.this) == (
             "sandbox",
             "events",

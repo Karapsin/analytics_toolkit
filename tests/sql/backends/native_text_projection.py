@@ -108,7 +108,11 @@ def test_invalid_carrier_persists_false_sidecar_without_evaluating_encoder(monke
         "native_text_copy_expression",
         lambda *_args, **_kwargs: "CAST(CAST('invalid' AS BIGINT) AS VARCHAR)",
     )
-    monkeypatch.setattr(projection, "native_text_copy_condition", lambda *_args, **_kwargs: "FALSE")
+    monkeypatch.setattr(
+        projection,
+        "native_text_copy_condition",
+        lambda _adapter, _value, native, **_kwargs: "FALSE" if native == "BOOLEAN" else "TRUE",
+    )
     sources = {"payload": "BOOLEAN", "_ATK_SOURCE_VALID_0": "BIGINT"}
     targets = {"payload": "VARCHAR", "_atk_source_valid_0_": "BIGINT"}
     result = projection.preproject_native_text(

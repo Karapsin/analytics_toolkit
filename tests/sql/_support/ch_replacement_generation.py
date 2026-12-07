@@ -14,14 +14,13 @@ class RecreatedTargetConnection(LifecycleConnection):
         if self.state.recreated or "events_shard__replace_guarded_" not in name:
             return
         self.state.recreated = True
-        host = (
-            self.state.remote if self.state.changed_role == "physical" else self.state.coordinator
-        )
-        target_name = (
-            "analytics.events_shard"
-            if self.state.changed_role == "physical"
-            else "analytics.events"
-        )
+        role = self.state.changed_role
+        if role == "owned-physical":
+            host, target_name = hosts[0], name
+        elif role == "physical":
+            host, target_name = self.state.remote, "analytics.events_shard"
+        else:
+            host, target_name = self.state.coordinator, "analytics.events"
         previous = self.state.host_tables[host].pop(target_name)
         definition = retarget_create(previous.create, target_name, None)
         values = [(111,), (112,), (113,)] if previous.route is None else []

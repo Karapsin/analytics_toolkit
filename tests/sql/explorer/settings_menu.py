@@ -212,6 +212,43 @@ def test_invalid_values_leave_form_open_without_partial_save(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("terminal_size", [(120, 45), (65, 24)])
+def test_validation_keeps_wrapped_connections_action_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_size: tuple[int, int]
+) -> None:
+    connection_path = tmp_path / ("nested-configuration-" * 8) / ".connections"
+    monkeypatch.setattr(settings_commands, "get_connections_path_override", lambda: connection_path)
+
+    async def exercise() -> None:
+        session = FakeSession()
+        session.settings_path = tmp_path / "settings.json"
+        app = SqlExplorerApp(session)
+        async with app.run_test(size=terminal_size) as pilot:
+            screen = await _open(app, pilot)
+            shortcut = screen.query_one("#settings-run-binding", Input)
+            shortcut.value = "invalid"
+            await _press(screen, pilot, "save")
+            await pilot.pause()
+            fields = screen.query_one("#settings-fields")
+            connections = screen.query_one("#settings-connections", Button)
+            assert connections.region.y >= fields.region.y
+            assert connections.region.bottom <= fields.region.bottom
+            assert str(screen.query_one("#settings-connections-path", Static).renderable) == str(
+                connection_path
+            )
+            assert app.focused is screen.query_one("#settings-save", Button)
+            assert shortcut.region.y >= fields.region.y
+            assert shortcut.region.bottom <= connections.region.y
+            shortcut.focus()
+            await pilot.pause()
+            assert shortcut.region.y >= fields.region.y
+            assert shortcut.region.bottom <= fields.region.bottom
+            assert app.session.settings == ExplorerSettings()
+            assert not session.settings_path.exists()
+
+    asyncio.run(exercise())
+
+
 def test_failed_save_can_retry_without_changing_live_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

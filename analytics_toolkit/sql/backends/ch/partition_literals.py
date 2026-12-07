@@ -86,11 +86,17 @@ def _render_partition_value(value: Any) -> str:
     raise ClickHousePartitionValueError(_MESSAGE)
 
 
-def render_partition_value(value: Any) -> str:
+def render_partition_value(value: Any, *, tuple_is_single_field: bool = False) -> str:
     """Keep recursive native operands exact before any partition mutation is sent."""
     try:
-        return _render_partition_value(value)
+        operand = _render_partition_value(value)
     except ClickHousePartitionValueError:
         raise
     except (TypeError, ValueError, OverflowError):
         raise ClickHousePartitionValueError(_MESSAGE) from None
+    function, opening, _arguments = operand.partition("(")
+    # ClickHouse accepts literals and tuple(...) as partition operands. A typed
+    # scalar expression needs a one-field tuple, as does a tuple-valued field.
+    if opening and function.isidentifier() and (function != "tuple" or tuple_is_single_field):
+        return f"tuple({operand})"
+    return operand

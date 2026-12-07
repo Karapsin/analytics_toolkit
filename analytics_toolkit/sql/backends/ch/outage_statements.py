@@ -26,19 +26,19 @@ def exchange_or_rename(sql: str) -> tuple[exp.Command, list[str]] | None:
         return None
     tokens = [
         token
-        for token in statements[0].flatten()
+        for token in cast("Any", statements[0].flatten)()
         if not token.is_whitespace and token.ttype not in sqlparse.tokens.Comment
     ]
     clusters = []
     for i, token in enumerate(tokens[:-2]):
         if token.normalized == "ON" and tokens[i + 1].normalized == "CLUSTER":
             clusters.append(tokens[i + 2].value)
-    tables = []
+    tables: list[exp.Expression] = []
     for token in statements[0].tokens:
         if token.normalized == "ON":
             break
         identifiers = (
-            list(token.get_identifiers())
+            list(cast("Any", token.get_identifiers)())
             if isinstance(token, sqlparse.sql.IdentifierList)
             else [token]
             if isinstance(token, sqlparse.sql.Identifier)

@@ -15,7 +15,7 @@ from analytics_toolkit.sql.execution.cancellation import (
     SqlCancellationScope,
     activate_cancellation_scope,
 )
-from sqlglot import parse_one
+from sqlglot import exp, parse_one
 
 
 class MetadataConnection:
@@ -224,11 +224,39 @@ def test_nested_array_map_row_guards_inspect_each_temporal_leaf_without_payloads
     receipt, queries, connection = guard({"value": native}, creating=False)
     assert receipt is None
     assert len(queries) == 2
-    assert 'any_match(native_storage."value"' in queries[0][0]
+    assert 'any_match(CAST(native_storage."value" AS ARRAY(' in queries[0][0]
     assert "map_keys((_atk_storage_0)[1])" in queries[0][0]
     assert "map_values((_atk_storage_0)[1])" in queries[1][0]
     assert "any_match(_atk_storage_2" in queries[1][0]
     assert connection.queries == []
+
+
+@pytest.mark.parametrize("native", ["TIMESTAMP(12)", "ARRAY(TIMESTAMP(12) WITH TIME ZONE)"])
+def test_planned_iceberg_precision_is_checked_even_without_wide_values(native):
+    with pytest.raises(ValueError, match="precision nine"):
+        guard(
+            {"value": native},
+            connection=MetadataConnection("iceberg"),
+            wide=0,
+            properties={"format_version": 3},
+        )
+
+
+def test_planned_layout_metadata_failure_cannot_certify_replacement():
+    class MissingMetadata(MetadataConnection):
+        def cursor(self):
+            message = "connector metadata denied"
+            raise OSError(message)
+
+    with pytest.raises(OSError, match="connector metadata denied"):
+        guard({"value": "TIMESTAMP(9)"}, connection=MissingMetadata())
+
+
+def test_storage_predicate_casts_the_source_to_the_actual_destination_type():
+    _receipt, queries, _connection = guard({"value": "TIMESTAMP(9)"}, creating=False)
+    predicate = parse_one(queries[0][0], read="trino").find(exp.LT)
+    assert isinstance(predicate.this, exp.Cast)
+    assert predicate.this.to.sql(dialect="trino") == "TIMESTAMP(9)"
 
 
 def test_decoder_capability_cache_rechecks_storage_on_fresh_connections():
@@ -322,17 +350,15 @@ def test_unrestricted_metadata_failure_requires_checkpoint_and_preserves_cancell
         )
 
 
-def test_inrange_planned_metadata_failure_retains_checkpoint_proof_and_cancellation():
+def test_inrange_planned_metadata_failure_is_closed_and_preserves_cancellation():
     class FailedMetadataConnection(MetadataConnection):
         def cursor(self):
             message = "metadata unavailable"
             raise OSError(message)
 
-    receipt, queries, connection = guard(
-        {"value": "TIMESTAMP(9)"}, connection=FailedMetadataConnection()
-    )
-    assert receipt is None
-    assert len(queries) == 1
+    connection = FailedMetadataConnection()
+    with pytest.raises(OSError, match="metadata unavailable"):
+        guard({"value": "TIMESTAMP(9)"}, connection=connection)
     assert connection.queries == []
     scope = SqlCancellationScope()
 

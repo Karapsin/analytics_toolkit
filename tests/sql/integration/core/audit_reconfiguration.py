@@ -69,7 +69,7 @@ def test_local_to_pair_keeps_column_ttl_only_on_physical_storage(
         f"CREATE TABLE {table} ("
         "id UInt64 DEFAULT 7 COMMENT 'id TTL stays text', "
         "ts DateTime('UTC') DEFAULT toDateTime('2099-01-01 00:00:00', 'UTC') "
-        "TTL ts + INTERVAL 1 DAY COMMENT 'ts comment', "
+        "COMMENT 'ts comment' TTL ts + INTERVAL 1 DAY, "
         "payload String) ENGINE=MergeTree ORDER BY id",
         retry_cnt=1,
         query_label=_label("column-ttl-create"),
@@ -80,6 +80,15 @@ def test_local_to_pair_keeps_column_ttl_only_on_physical_storage(
         retry_cnt=1,
         query_label=_label("column-ttl-seed"),
     )
+    expected_rows = sql.read(
+        alias,
+        f"SELECT id, ts, toUnixTimestamp(ts) AS ts_epoch, payload FROM {table} ORDER BY id",
+        retry_cnt=1,
+        query_label=_label("column-ttl-before"),
+    )
+    seed_columns = ["id", "ts_epoch", "payload"]
+    seeded = [(1, 4070908800, "first"), (2, 4070908800, "second")]
+    assert list(expected_rows[seed_columns].itertuples(index=False, name=None)) == seeded
     original_columns = _columns(sql.extract_ddl(alias, table))
     assert _has_column_ttl(original_columns["ts"])
     result = sql.ch_reconfigure_table(
@@ -112,14 +121,14 @@ def test_local_to_pair_keeps_column_ttl_only_on_physical_storage(
     for actual_table in (table, shard):
         actual = sql.read(
             alias,
-            f"SELECT id, ts, payload FROM {actual_table} ORDER BY id",
+            "SELECT id, ts, toUnixTimestamp(ts) AS ts_epoch, payload "
+            f"FROM {actual_table} ORDER BY id",
             retry_cnt=1,
             query_label=_label("column-ttl-check"),
         )
-        assert list(actual.itertuples(index=False, name=None)) == [
-            (1, pd.Timestamp("2099-01-01", tz="UTC"), "first"),
-            (2, pd.Timestamp("2099-01-01", tz="UTC"), "second"),
-        ]
+        # Older pandas can compare extension integers with tolerance under check_exact.
+        assert list(actual[seed_columns].itertuples(index=False, name=None)) == seeded
+        pd.testing.assert_frame_equal(actual, expected_rows, check_exact=True)
     inspected_plan = sql.ch_reconfigure_table(
         alias,
         table,

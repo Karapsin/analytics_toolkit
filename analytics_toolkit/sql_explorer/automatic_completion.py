@@ -33,6 +33,7 @@ class SqlExplorerAutomaticCompletionMixin:
         app._request_completion(workspace, automatic=True)
 
     def _stop_automatic_completion(self, workspace: SqlExplorerWorkspace) -> None:
+        workspace.completion_auto_generation += 1
         timer = workspace.completion_auto_timer
         workspace.completion_auto_timer = None
         if timer is not None:
@@ -42,6 +43,11 @@ class SqlExplorerAutomaticCompletionMixin:
         app = cast("Any", self)
         editor = workspace.editor
         signature = (editor.text, editor.cursor_location)
+        if signature != workspace.completion_auto_signature:
+            workspace.completion_dismissed_signature = None
+            workspace.completion_auto_handled_signature = None
+            app._stop_automatic_completion(workspace)
+        workspace.completion_auto_signature = signature
         if (
             workspace.completion_requested_text == editor.text
             and workspace.completion_cursor == editor.cursor_location
@@ -54,7 +60,6 @@ class SqlExplorerAutomaticCompletionMixin:
             and workspace.completion_auto_timer is not None
         ):
             return
-        workspace.completion_auto_signature = signature
         app._stop_automatic_completion(workspace)
         if (
             not workspace.session.settings.aggressive_autocomplete
@@ -66,7 +71,11 @@ class SqlExplorerAutomaticCompletionMixin:
         ):
             return
 
+        generation = workspace.completion_auto_generation
+
         def request() -> None:
+            if workspace.completion_auto_generation != generation:
+                return
             workspace.completion_auto_timer = None
             if (
                 app._exit_requested
@@ -103,6 +112,7 @@ class SqlExplorerAutomaticCompletionMixin:
             workspace.editor.text,
             workspace.editor.cursor_location,
         )
+        workspace.completion_auto_signature = workspace.completion_dismissed_signature
         workspace.completion_menu.action_close()
 
     def _chain_namespace_completion(

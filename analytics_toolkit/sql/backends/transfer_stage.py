@@ -30,6 +30,15 @@ def execute_transfer_materialization(
     connection: Any,
     sql: str,
 ) -> None:
+    from analytics_toolkit.sql.ddl.creation_resources import (  # noqa: PLC0415 -- optional submitted stage ownership scope.
+        current_scoped_creation_resource,
+        execute_scoped_create,
+    )
+
+    resource = current_scoped_creation_resource()
+    if resource is not None:
+        execute_scoped_create(adapter, connection, sql, resource)
+        return
     if backend == "trino":
         adapter.execute_materialization_command(connection, sql)
         return

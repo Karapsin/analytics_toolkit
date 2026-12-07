@@ -7,26 +7,33 @@ values are decoded by the same primitive/container SQL encoders as typed columns
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any, Callable, Protocol
 from urllib.parse import unquote
 
 from sqlglot import exp, parse_one
 
 from analytics_toolkit.sql.backends.nested_types import nested_descriptor
-from analytics_toolkit.sql.backends.type_resolution import parse_native_type
+from analytics_toolkit.sql.backends.type_resolution import integer_domain, parse_native_type
 
 from .native_json_containers import has_dictionary
-from .native_json_timezone import native_json_timezone_offset
-from .native_json_timezone_descriptor import (
-    native_json_system_timezone,
-    native_json_timezone_descriptor,
-)
+from .native_json_paths import bind_carrier, path_collision_guard
+from .native_legacy_json import legacy_field_name
+from .native_source_carrier import string_carrier
 from .native_text_read_formats import (
+    effective_source_carrier,
     numeric_format_node_expression,
     numeric_format_top_expression,
 )
 from .native_text_special import special_node_expression, special_top_expression
+from .native_text_timestamps import (
+    _dynamic_timestamp,
+    _dynamic_zone,
+    _native_json_timestamp,
+)
 from .storage_types import logical_storage_type
+
+__all__ = ["_dynamic_timestamp", "_dynamic_zone", "_native_json_timestamp"]
 
 
 def _child_path(path: tuple[Any, ...], token: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -108,17 +115,17 @@ def dynamic_member_sources(
 
 def source_json_serializer() -> str:
     """Identify the installed HTTP carrier serializer without inspecting data."""
+    from clickhouse_connect import json_impl  # noqa: PLC0415 -- trusted SDK identities.
     from clickhouse_connect.datatypes.container import any_to_json  # noqa: PLC0415
 
-    module = getattr(any_to_json, "__module__", "")
-    name = getattr(any_to_json, "__name__", "")
-    if module == "orjson":
-        return "orjson"
-    if module == "ujson" or name == "_ujson_to_json":
-        return "ujson"
-    if module == "json" or name == "_pyjson_to_json":
-        return "python"
-    return module + "." + name
+    return next(
+        (
+            name
+            for name, candidate in json_impl._to_json.items()  # noqa: SLF001 -- identity only.
+            if candidate is not None and candidate is any_to_json
+        ),
+        "unsupported",
+    )
 
 
 class OpaqueEncoder(Protocol):
@@ -188,7 +195,7 @@ def _json_string(value: str, serializer: str, encoder: OpaqueEncoder) -> str:
     low = f"(bitAnd({ordinal} - 65536, 1023) + 56320)"
     pair = _concat(_unicode_unit(high), _unicode_unit(low))
     escaped = f"if({ordinal} > 65535, {pair}, {_unicode_unit(ordinal)})"
-    escaped = f"if({ordinal} >= 128, {escaped}, {base})"
+    escaped = f"if({ordinal} >= {127 if serializer == 'python' else 128}, {escaped}, {base})"
     if serializer == "ujson":
         slash = _literal("\\/")
         escaped = f"if({char} = '/', {slash}, {escaped})"
@@ -215,10 +222,27 @@ def _json_object(fields: list[tuple[str, str]], serializer: str) -> str:
     return _concat(*parts, _literal("}"))
 
 
-def _json_value(value: str, native: str, serializer: str, encoder: OpaqueEncoder) -> str | None:  # noqa: C901, PLR0911, PLR0912 -- transport scalar/container codec dispatch mirrors SDK carrier families.
+def _json_value(value: str, native: str, serializer: str, encoder: OpaqueEncoder) -> str | None:  # noqa: C901, PLR0911, PLR0912, PLR0915 -- transport scalar/container codec dispatch mirrors SDK carrier families.
     logical = logical_storage_type(native)
     if logical != native:
         return _json_value(value, logical, serializer, encoder)
+    view = effective_source_carrier(value, native, encoder.context)
+    if view is not None:
+        semantic, selected = view
+
+        def render(bound: str) -> str:
+            text = (
+                _json_string(f"assumeNotNull({bound})", serializer, encoder)
+                if parse_native_type(semantic).base.name == "string"
+                else f"toString(assumeNotNull({bound}))"
+            )
+            return (
+                f"if(isNull({bound}), 'null', {text})"
+                if parse_native_type(semantic).name == "nullable"
+                else text
+            )
+
+        return encoder.bind(selected, render)
     parsed = parse_native_type(native)
     name = parsed.name
     if name == "nullable":
@@ -230,7 +254,7 @@ def _json_value(value: str, native: str, serializer: str, encoder: OpaqueEncoder
         return "'null'"
     if name == "bool":
         return f"if({value}, 'true', 'false')"
-    if name.startswith(("int", "uint")):
+    if integer_domain(native, backend="ch") is not None:
         text = f"toString({value})"
         if serializer == "orjson":
             invalid = f"({value} < -9223372036854775808 OR {value} > 18446744073709551615)"
@@ -240,12 +264,34 @@ def _json_value(value: str, native: str, serializer: str, encoder: OpaqueEncoder
             )
         return text
     if name in {"string", "fixedstring"}:
-        if encoder.context.get("strings_as_bytes") or (
-            name == "fixedstring" and encoder.context.get("fixed_strings_as_bytes", True)
+        if (
+            encoder.context.get("fixed_strings_as_bytes", True)
+            if name == "fixedstring"
+            else encoder.context.get("strings_as_bytes")
         ):
             return None
-        text = encoder.string(f"toString({value})", node=False, fixed=name == "fixedstring")
+        if encoder.context.get("driver") == "native":
+            carrier = string_carrier(value, native, encoder.context)
+            if carrier is None:
+                return None
+            text = (
+                f"substring({carrier.text}, 1 + throwIf({carrier.is_binary}, "
+                "'JSON source bytes require explicit SQL conversion'))"
+            )
+        else:
+            text = encoder.string(value, node=False, fixed=name == "fixedstring")
         return _json_string(text, serializer, encoder)
+    if name in {"float32", "float64"}:
+        from .native_text_float_repr import python_float_text_expression  # noqa: PLC0415
+
+        finite = python_float_text_expression(f"toFloat64({value})")
+        nan, positive, negative = (
+            ("null", "null", "null") if serializer == "orjson" else ("NaN", "Infinity", "-Infinity")
+        )
+        return (
+            f"multiIf(isNaN({value}), {_literal(nan)}, isInfinite({value}), "
+            f"if({value} < 0, {_literal(negative)}, {_literal(positive)}), {finite})"
+        )
     if name in {"enum8", "enum16"}:
         return (
             f"toString(toInt64({value}))"
@@ -332,120 +378,6 @@ def _envelope(node: str, source_label: str, *, encoder: OpaqueEncoder | None = N
     return _concat(_literal(prefix), node, _literal("}"))
 
 
-def _dynamic_zone(value: str, native: str, encoder: OpaqueEncoder) -> str | None:
-    parsed = parse_native_type(native)
-    path = encoder.paths.get(value, ())
-    column = path[0] if path else None
-    overrides = encoder.context.get("dynamic_column_timezones", {}) or {}
-    if column in overrides:
-        zone = overrides[column]
-    elif len(parsed.arguments) > (1 if parsed.name == "datetime64" else 0):
-        zone = parse_one(parsed.arguments[-1], read="clickhouse").this
-    else:
-        zone = encoder.context["dynamic_default_timezone"]
-    if zone in {"UTC", "Etc/UTC", "GMT", "Etc/GMT", "Z"} and encoder.context.get(
-        "dynamic_utc_naive", encoder.context.get("dynamic_tz_mode", "naive_utc") == "naive_utc"
-    ):
-        return None
-    return None if zone is None else str(zone)
-
-
-def _dynamic_timestamp(
-    value: str, native: str, encoder: OpaqueEncoder, *, node: bool
-) -> str | None:
-    if "dynamic_default_timezone" not in encoder.context:
-        return None
-    parsed = parse_native_type(native)
-    scale = int(parsed.arguments[0]) if parsed.name == "datetime64" else 0
-    ticks = f"toInt128({encoder.ticks(value, parsed.name)})"
-    factor = 10**scale
-    seconds = (
-        f"(intDiv({ticks}, {factor}) - if({ticks} < 0 AND modulo({ticks}, {factor}) != 0, 1, 0))"
-    )
-    micros = f"({seconds} * 1000000 + intDiv(({ticks} - {seconds} * {factor}) * 1000000, {factor}))"
-    zone = _dynamic_zone(value, native, encoder)
-    offset = f"timezoneOffset(toTimeZone({value}, {_literal(zone)}))" if zone else "0"
-    wall = f"({micros} + ({offset}) * 1000000)"
-    raw = wall if node else micros
-    whole = f"intDiv({raw} - modulo({raw}, 1000000), 1000000)"
-    whole_text, fractional_text = encoder.timestamp(whole, 0), encoder.timestamp(raw, 6)
-    text = f"if(modulo({raw}, 1000000) = 0, {whole_text}, {fractional_text})"
-    if node or zone is None:
-        text = f"replaceRegexpOne({text}, '[+]00:00$', '')"
-    invalid = (
-        f"({seconds} < -62135596800 OR {seconds} > 253402300799 "
-        f"OR ({seconds} + ({offset})) < -62135596800 "
-        f"OR ({seconds} + ({offset})) > 253402300799)"
-    )
-    text = (
-        f"substring({text}, 1 + throwIf({invalid}, "
-        "'Dynamic timestamp exceeds source datetime range'))"
-    )
-    if not node:
-        return text
-    descriptor = (
-        _literal("null")
-        if zone is None
-        else _literal(json.dumps(["named", zone], ensure_ascii=False, separators=(",", ":")))
-    )
-    return encoder.tag("datetime", encoder.quote(text), descriptor, "'0'")
-
-
-def _native_json_timestamp(value: str, native: str, encoder: OpaqueEncoder) -> str | None:
-    parsed = parse_native_type(native)
-    scale = int(parsed.arguments[0]) if parsed.name == "datetime64" else 0
-    zone_index = 1 if parsed.name == "datetime64" else 0
-    aware = len(parsed.arguments) > zone_index
-    if not aware and encoder.context.get("native_json_naive_timezone") is None:
-        return None
-    zone = (
-        str(parse_one(parsed.arguments[-1], read="clickhouse").this)
-        if aware
-        else str(encoder.context["native_json_naive_timezone"])
-    )
-    quotient = f"(toFloat64({encoder.ticks(value, parsed.name)}) / toFloat64({10**scale}))"
-
-    def rounded(seconds: str) -> str:
-        whole = f"floor({seconds})"
-        micros = f"roundBankers(({seconds} - {whole}) * 1000000)"
-        return f"(toInt128({whole}) * 1000000 + toInt128({micros}))"
-
-    raw = encoder.bind(quotient, rounded)
-
-    def encode(micros: str, timezone: str) -> str:
-        offset = f"tupleElement({timezone}, 1)"
-        fold = f"toString(tupleElement({timezone}, 2))"
-        wall = f"({micros} + toInt128({offset}) * 1000000)"
-        whole = f"(intDiv({wall}, 1000000) - if({wall} < 0 AND modulo({wall}, 1000000) != 0, 1, 0))"
-        seconds_text = encoder.timestamp(whole, 0)
-        fractional_text = encoder.timestamp(wall, 6)
-        text = f"if(modulo({wall}, 1000000) = 0, {seconds_text}, {fractional_text})"
-        text = f"replaceRegexpOne({text}, '[+]00:00$', '')"
-        descriptor = (
-            native_json_timezone_descriptor(micros, zone, offset_sql=offset, encoder=encoder)
-            if aware
-            else _literal("null")
-        )
-        node = encoder.tag("datetime", encoder.quote(text), descriptor, fold)
-        invalid = (
-            f"({micros} < -62135596800000000 OR {micros} > 253402300799999999 "
-            f"OR {wall} < -62135596800000000 OR {wall} > 253402300799999999)"
-        )
-        return (
-            f"substring({node}, 1 + throwIf({invalid}, "
-            "'JSON timestamp exceeds source datetime range'))"
-        )
-
-    def source_timezone(micros: str) -> str:
-        if not aware and encoder.context.get("native_json_naive_timezone_mode") == "system":
-            return native_json_system_timezone(micros, zone, encoder=encoder)
-        return f"tuple({native_json_timezone_offset(micros, zone, constant=encoder.constant)}, 0)"
-
-    return encoder.bind(
-        raw, lambda micros: encoder.bind(source_timezone(micros), lambda info: encode(micros, info))
-    )
-
-
 def _dynamic_value(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- transport carrier recursion must distinguish every native family.
     value: str, native: str, encoder: OpaqueEncoder, *, source_label: str | None, depth: int
 ) -> str | None:
@@ -483,7 +415,7 @@ def _dynamic_value(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- transport carrie
     if name == "dynamic":
         return _dynamic(value, native, encoder=encoder, source_label=source_label, depth=depth)
     if name in {"datetime", "datetime64"}:
-        if encoder.context.get("driver") == "native" and "json" in encoder.paths.get(value, ()):
+        if encoder.context.get("driver") == "native" and "json" in encoder.paths.get(value, ())[1:]:
             return _native_json_timestamp(value, native, encoder)
         if encoder.read_format(name) == "int":
             return (
@@ -508,7 +440,14 @@ def _dynamic_value(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- transport carrie
         encoded = encoder.tag("array", _concat(_literal("["), body, _literal("]")))
     elif kind == "tuple":
         if named_tuple_type(native) and encoder.context.get("tuple_format") == "json":
-            return None
+            serialized = _tuple_json(value, native, encoder)
+            if serialized is None:
+                return None
+            return (
+                encoder.tag("bytes", encoder.quote(f"base64Encode({serialized})"))
+                if node
+                else serialized
+            )
         values = []
         for index, (_, child_type) in enumerate(fields):
             child_value = encoder.source_child(
@@ -549,7 +488,7 @@ def _dynamic_value(  # noqa: C901, PLR0911, PLR0912, PLR0915 -- transport carrie
         if (
             not named
             and encoder.context.get("driver") == "native"
-            and "json" in encoder.paths.get(value, ())
+            and "json" in encoder.paths.get(value, ())[1:]
         ):
             condition = has_dictionary(value, native, encoder=encoder)
             if condition is None:
@@ -652,7 +591,7 @@ def _dynamic(
 ) -> str | None:
     if parse_native_type(native).name != "dynamic" or (
         encoder.context.get("driver", "native") != "http"
-        and "json" not in encoder.paths.get(value, ())
+        and "json" not in encoder.paths.get(value, ())[1:]
     ):
         return None
     path = encoder.paths.get(value)
@@ -749,17 +688,23 @@ def _variant(
     return "multiIf(" + ", ".join(branches) + ")"
 
 
-def json_leaf_carrier_stable(native: str, *, driver: str) -> bool:
+def json_leaf_carrier_stable(
+    native: str, *, driver: str, context: dict[str, Any] | None = None
+) -> bool:
     """Whether HTTP promotion/shared storage preserves this leaf carrier family."""
     if driver != "http":
         return True
     # The HTTP shared-data decoder only implements these binary discriminators.
     # Other logical types have transport-layout-dependent bytes carriers.
     name = parse_native_type(native).name
-    return name in {"string", "bool", "float32", "float64"} or name.startswith(("int", "uint"))
+    return (
+        (name == "date" and bool((context or {}).get("json_shared_date")))
+        or name in {"string", "bool", "float32", "float64"}
+        or integer_domain(native, backend="ch") is not None
+    )
 
 
-def _json_node(value: str, native: str, encoder: OpaqueEncoder, depth: int) -> str | None:  # noqa: C901 -- metadata trie branches mirror conditional JSON object membership.
+def _json_node(value: str, native: str, encoder: OpaqueEncoder, depth: int) -> str | None:  # noqa: C901, PLR0915 -- typed/raw JSON paths and collision alternatives require distinct conditional codecs.
     if parse_native_type(native).name not in {"json", "object"}:
         return None
     if encoder.read_format("json") == "string":
@@ -768,31 +713,71 @@ def _json_node(value: str, native: str, encoder: OpaqueEncoder, depth: int) -> s
     inventory = encoder.context.get("json_paths", {})
     if path not in inventory:
         return None
+    from .native_json_metadata import typed_json_paths  # noqa: PLC0415 -- declaration-only helper.
+
+    legacy = parse_native_type(native).base.name == "object"
+    declared = (
+        {name: types[0] for name, types in inventory[path].items()}
+        if legacy
+        else typed_json_paths(native)
+    )
+    if legacy and not encoder.context.get("named_tuples_as_map", True):
+        from .native_legacy_json import legacy_tuple_node  # noqa: PLC0415 -- source carrier bridge.
+
+        return legacy_tuple_node(value, declared, encoder, depth)
     trie: dict[str | None, Any] = {}
     for raw_path, members in inventory[path].items():
         branch = trie
-        segments = raw_path.split(".")
+        segments = [raw_path] if legacy else raw_path.split(".")
         if encoder.context.get("driver") == "http":
             segments = [unquote(segment) for segment in segments]
         for segment in segments:
             branch = branch.setdefault(segment, {})
-        branch[None] = (raw_path, members)
-    all_paths = f"JSONAllPaths({value})"
+        branch.setdefault(None, []).append((raw_path, members))
+    all_paths = (
+        "[" + ", ".join(_literal(name) for name in declared) + "]"
+        if legacy
+        else f"JSONAllPaths({value})"
+    )
 
     def leaf(raw_path: str, members: tuple[str, ...]) -> str | None:
+        if raw_path in declared:
+            physical = legacy_field_name(raw_path) if legacy else raw_path
+            selected = encoder.source_child(
+                f"getSubcolumn({value}, {_literal(physical)})", value, ("json", raw_path)
+            )
+            return bind_carrier(
+                selected,
+                encoder,
+                lambda bound: _dynamic_value(
+                    bound, declared[raw_path], encoder, source_label=None, depth=depth + 1
+                ),
+            )
         dynamic = encoder.source_child(
-            f"toDynamic(getSubcolumn({value}, {_literal(raw_path)}))", value, ("json", raw_path)
+            f"CAST(getSubcolumn({value}, {_literal(raw_path)}) AS Dynamic)",
+            value,
+            ("json", raw_path),
         )
         branches: list[str] = []
         for member in members:
             if not json_leaf_carrier_stable(
-                member, driver=str(encoder.context.get("driver", "native"))
+                member, driver=str(encoder.context.get("driver", "native")), context=encoder.context
             ):
                 return None
             selected = encoder.source_child(
                 f"dynamicElement({dynamic}, {_literal(member)})", dynamic, ("dynamic", member)
             )
-            child = _dynamic_value(selected, member, encoder, source_label=None, depth=depth + 1)
+            child = bind_carrier(
+                selected,
+                encoder,
+                partial(
+                    _dynamic_value,
+                    native=member,
+                    encoder=encoder,
+                    source_label=None,
+                    depth=depth + 1,
+                ),
+            )
             if child is None:
                 return None
             branches.extend(
@@ -825,13 +810,17 @@ def _json_node(value: str, native: str, encoder: OpaqueEncoder, depth: int) -> s
         encoded = encoder.tag("map", _concat(_literal("["), joined, _literal("]")))
         exists = "(" + " OR ".join(present) + ")" if present else "false"
         if None in branch:
-            raw_path, members = branch[None]
-            leaf_sql = leaf(raw_path, members)
-            if leaf_sql is None:
-                return None
-            leaf_exists = f"has({all_paths}, {_literal(raw_path)})"
-            encoded = f"if({leaf_exists}, {leaf_sql}, {encoded})"
-            exists = f"({leaf_exists} OR {exists})"
+            alternatives = branch[None]
+            checks = []
+            for raw_path, members in alternatives:
+                leaf_sql = leaf(raw_path, members)
+                if leaf_sql is None:
+                    return None
+                leaf_exists = f"has({all_paths}, {_literal(raw_path)})"
+                checks.append(f"toUInt8({leaf_exists})")
+                encoded = f"if({leaf_exists}, {leaf_sql}, {encoded})"
+                exists = f"({leaf_exists} OR {exists})"
+            encoded = path_collision_guard(encoded, checks)
         return exists, encoded
 
     result = render(trie)

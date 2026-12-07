@@ -15,8 +15,15 @@ from analytics_toolkit.sql.backends.conversion_profiles import validate_converte
 from analytics_toolkit.sql.backends.native_values import (
     normalize_authoritative_value,
     pending_native_assignment,
+    validate_transport_value,
 )
 from analytics_toolkit.sql.core.exact_values import unwrap_enum
+from analytics_toolkit.sql.core.prepared_frames import (
+    converted_column,
+    frame_is_owned,
+    remember_converted_column,
+    remember_owned_frame,
+)
 from analytics_toolkit.sql.core.type_resolution import (
     ColumnProfile,
     ResolvedColumn,
@@ -80,13 +87,14 @@ def _schema_value(value: Any, target_type: str, backend: str | None = None) -> A
     return value
 
 
-def validate_dataframe_schema(
+def validate_dataframe_schema(  # noqa: PLR0913 -- optional owned-output retention preserves the public validator result.
     df: pd.DataFrame,
     schema: Mapping[str, str],
     backend: str,
     *,
     allow_timestamp_precision_loss: bool = True,
     destination_timezone: str | None = None,
+    retain_conversion: bool = False,
 ) -> None:
     _validated_dataframe_profiles(
         df,
@@ -94,16 +102,18 @@ def validate_dataframe_schema(
         backend,
         allow_timestamp_precision_loss=allow_timestamp_precision_loss,
         destination_timezone=destination_timezone,
+        retain_conversion=retain_conversion,
     )
 
 
-def _validated_dataframe_profiles(
+def _validated_dataframe_profiles(  # noqa: PLR0913 -- validation policy and owned conversion retention are explicit.
     df: pd.DataFrame,
     schema: Mapping[str, str],
     backend: str,
     *,
     allow_timestamp_precision_loss: bool = True,
     destination_timezone: str | None = None,
+    retain_conversion: bool = False,
 ) -> dict[str, ColumnProfile]:
     """Return facts about certified outgoing cells without retaining private values."""
     validate_dataframe_columns(df, schema)
@@ -114,6 +124,22 @@ def _validated_dataframe_profiles(
     for index, name in enumerate(df.columns):
         native_type = schema[str(name)]
         values = df.iloc[:, index]
+        cache_key = (str(name), native_type, backend, destination_timezone)
+        cached = converted_column(df, cache_key)
+        if cached is not None:
+            values = cached[0]
+        output: np.ndarray[Any, np.dtype[np.object_]] | None = (
+            np.empty(len(df), dtype=object)
+            if retain_conversion and frame_is_owned(df) and cached is None
+            else None
+        )
+        position = 0
+
+        def capture(_index: int, value: Any, target: Any = output) -> None:
+            nonlocal position
+            if target is not None:
+                target[position] = value
+                position += 1
 
         def schema_values(
             values: pd.Series = values, native_type: str = native_type
@@ -126,17 +152,25 @@ def _validated_dataframe_profiles(
             backend,
             allow_timestamp_precision_loss=allow_timestamp_precision_loss,
             destination_timezone=destination_timezone,
+            already_converted=cached is not None,
+            on_converted=capture if output is not None else None,
         )
+        if output is not None:
+            remember_converted_column(
+                df, cache_key, pd.Series(output, index=df.index, dtype=object, copy=False), {}
+            )
     return profiles
 
 
-def _validated_values_profile(
+def _validated_values_profile(  # noqa: PLR0913 -- retain the certified output without a second conversion pass.
     values: Callable[[], Iterable[Any]],
     native_type: str,
     backend: str,
     *,
     allow_timestamp_precision_loss: bool,
     destination_timezone: str | None,
+    already_converted: bool = False,
+    on_converted: Callable[[int, Any], None] | None = None,
 ) -> ColumnProfile:
     canonical = get_backend_adapter(backend).canonical_native_type(native_type)
     profile = ColumnProfile(
@@ -162,11 +196,16 @@ def _validated_values_profile(
             allow_timestamp_precision_loss=allow_timestamp_precision_loss,
             destination_timezone=destination_timezone,
         )
+    if already_converted:
+        for value in values():
+            validate_transport_value(value, native_type, backend)
+        return profile
     return validate_converted_rows(
         ((value,) for value in values()),
         [resolution],
         backend=backend,
         destination_timezone=destination_timezone,
+        on_converted=on_converted,
     )[0]
 
 
@@ -182,6 +221,22 @@ def convert_dataframe_schema(
     metadata = []
     for index, name in enumerate(df.columns):
         native_type = schema[str(name)]
+        cache_key = (str(name), native_type, backend or "", destination_timezone)
+        cached = converted_column(df, cache_key)
+        if cached is not None:
+            columns[index], facts = cached
+            if not facts:
+                facts = {
+                    "column": str(name),
+                    **_binding_resolution(
+                        df.iloc[:, index],
+                        native_type,
+                        backend or "",
+                        destination_timezone=destination_timezone,
+                    ).metadata(),
+                }
+            metadata.append(facts)
+            continue
         resolution = _binding_resolution(
             df.iloc[:, index],
             native_type,
@@ -191,11 +246,23 @@ def convert_dataframe_schema(
         values: np.ndarray[Any, np.dtype[np.object_]] = np.empty(len(df), dtype=object)
         for row, value in enumerate(df.iloc[:, index]):
             values[row] = resolution.convert(_schema_value(value, native_type, backend))
-        columns[index] = pd.Series(values, index=df.index, dtype=object, copy=False)
-        metadata.append({"column": str(name), **resolution.metadata()})
+        column = pd.Series(values, index=df.index, dtype=object, copy=False)
+        facts = {"column": str(name), **resolution.metadata()}
+        columns[index] = column
+        metadata.append(facts)
+        remember_converted_column(df, cache_key, column, facts)
     result = pd.DataFrame(columns, index=df.index, copy=False)
     result.columns = df.columns
     result.index = df.index
+    if frame_is_owned(df):
+        remember_owned_frame(result)
+        for index, name in enumerate(df.columns):
+            remember_converted_column(
+                result,
+                (str(name), schema[str(name)], backend or "", destination_timezone),
+                columns[index],
+                metadata[index],
+            )
     return result, metadata
 
 

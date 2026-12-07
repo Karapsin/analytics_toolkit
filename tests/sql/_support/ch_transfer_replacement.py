@@ -18,6 +18,7 @@ from sqlglot.tokens import TokenType
 
 from tests.sql._support.assertions import strip_query_label
 from tests.sql._support.ch_native_casts import native_cast
+from tests.sql._support.native_snapshot_protocol import is_snapshot_statement, snapshot_values
 from tests.sql._support.reconfigure_conversion_scope import _name, _scope_sql
 from tests.sql._support.reconfigure_pair_scope import PairScopeClient
 
@@ -220,6 +221,12 @@ class _Connection:
             name = _name(body[len("EXISTS TABLE ") :])
             return _Result([(int(name in self.state.host_tables[self.host]),)], ["result"])
         tree = parse_one(body, read=ClickHouseDialect)
+        if is_snapshot_statement(body):
+            source = (tree.args.get("from_") or tree.args["from"]).this
+            hosts, name = self._reference(source)
+            table = self.state.host_tables[hosts[0]][name]
+            rows = [row for host in hosts for row in self.state.rows(host, name)]
+            return _Result([snapshot_values("ch", rows, table.schema)], ["snapshot"] * 3)
         if isinstance(tree, exp.Describe):
             hosts, name = self._reference(tree.this)
             value = self.state.host_tables[hosts[0]][name]
@@ -393,10 +400,14 @@ def _parse_command(statement):
 
 
 def _selected_rows(select, records, source_names):
-    expressions = select.expressions
+    expressions = [
+        expanded
+        for item in select.expressions
+        for expanded in (
+            [exp.column(name) for name in source_names] if isinstance(item, exp.Star) else [item]
+        )
+    ]
     names = [item.alias_or_name or item.sql(dialect=ClickHouseDialect) for item in expressions]
-    if any(isinstance(item, exp.Star) for item in expressions):
-        return source_names, [tuple(record[name] for name in source_names) for record in records]
     if not any(item.find(exp.AggFunc) is not None for item in expressions):
         return names, [tuple(_value(item, record) for item in expressions) for record in records]
     group = select.args.get("group")

@@ -92,7 +92,7 @@ def test_cancelled_idle_stream_never_starts_another_fetch(autocommit):
     try:
         with pytest.raises(AsyncSqlCancelled):
             stream.fetchmany(1)
-        assert connection.cursors[0].fetches == [0]
+        assert connection.cursors[0].fetches == [1]
     finally:
         stream.close()
     assert connection.commits == 0

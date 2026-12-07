@@ -15,6 +15,7 @@ from analytics_toolkit import sql
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.backends.ch.partition_literals import render_partition_value
+from analytics_toolkit.sql.backends.ch.upsert_partitions import build_partition_selector
 from analytics_toolkit.sql.core.exact_values import ExactTemporal
 from sqlglot import exp, parse_one
 
@@ -98,6 +99,37 @@ def test_upsert_top_level_string_partition_keeps_existing_exact_literal_contract
 
 
 @pytest.mark.parametrize(
+    ("partition_by", "expected"),
+    [
+        ("p", "tuple(tuple('path', 7))"),
+        ("(name, number)", "tuple('path', 7)"),
+        ("tuple(name, number)", "tuple('path', 7)"),
+    ],
+)
+def test_upsert_partition_operand_matches_verified_physical_tuple_shape(
+    monkeypatch, partition_by, expected
+):
+    from types import SimpleNamespace  # noqa: PLC0415 -- isolated guard fixture.
+
+    from analytics_toolkit.sql.backends.ch import upsert_guard  # noqa: PLC0415
+
+    column_types = {"p": "Tuple(String, UInt8)", "name": "String", "number": "UInt8"}
+    selector = build_partition_selector(
+        "CREATE TABLE sandbox.events (p Tuple(String, UInt8), name String, number UInt8) "
+        f"ENGINE=MergeTree PARTITION BY {partition_by} ORDER BY tuple()",
+        "sandbox.events",
+        column_types,
+    )
+    monkeypatch.setattr(
+        upsert_guard, "bound_upsert_target", lambda: SimpleNamespace(selector=selector)
+    )
+    statements = get_backend_adapter("ch").build_drop_upsert_partition_sqls(
+        "sandbox.events", partition_column="p", partition_values=[("path", 7)], ch_only_shard=True
+    )
+    assert statements == [f"ALTER TABLE sandbox.events DROP PARTITION {expected}"]
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         (None, "NULL"),
@@ -127,6 +159,8 @@ def test_upsert_top_level_string_partition_keeps_existing_exact_literal_contract
     ],
 )
 def test_native_partition_scalars_keep_exact_type_and_value_in_sql(value, expected):
+    if expected.startswith(("to", "unhex")):
+        expected = f"tuple({expected})"
     actual = parse_one(render_partition_value(value), read=ClickHouseDialect)
     assert actual == parse_one(expected, read=ClickHouseDialect)
 
@@ -134,7 +168,7 @@ def test_native_partition_scalars_keep_exact_type_and_value_in_sql(value, expect
 @pytest.mark.parametrize("value", [0.0, -0.0, 1.25, float("inf"), float("nan")])
 def test_partition_floats_preserve_decoded_ieee_bits_in_typed_expression(value):
     bits = unpack("<Q", pack("<d", value))[0]
-    expected = parse_one(f"reinterpretAsFloat64(toUInt64('{bits}'))", read=ClickHouseDialect)
+    expected = parse_one(f"tuple(reinterpretAsFloat64(toUInt64('{bits}')))", read=ClickHouseDialect)
     assert parse_one(render_partition_value(value), read=ClickHouseDialect) == expected
 
 

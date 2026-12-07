@@ -52,14 +52,15 @@ validation pending without materializing data.
 The `sql` input also accepts setup statements followed by a final `SELECT`,
 including CTE queries. Setup runs on the source connection before the final
 query's schema is inspected. The default `insert_data=False` creates an empty
-target. With `insert_data=True`, a script materializes its final query once per
-attempt into an owned table in the source connection's `transfer_staging_schema`.
+target. With `insert_data=True`, a script materializes its final query into an
+owned table in the source connection's `transfer_staging_schema`.
 Schema inspection and insertion both read that stage, including cross-database
 inserts, and the operation removes the stage afterward. The staging setting is
 required for script insertion; single-query inputs retain their existing paths.
 
-Each retry reruns setup and uses a fresh stage, so setup statements should
-tolerate replay. User-created setup tables remain user-owned. A source-stage
+After source certification, a publication retry can reuse the same checkpoint.
+Earlier retries can rerun setup and create a fresh stage, so setup statements
+should tolerate replay. User-created setup tables remain user-owned. A source-stage
 cleanup failure stops retries. `dry_run` and `return_sql` show the ordered steps
 without running setup; `only_generate_sql` rejects multi-statement scripts.
 
@@ -68,8 +69,8 @@ native type signatures reported by Trino, including arrays, maps, rows, type
 parameters, and nested combinations. Cross-backend creation continues to map
 types to the target backend's portable representations.
 
-Each SQL-source retry uses fresh source and target connections and repeats
-metadata inspection. A cross-backend insert delegates with one inner transfer
+SQL-source retries open fresh connections as needed. A retry without a certified
+checkpoint repeats metadata inspection. A cross-backend insert delegates with one inner transfer
 attempt so retries remain bounded by `retry_cnt`. Partial targets owned by a
 failed attempt are removed before another attempt; a cleanup failure stops the
 workflow rather than risking duplicate rows. Deterministic Trino type-mismatch

@@ -102,8 +102,12 @@ _CASTERS = {
 
 
 def _cast(value, declaration):
-    if value is None:
-        return None
+    if value is None or (
+        isinstance(value, str)
+        and value.lower() in {"infinity", "-infinity"}
+        and declaration.lower().startswith("timestamp")
+    ):
+        return value
     if declaration.casefold() in _CASTERS:
         return _CASTERS[declaration.casefold()](value)
     decimal = re.fullmatch(r"Decimal\((\d+),\s*(\d+)\)", declaration, flags=re.IGNORECASE)
@@ -120,12 +124,29 @@ def _cast(value, declaration):
     return native_cast(value, declaration)
 
 
+def _gp_sqlite_expression(node):
+    if isinstance(node, exp.Extract) and node.this.name.upper() == "MICROSECONDS":
+        return exp.Anonymous(this="native_microseconds", expressions=[node.expression.copy()])
+    if isinstance(node, exp.Interval):
+        return exp.Anonymous(this="native_interval_us", expressions=[node.this.copy()])
+    if isinstance(node, exp.Sub) and any(
+        isinstance(item, exp.Anonymous) and item.name == "native_interval_us"
+        for item in node.expression.walk()
+    ):
+        return exp.Anonymous(
+            this="native_sub_microseconds", expressions=[node.this.copy(), node.expression.copy()]
+        )
+    return None
+
+
 def _sqlite_expression(node, backend):
+    gp_expression = _gp_sqlite_expression(node) if backend == "gp" else None
+    if gp_expression is not None:
+        return gp_expression
     if (
         isinstance(node, exp.Dot)
         and node.this.name == "pg_catalog"
-        and isinstance(node.expression, exp.Anonymous)
-        and node.expression.name.casefold() == "format"
+        and isinstance(node.expression, exp.Func)
     ):
         return node.expression.copy()
     if isinstance(node, exp.ByteString):
@@ -155,6 +176,12 @@ class ScalarEngine:
         self.backend = backend
         self.queries = []
         self.connection = sqlite3.connect(":memory:")
+        if backend == "gp":
+            # The raw-output guard observes only strict datum nullness, not
+            # physical storage size or field-wise composite IS NULL semantics.
+            self.connection.create_function(
+                "pg_column_size", 1, lambda value: None if value is None else 1
+            )
         install_ip_primitives(self.connection)
         self.connection.execute("CREATE TABLE checkpoint(payload)")
         self.connection.executemany(
@@ -220,12 +247,78 @@ class ScalarEngine:
             "isFinite", 1, lambda value: None if value is None else math.isfinite(float(value))
         )
         self.connection.create_function(
+            "is_finite", 1, lambda value: None if value is None else math.isfinite(float(value))
+        )
+        self.connection.create_function(
+            "is_nan", 1, lambda value: None if value is None else math.isnan(float(value))
+        )
+        self.connection.create_function(
+            "isASCII",
+            1,
+            lambda value: (
+                value is not None
+                and (value.isascii() if isinstance(value, (str, bytes)) else False)
+            ),
+        )
+        self.connection.create_function(
+            "toInt128", 1, lambda value: None if value is None else int(value)
+        )
+        self.connection.create_function(
+            "intDiv",
+            2,
+            lambda value, unit: (
+                None
+                if value is None
+                else (abs(value) // abs(unit)) * (-1 if (value < 0) != (unit < 0) else 1)
+            ),
+        )
+        self.connection.create_function(
+            "modulo",
+            2,
+            lambda value, unit: (
+                None
+                if value is None
+                else value
+                - (abs(value) // abs(unit)) * (-1 if (value < 0) != (unit < 0) else 1) * unit
+            ),
+        )
+        self.connection.create_function(
+            "mod", 2, lambda value, unit: None if value is None else value % unit
+        )
+        self.connection.create_function(
+            "native_microseconds",
+            1,
+            lambda value: (
+                None
+                if value is None
+                else dt.datetime.fromisoformat(value).second * 1000000
+                + dt.datetime.fromisoformat(value).microsecond
+            ),
+        )
+        self.connection.create_function("native_interval_us", 1, float)
+        self.connection.create_function(
+            "native_sub_microseconds",
+            2,
+            lambda value, micros: (
+                None
+                if value is None
+                else (
+                    dt.datetime.fromisoformat(value) - dt.timedelta(microseconds=micros)
+                ).isoformat(sep=" ", timespec="microseconds")
+            ),
+        )
+        self._timestamp_scale = 9
+        self.connection.create_function("reinterpret", 2, self._reinterpret)
+        self.connection.create_function(
             "isValidUTF8", 1, lambda value: value is not None and isinstance(value, str)
         )
 
     def count_source_rows(self, connection, query, **kwargs):
         assert connection is self
         self.queries.append(query)
+        scales = re.findall(r"DateTime64\((\d+)", query)
+        if scales:
+            self._timestamp_scale = max(map(int, scales))
         tree = parse_one(
             query, read={"ch": "clickhouse", "trino": "trino", "gp": "postgres"}[self.backend]
         )
@@ -236,6 +329,18 @@ class ScalarEngine:
                     node.replace(replacement)
         sql = tree.sql(dialect="sqlite")
         return self.connection.execute(f"SELECT COUNT(*) FROM ({sql})").fetchone()[0]
+
+    def _reinterpret(self, value, native):
+        if value is None:
+            return None
+        assert native == "Int64"
+        calendar, _, fraction = value.partition(".")
+        seconds = int(
+            (dt.datetime.fromisoformat(calendar) - dt.datetime(1970, 1, 1)).total_seconds()  # noqa: DTZ001 -- native timestamp fixture compares naive civil clocks.
+        )
+        return seconds * 10**self._timestamp_scale + int(
+            fraction.ljust(self._timestamp_scale, "0")[: self._timestamp_scale] or "0"
+        )
 
     def adapter(self):
         return SimpleNamespace(
@@ -397,7 +502,6 @@ def test_boolean_numeric_normalization_is_zero_nonzero_not_source_roundtrip():
         ("trino", "VARCHAR", "VARCHAR(8)", ["short", "é"]),
         ("ch", "String", "UUID", ["{01234567-89AB-CDEF-0123-456789ABCDEF}"]),
         ("ch", "String", "IPv4", ["192.0.2.1"]),
-        ("ch", "String", "Date", ["2024-02-29"]),
         ("ch", "Float64", "Float32", ["NaN", "Infinity", "-Infinity", 1.75]),
         ("trino", "VARCHAR", "REAL", ["1.5", "NaN"]),
         ("ch", "String", "Float32", [".5", " \uff11_\uff12.\uff15 "]),
@@ -429,6 +533,7 @@ def test_allowed_scalar_semantics_are_preserved(backend, source, target, values)
         ("trino", "VARCHAR", "VARCHAR(3)", ["four"]),
         ("ch", "Float64", "Float32", [1.0e40]),
         ("ch", "String", "Float32", ["NaN"]),
+        ("ch", "String", "Date", ["2024-02-29"]),
         ("ch", "Nullable(Int64)", "UInt8", [None, 1]),
         ("ch", "Int64", "IPv4", [-1]),
     ],
@@ -496,7 +601,7 @@ def test_clickhouse_precision_narrowing_uses_utc_to_preserve_ambiguous_local_ins
     assert "AS Nullable(DateTime64(9, 'UTC'))" in query
 
 
-def test_trino_aware_precision_narrowing_preserves_instant_and_original_zone():
+def test_trino_aware_precision_narrowing_preserves_instant_and_writer_utc_zone():
     adapter = SimpleNamespace(backend="trino", quote_identifier=lambda name: f'"{name}"')
     query = native_copy_query(
         adapter,
@@ -507,4 +612,4 @@ def test_trino_aware_precision_narrowing_preserves_instant_and_original_zone():
     tree = parse_one(query, read="trino")
     assert tree is not None
     assert "at_timezone(\"payload\", 'UTC')" in query
-    assert 'timezone("payload")' in query
+    assert 'timezone("payload")' not in query

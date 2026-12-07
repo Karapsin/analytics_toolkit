@@ -85,7 +85,7 @@ def test_query_arriving_during_scan_is_not_lost(tmp_path: Path) -> None:
     ticket = ledger.claim(100)
     assert ticket is not None
     ledger.consume(1, 101, {TABLE: ""}, [])
-    assert ledger.finish(ticket, ("orders",), 102)
+    assert not ledger.finish(ticket, ("orders",), 102)
     assert ledger.claim(103) is not None
 
 
@@ -236,5 +236,5 @@ def test_history_checkpoint_replay_ignores_other_identity_and_backend(tmp_path: 
     )
     discovery._consume_history()
     assert discovery._history_sequence == 2
-    assert discovery.ledger.checkpoint() == 0
+    assert discovery.ledger.checkpoint() == 2
     assert discovery.ledger.claim(datetime.now(timezone.utc).timestamp()) is None

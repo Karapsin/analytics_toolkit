@@ -80,7 +80,7 @@ from .trino.numeric_text import (
 from .trino.time_values import convert_time_value, is_time_type, validate_time_profile
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     import pandas as pd
 
@@ -254,6 +254,25 @@ def validate_transport_value(value: Any, native_type: str, backend: str) -> None
         validate_json_transport_value(value, native_type)
         validate_ip_transport_value(value, native_type)
         normalize_value(value, native_type)
+
+
+def scalar_profile_preparer(backend: str) -> Callable[[Any, str], Any] | None:
+    """Select backend preparation that can stream existing-target profile cells."""
+    if backend != "trino":
+        return None
+    from .trino.time_values import (  # noqa: PLC0415 -- selected backend codecs.
+        _freeze_value,
+        contains_time_type,
+    )
+
+    clocks: dict[str, bool] = {}
+
+    def prepare(value: Any, native: str) -> Any:
+        if native not in clocks:
+            clocks[native] = contains_time_type(native)
+        return _freeze_value(value, native) if clocks[native] else value
+
+    return prepare
 
 
 def require_timestamp_write_capabilities(  # noqa: PLR0913 -- keep authority, certified profiles and run scope explicit.

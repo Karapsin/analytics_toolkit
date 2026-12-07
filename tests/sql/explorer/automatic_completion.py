@@ -86,15 +86,15 @@ def test_automatic_refresh_preserves_a_user_highlight_when_candidates_are_unchan
         async with app.run_test():
             _install_stub(app)
             workspace = app.active_workspace
-            workspace.editor.text = "L"
-            workspace.editor.cursor_location = (0, 1)
+            workspace.editor.text = "SELECT * FROM sales.orders L"
+            workspace.editor.cursor_location = (0, len(workspace.editor.text))
             app._request_completion(workspace, automatic=True)
             assert workspace.completion_menu.suggestions == ("left join", "limit")
             workspace.completion_menu.move_highlight(1)
             app._request_completion(workspace, automatic=True)
             assert workspace.completion_menu.selected_suggestion() == "limit"
             app._accept_completion(workspace)
-            assert workspace.editor.text == "limit "
+            assert workspace.editor.text == "SELECT * FROM sales.orders limit "
 
     asyncio.run(exercise())
 
@@ -321,11 +321,11 @@ def test_popup_uses_scoped_ranking_and_records_only_the_accepted_option():
             accepted = []
             ranked = []
 
-            def rank(request, values, *, namespace=False):
+            def rank(request, values, *, namespace=False, candidate_details=None):
                 ranked.append((request.schema, namespace, values))
                 return tuple(reversed(values))
 
-            def record(request, name, *, namespace=False):
+            def record(request, name, *, namespace=False, candidate_kind=None, candidate_name=None):
                 accepted.append((request.schema, namespace, name))
 
             stub.rank_suggestions = rank

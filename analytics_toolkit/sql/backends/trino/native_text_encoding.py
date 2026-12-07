@@ -13,6 +13,8 @@ from analytics_toolkit.sql.backends.nested_types import nested_descriptor
 from analytics_toolkit.sql.backends.trino import native_text_temporal
 from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 
+from .native_text_decimal import decimal_tag_text
+
 _INTEGER = {"tinyint", "smallint", "integer", "int", "bigint"}
 _TEXT = {"varchar", "char", "ipaddress"}
 _FLOAT = {"real", "double", "double precision"}
@@ -127,7 +129,13 @@ def _scalar_encoded(value: str, native: str) -> str | None:
         return "'[\"null\"]'"
     if family in _PLAIN:
         tag = "int" if family in _INTEGER else "str" if family in _TEXT else family
-        text = _source_string(value, native) if family in _TEXT else _string_value(value)
+        text = (
+            decimal_tag_text(value, native)
+            if family == "decimal"
+            else _source_string(value, native)
+            if family in _TEXT
+            else _string_value(value)
+        )
         return _tag(tag, _json_quote(text))
     if family == "boolean":
         return _tag("bool", _string_value(value))
@@ -220,11 +228,14 @@ def supports_native_text(source_type: str) -> bool:
 
 def _validation(value: str, native: str, depth: int) -> str | None:
     temporal = native_text_temporal.validation_condition(value, native)
+    if parse_native_type(native).base.name == "date":
+        year = f"year({value})"
+        temporal = f"({value} IS NULL OR ({year} >= 1 AND {year} <= 9999))"
     if temporal is not None:
         return temporal
-    if parse_native_type(native).base.name == "date":
-        return f"({value} IS NULL OR year({value}) BETWEEN 1 AND 9999)"
     kind, fields = nested_descriptor(native)
+    if kind == "map" and nested_descriptor(fields[0][1])[0]:
+        return f"({value} IS NULL OR cardinality({value}) = 0)"
     if kind in {"array", "map"}:
         variable = f"_atk_validate_{depth}"
         if kind == "array":
@@ -235,11 +246,7 @@ def _validation(value: str, native: str, depth: int) -> str | None:
                 _validation(f"{variable}[{index + 1}]", child, depth + 1)
                 for index, (_, child) in enumerate(fields)
             ]
-            condition = (
-                None
-                if any(check is None for check in checks)
-                else " AND ".join(str(check) for check in checks)
-            )
+            condition = " AND ".join(check for check in checks if check is not None) or None
             source = f"map_entries({value})"
         return (
             None
@@ -251,9 +258,10 @@ def _validation(value: str, native: str, depth: int) -> str | None:
             _validation(f"({value})[{index + 1}]", child, depth + 1)
             for index, (_, child) in enumerate(fields)
         ]
-        if any(check is None for check in checks):
+        applicable = [check for check in checks if check is not None]
+        if not applicable:
             return None
-        return f"({value} IS NULL OR ({' AND '.join(str(check) for check in checks) or 'TRUE'}))"
+        return f"({value} IS NULL OR ({' AND '.join(applicable)}))"
     return "TRUE" if _nonnull_encoded(value, native, depth) is not None else None
 
 

@@ -35,19 +35,22 @@ exports = importlib.import_module("analytics_toolkit.sql.dml.io.read_exports")
 
 
 @pytest.mark.parametrize(("output", "names"), [("dict", ("n", "n")), ("list", ("a", "b"))])
-def test_read_bad_header_rejects_without_consuming_payload(output, names):
+def test_read_bad_header_drains_execution_without_retaining_payload(output, names):
     closed = []
+    consumed = []
 
     def batches():
         try:
             yield ReadColumnResult(names, tuple([] for _ in names), 0)
-            pytest.fail("Invalid output shape must fail before requesting data.")
+            consumed.append(True)
+            yield ReadColumnResult(names, tuple([1] for _ in names), 1)
         finally:
             closed.append(True)
 
     with pytest.raises(InvalidSqlInputError):
         collect_read_columns(batches(), output)
     assert closed == [True]
+    assert consumed == [True]
 
 
 def test_read_changed_metadata_is_rejected_and_stream_closed():

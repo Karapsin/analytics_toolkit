@@ -27,13 +27,17 @@ context, permissions, or source meaning.
 | `show_tables`, `show_queries`, `table_info`, `extract_ddl` | Materialize only the requested metadata/result, not unrelated table row payloads |
 | `drop_tables`, `drop_partitions`, `gp_create_partitions`, `gp_analyze_partitioned_table`, `gp_vacuum`, `ch_reconfigure_table`, `cleanup_stale_stage_tables`, `cancel_queries` | Server-side operations, plus scoped metadata/counts required for correctness and ownership |
 | `parallel_sql`, `async_sql` | Inherit each dispatched operation's contract; returning a collection of requested results does not imply streaming those results |
-| Connection/configuration, labels, plan formatting and logging helpers | No table-row payload acquisition |
+| `get_sql_connection`, `validate_connections`, `generate_dummy_connections`, `set_missing_secrets` | Open or validate a connection, or manage local connection configuration. No table-row payload acquisition |
+| `airflow_query_label`, `format_plan`, `time_print`, `get_time_print_sink`, `set_time_print_sink` | Format labels and plans or manage logging. No table-row payload acquisition |
 
 ## Safety and bounded processing
 
 Native execution preserves exact types, destination validation, ownership,
 retry, and cleanup guarantees. A same-key replacement whose query reads its own
 target freezes that source in an owned database checkpoint before mutation.
+Checkpoint reuse verifies the acknowledged table identity and checks its row
+count and content with database-side aggregates. Only the aggregate receipt
+crosses into Python.
 If a required safe staging location is unavailable, fail before mutation and
 identify the missing `transfer_staging_schema`; do not fall back to Python rows.
 Existing explicit conversion rules, including permitted timestamp precision
@@ -66,6 +70,8 @@ Date can arrive as a Python date or raw bytes; sorting keys does not make those
 tags equivalent.
 ClickHouse Interval conversion uses the correct logical SQL value. Do not
 reproduce the HTTP SDK bug that reads 64-bit interval data as 32-bit words.
+Native text conversion binds any named timezone rules it uses. A retry cannot
+reuse a checkpoint after those rules change.
 On routes that previously decoded rows, supported standard ClickHouse HTTP read
 formats retain their exact conversion semantics through SQL, including numeric
 string formats, nullable string values,
@@ -106,8 +112,12 @@ Insertion retains caller-data immutability and required pre-publication
 validation. Extra row-list, scalar normalization and wire encoding buffers are
 bounded by the active insert page/transport block. Memory can still include the
 caller's full dataframe, the explicitly requested output, a single large value,
-or a driver transport block. Native unsplit Greenplum command batches and
-result-producing commands unsupported by server cursors retain their submission
+or a driver transport block.
+Direct typed ClickHouse inserts from one-shot iterators or custom Python values
+retain their validated normalized values before submission. That retention
+preserves pre-write validation and ensures stateful conversions run once.
+Native unsplit Greenplum command batches and result-producing commands
+unsupported by server cursors retain their submission
 semantics even where the driver buffers their result. Ordinary reads still accept
 those commands; export-only reads reject unsupported statements before execution.
 
@@ -124,12 +134,30 @@ build redundant encoded-key lists or dataframes. Reuse certified preparations
 for special values only through internal ownership/provenance guarantees;
 caller-provided dataframe attributes are not proof of preparation.
 
+ClickHouse native `insert_df` traverses ordinary NumPy-backed dataframes once.
+Custom iterators and extension arrays retain pre-submit traversal because their
+iteration can fail after yielding rows. Typed insert paths still validate
+converted values before submission.
+The healthy-shard insert relay shares the current frame's value buffers when
+renaming columns for the target. It keeps the source labels and values intact
+and sends each frame before advancing the stream.
+
+Transfer finalization uses the resolved column types when creating a target
+from a metadata-only sample. Truncate-insert retains the existing target types.
+When the source is confirmed empty, truncate-insert clears an existing target
+through the backend's usual truncate operation, preserving the full target
+definition.
+Trino Parquet stages encode timezone-aware and high-precision timestamp text
+in the format accepted by the final Trino cast, retaining fractional precision.
+
 ## Column discovery exception
 
 Column-name discovery first tries a `SELECT * ... LIMIT 1` probe. This explicitly
 permits one row to reach the client solely to obtain its description. If the
-probe fails or exceeds five seconds, cancel/close it and try metadata-only
-discovery on a fresh connection. Never escalate to a full table read.
+probe fails or exceeds five seconds, request cancellation and closure and try
+metadata-only discovery on a fresh connection. An unresponsive driver cannot
+block the fallback; any late-opened probe connection is closed when it arrives.
+Never escalate to a full table read.
 
 ## Export-only reads
 
@@ -140,14 +168,18 @@ requested. Existing calls retain their return contract.
 
 Export incrementally, preserve headers and row limits, and publish the output
 only after complete success. Failed or retried exports must not leave duplicate
-rows or overwrite the previous destination with a partial file. Excel output
-uses bounded-memory writing and rejects worksheet size overflow.
-Export-only mode requires a pure result query. It rejects mutating CTEs, DML,
-`SELECT INTO`, and metadata commands before opening a connection or executing SQL.
+rows or overwrite the previous destination with a partial file. CSV may spool
+formatted rows to temporary disk to match whole-column formatting across
+transport pages. Excel output uses bounded-memory writing and rejects worksheet
+size overflow. Export-only mode requires a supported result-query syntax. It
+rejects mutating CTEs, DML, `SELECT INTO`, and metadata commands before opening a
+connection or executing SQL.
 
-Explorer Save all streams an uncached, proven pure single-result read directly
+Explorer Save all streams an uncached, syntactically eligible single-result read directly
 to an atomic CSV or Excel destination through `sql.read(export_only=True)`.
-Export uses the stored query and database snapshot without the display limit.
+Export reruns the stored query against the selected database without the display
+limit. SQL syntax cannot prove that a function is free of side effects. A rerun
+can repeat the effects of a function called by the original query.
 Cached results retain their snapshot/copy semantics; setup batches and
 unsupported result commands keep the existing dataframe export path.
 Eligibility is decided before SQL execution, and streaming failures never cause
@@ -195,7 +227,13 @@ page consumption, exact values, ownership, retry and cancellation, rather than
 testing source spelling. Consult the user about any newly discovered avoidable
 materialization category before introducing an exception or changing its policy.
 
-Focused regression families:
+The [SQL coverage manifest](../../../integration/sql_coverage_manifest.json)
+maps the public operation families above to their fast regressions and, where
+applicable, disposable engine scenarios. Connection opening and Airflow label
+formatting also have focused [connection](../../../tests/sql/connection/config/greenplum.py)
+and [execution](../../../tests/sql/execution/plans.py) tests. The shared
+[logging tests](../../../tests/general/logging.py) exercise the SQL facade's
+logging exports.
 
 - [Native query checkpoints](../../../tests/sql/dml/table/create_from_sql/native_memory_contract.py)
   cover same-key population, replacement and missing staging

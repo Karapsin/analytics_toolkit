@@ -77,6 +77,11 @@ def test_accepted_namespace_edit_does_not_reapply_the_previous_table_span():
             workspace.editor.text = "select * from sa"
             workspace.editor.cursor_location = (0, len(workspace.editor.text))
             app._request_completion(workspace)
+            assert set(workspace.completion_menu.suggestions) == {"sales.", "sales_orders"}
+            workspace.completion_menu.highlighted = workspace.completion_menu.suggestions.index(
+                "sales."
+            )
+            app._accept_completion(workspace)
             assert workspace.editor.text == "select * from sales."
 
     asyncio.run(exercise())

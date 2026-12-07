@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from textual import work
 
+from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
+
 from .create_table import CreateTablePlan
 from .errors import SqlExplorerConfigurationError
 from .runtime import DatabaseSelection
@@ -113,6 +115,9 @@ class SqlExplorerQueryCommandsMixin:
             workspace.query_state = "running"
             workspace.running_job_id = job.job_id
             workspace.operation_database = job.database
+            prepare = getattr(workspace.session, "prepare_operation", None)
+            if callable(prepare):
+                prepare("run", job.plan.route, job.database)
             app._set_notice(None, workspace)
             app._update_status(workspace)
             app._execute_in_worker(job, workspace.session)
@@ -140,20 +145,25 @@ class SqlExplorerQueryCommandsMixin:
         app = cast("Any", self)
         try:
             result = session.execute(job.plan, database=job.database)
+        except AsyncSqlCancelled:
+            error = SqlExplorerConfigurationError("Query cancelled.")
+            app.call_from_thread(app._finish_query_job, job, None, error)
         except Exception as exc:  # noqa: BLE001 -- worker failures are rendered in the TUI.
             app.call_from_thread(app._finish_query_job, job, None, exc)
         else:
             app.call_from_thread(app._finish_query_job, job, result, None)
 
     @work(thread=True, group="sql-explorer-cancel", exclusive=False, exit_on_error=False)
-    def _cancel_in_worker(self, tab_id: str, session: ExplorerSession) -> None:
+    def _cancel_in_worker(self, tab_id: str, session: ExplorerSession, request: Any = None) -> None:
         app = cast("Any", self)
         try:
-            result = session.cancel_active()
+            result = (
+                session.cancel_active(request) if request is not None else session.cancel_active()
+            )
         except Exception as exc:  # noqa: BLE001 -- errors are rendered in the TUI.
-            app.call_from_thread(app._finish_cancel_error_for, tab_id, exc)
+            app.call_from_thread(app._finish_cancel_error_for, tab_id, exc, request)
         else:
-            app.call_from_thread(app._finish_cancel_for, tab_id, result)
+            app.call_from_thread(app._finish_cancel_for, tab_id, result, request)
 
     def _finish_query_job(
         self,
@@ -393,25 +403,43 @@ class SqlExplorerQueryCommandsMixin:
         workspace.closing = close_after
         app._set_notice("Cancelling the active explorer query...", workspace)
         app._update_status(workspace)
-        app._cancel_in_worker(workspace.tab_id, workspace.session)
+        capture = getattr(workspace.session, "capture_cancel_request", None)
+        request = capture() if callable(capture) else None
+        if request is None:
+            app._cancel_in_worker(workspace.tab_id, workspace.session)
+        else:
+            app._cancel_in_worker(workspace.tab_id, workspace.session, request)
 
     def _finish_cancel_for(
         self,
         tab_id: str,
         result: ExplorerCancelResult,
+        request: Any = None,
     ) -> None:
         app = cast("Any", self)
         workspace = app._workspaces.get(tab_id)
         if workspace is None:
             return
+        if request is not None:
+            current = workspace.session.active_query_label or getattr(
+                workspace.session.last_query, "label", None
+            )
+            if current != request.label:
+                return
         app._set_notice(result.status, workspace)
         app._update_status(workspace)
 
-    def _finish_cancel_error_for(self, tab_id: str, exc: Exception) -> None:
+    def _finish_cancel_error_for(self, tab_id: str, exc: Exception, request: Any = None) -> None:
         app = cast("Any", self)
         workspace = app._workspaces.get(tab_id)
         if workspace is None:
             return
+        if request is not None:
+            current = workspace.session.active_query_label or getattr(
+                workspace.session.last_query, "label", None
+            )
+            if current != request.label:
+                return
         workspace.cancelling = False
         workspace.query_state = "running" if workspace.busy else "ready"
         workspace.exit_after_cancel = False

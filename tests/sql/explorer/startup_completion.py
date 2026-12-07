@@ -151,6 +151,11 @@ def test_persistent_trino_tab_waits_for_original_catalog_reply(tmp_path, monkeyp
                 assert provider.calls == ["catalog"]
                 provider.release.set()
                 await wait_event_async(received)
+                for _attempt in range(100):
+                    await pilot.pause(0.01)
+                    if not workspace.completion_rank_pending:
+                        break
+                assert not workspace.completion_rank_pending
                 assert workspace.completion_menu.suggestions == ("hive", "iceberg")
                 assert provider.calls == ["catalog"]
                 assert provider.table_calls == []

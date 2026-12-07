@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 GENERATED = "0734e1fdae093d41__839edaf6bb94b99944195a89c3d51ee3ebbd3d__source"
+
+
+def _manual_session(backend: str) -> FakeSession:
+    session = FakeSession()
+    session.settings = replace(session.settings, aggressive_autocomplete=False)
+    session.database.backend = backend
+    return session
 
 
 @pytest.mark.parametrize(
@@ -68,8 +76,7 @@ def test_schema_menus_filter_cached_and_fresh_names_before_acceptance(
     backend: str, arrival: str
 ) -> None:
     async def exercise() -> None:
-        session = FakeSession()
-        session.database.backend = backend
+        session = _manual_session(backend)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
@@ -91,13 +98,14 @@ def test_schema_menus_filter_cached_and_fresh_names_before_acceptance(
                     CompletionResult(CompletionRequest("gp", backend, "schema", ""), 1, names)
                 )
             menu = workspace.completion_menu
-            assert menu.suggestions == ("sandbox", "sales")
-            assert workspace.completion_candidates == ("sandbox", "sales")
+            assert menu.suggestions == ("sales", "sandbox")
+            assert workspace.completion_candidates == ("sales", "sandbox")
             assert stub.schemas[catalog] == names
             await pilot.press("s", "a", "n")
             assert menu.suggestions == ("sandbox",)
             await pilot.press("backspace", "backspace", "backspace")
-            assert menu.suggestions == ("sandbox", "sales")
+            assert menu.suggestions == ("sales", "sandbox")
+            menu.highlighted = menu.suggestions.index("sandbox")
             await pilot.press("enter")
             assert editor.text == source + "sandbox."
 
@@ -127,8 +135,7 @@ def test_schema_menus_filter_cached_and_fresh_names_before_acceptance(
 
 def test_catalog_table_and_column_suggestions_are_not_filtered() -> None:
     async def exercise() -> None:
-        session = FakeSession()
-        session.database.backend = "trino"
+        session = _manual_session("trino")
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
@@ -145,7 +152,7 @@ def test_catalog_table_and_column_suggestions_are_not_filtered() -> None:
             editor.text = "select * from iceberg.public."
             editor.cursor_location = (0, len(editor.text))
             await pilot.press("tab")
-            assert workspace.completion_menu.suggestions == stub.table_cache
+            assert workspace.completion_menu.suggestions == (f'"{GENERATED}"', "normal")
             await pilot.press("tab")
             assert editor.text == 'select * from iceberg.public."' + GENERATED + '" '
 

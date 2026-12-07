@@ -14,6 +14,7 @@ from analytics_toolkit.sql.backends.ch.native_text_encoding import native_text_e
 from analytics_toolkit.sql.backends.native_text_context import bind_native_text_context
 from analytics_toolkit.sql.backends.type_resolution import ResolvedColumn
 from analytics_toolkit.sql.connection.config import get_connection_config
+from analytics_toolkit.sql.execution.labels import apply_query_label
 from clickhouse_driver.errors import UnknownTypeError
 
 from tests.sql.integration._support.identity import query_label
@@ -22,20 +23,23 @@ pytestmark = [pytest.mark.integration, pytest.mark.integration_core]
 
 
 _SOURCES = [
-    "SELECT toDynamic(toInt64(7)) AS payload UNION ALL SELECT toDynamic('雪') "
-    "UNION ALL SELECT toDynamic([toDynamic(toInt64(1)), toDynamic('nested')]) "
+    "SELECT CAST(toInt64(7) AS Dynamic) AS payload UNION ALL SELECT CAST('雪' AS Dynamic) "
+    "UNION ALL SELECT CAST([CAST(toInt64(1) AS Dynamic), CAST('nested' AS Dynamic)] AS Dynamic) "
     "UNION ALL SELECT CAST(NULL AS Dynamic)",
-    "SELECT toDynamic(toFloat64('nan')) AS payload "
-    "UNION ALL SELECT toDynamic(toFloat64('-0.0')) "
-    "UNION ALL SELECT toDynamic(fromUnixTimestamp64Nano(toInt64(-1)))",
+    "SELECT CAST(toFloat64('nan') AS Dynamic) AS payload "
+    "UNION ALL SELECT CAST(toFloat64('-0.0') AS Dynamic) "
+    "UNION ALL SELECT CAST(fromUnixTimestamp64Nano(toInt64(-1)) AS Dynamic)",
     "SELECT CAST(toInt64(7) AS Variant(Int64, String, Array(Dynamic))) AS payload "
     "UNION ALL SELECT CAST('雪' AS Variant(Int64, String, Array(Dynamic))) "
-    "UNION ALL SELECT CAST([toDynamic(toInt64(1)), toDynamic('nested')] "
+    "UNION ALL SELECT CAST([CAST(toInt64(1) AS Dynamic), CAST('nested' AS Dynamic)] "
     "AS Variant(Int64, String, Array(Dynamic)))",
-    "SELECT map(toDynamic(true), 'bool', toDynamic(toInt64(1)), 'integer', "
-    "toDynamic(toFloat64(1)), 'float', toDynamic(toDecimal64('1', 0)), 'decimal') AS payload",
-    "SELECT toDynamic(map(fromUnixTimestamp64Nano(toInt64(1)), toInt64(10), "
-    "fromUnixTimestamp64Nano(toInt64(2)), toInt64(20))) AS payload",
+    "SELECT CAST(fromUnixTimestamp64Nano(toInt64(-1)) AS Variant(DateTime64(9), String)) "
+    "AS payload UNION ALL SELECT CAST('雪' AS Variant(DateTime64(9), String))",
+    "SELECT map(CAST(true AS Dynamic), 'bool', CAST(toInt64(1) AS Dynamic), 'integer', "
+    "CAST(toFloat64(1) AS Dynamic), 'float', CAST(toDecimal64('1', 0) AS Dynamic), 'decimal') "
+    "AS payload",
+    "SELECT CAST(map(fromUnixTimestamp64Nano(toInt64(1)), toInt64(10), "
+    "fromUnixTimestamp64Nano(toInt64(2)), toInt64(20)) AS Dynamic) AS payload",
 ]
 
 
@@ -56,19 +60,25 @@ def test_native_ch_dynamic_variant_text_matches_actual_source_conversion():
         if config.driver == "native":
             with pytest.raises(UnknownTypeError):
                 connection.query(
-                    "SELECT toDynamic(toInt64(7)) AS payload",
-                    settings={"log_comment": _label("native-unsupported-dynamic")},
+                    apply_query_label(
+                        "SELECT CAST(toInt64(7) AS Dynamic) AS payload",
+                        _label("native-unsupported-dynamic"),
+                    )
                 )
             return
         adapter = get_backend_adapter("ch")
         for index, source in enumerate(_SOURCES):
             fixture = f"({source}) AS native_opaque_fixture"
             native = connection.query(
-                f"SELECT toTypeName(payload) FROM {fixture} LIMIT 1",
-                settings={"log_comment": _label(f"opaque-type-{index}")},
+                apply_query_label(
+                    f"SELECT toTypeName(payload) FROM {fixture} LIMIT 1",
+                    _label(f"opaque-type-{index}"),
+                )
             ).result_rows[0][0]
             source_types = {"payload": native}
-            context = bind_native_text_context({}, config, connection, source_types)
+            context = bind_native_text_context(
+                {}, config, connection, {"payload": "String"}, source_types=source_types
+            )
             inventory = collect_dynamic_types(
                 adapter,
                 connection,
@@ -83,8 +93,10 @@ def test_native_ch_dynamic_variant_text_matches_actual_source_conversion():
                 target_type="String", target_backend="ch", source_type=native, source_backend="ch"
             )
             rows = connection.query(
-                f"SELECT payload, {expression} AS encoded FROM {fixture}",
-                settings={"log_comment": _label(f"opaque-values-{index}")},
+                apply_query_label(
+                    f"SELECT payload, {expression} AS encoded FROM {fixture}",
+                    _label(f"opaque-values-{index}"),
+                )
             ).result_rows
             assert rows
             for value, encoded in rows:
@@ -103,11 +115,14 @@ def test_native_ch_json_text_sorts_object_keys_deterministically():
         source = 'SELECT CAST(\'{"z":3,"a":{"z":2,"a":true}}\' AS JSON) AS payload'
         fixture = f"({source}) AS native_json_fixture"
         native = connection.query(
-            f"SELECT toTypeName(payload) FROM {fixture} LIMIT 1",
-            settings={"log_comment": _label("json-type")},
+            apply_query_label(
+                f"SELECT toTypeName(payload) FROM {fixture} LIMIT 1", _label("json-type")
+            )
         ).result_rows[0][0]
         source_types = {"payload": native}
-        context = bind_native_text_context({}, config, connection, source_types)
+        context = bind_native_text_context(
+            {}, config, connection, {"payload": "String"}, source_types=source_types
+        )
         paths = collect_json_types(
             adapter, connection, fixture, source_types, query_label=_label("json-metadata")
         )
@@ -119,8 +134,9 @@ def test_native_ch_json_text_sorts_object_keys_deterministically():
         )
         expected = mapping.convert({"a": {"a": True, "z": 2}, "z": 3})
         rows = connection.query(
-            f"SELECT payload, {expression} AS encoded FROM {fixture}",
-            settings={"log_comment": _label("json-values")},
+            apply_query_label(
+                f"SELECT payload, {expression} AS encoded FROM {fixture}", _label("json-values")
+            )
         ).result_rows
         assert len(rows) == 1
         assert rows[0][0] == {"z": 3, "a": {"z": 2, "a": True}}

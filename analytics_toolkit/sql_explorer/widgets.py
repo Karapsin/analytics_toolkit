@@ -563,12 +563,14 @@ class CompletionMenu(OptionList):
         super().__init__(*args, **kwargs)
         self.suggestions: tuple[str, ...] = ()
         self._completion_content_width = 0
+        self.user_highlight = False
 
     @property
     def is_open(self) -> bool:
         return self.styles.display != "none"
 
     def open(self, suggestions: tuple[str, ...]) -> None:
+        self.user_highlight = False
         self.suggestions = suggestions
         self.clear_options()
         self.add_options(suggestions)
@@ -591,22 +593,28 @@ class CompletionMenu(OptionList):
         if not self.suggestions:
             return
         current = self.highlighted if self.highlighted is not None else 0
+        self.user_highlight = True
         self.highlighted = max(0, min(current + offset, len(self.suggestions) - 1))
 
     def selected_suggestion(self) -> str | None:
-        if self.highlighted is None:
+        if self.highlighted is None or not 0 <= self.highlighted < len(self.suggestions):
             return None
         return self.suggestions[self.highlighted]
 
     def action_close(self) -> None:
         from .workspace import workspace_for  # noqa: PLC0415 -- avoids widget import cycle.
 
+        focused = self.has_focus
+        self.user_highlight = False
+        self.highlighted = None
         self.styles.display = "none"
         self.suggestions = ()
         workspace = workspace_for(self)
+        workspace.completion_candidate_details = {}
         workspace.completion_allow_empty_columns = False
         cast("SqlExplorerApp", self.app)._cancel_completion_request(workspace)  # noqa: SLF001
-        workspace.editor.focus()
+        if focused and workspace is cast("SqlExplorerApp", self.app).active_workspace:
+            workspace.editor.focus()
 
     def action_accept(self) -> None:
         cast("SqlExplorerApp", self.app).action_complete()

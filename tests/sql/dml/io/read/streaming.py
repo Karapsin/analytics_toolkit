@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import csv
+import errno
 import importlib
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pandas as pd
 import pytest
 from analytics_toolkit import sql
 from analytics_toolkit.sql.backends.models import ReadColumnResult
 from analytics_toolkit.sql.dml.io.read_results import collect_read_columns
+from numpy import timedelta64
 from openpyxl import load_workbook
 
 from tests.sql._support.fakes import FakeDbapiConnection
@@ -46,12 +49,14 @@ def test_scalar_retains_only_two_cells_while_counting_the_full_shape():
 
 @pytest.mark.parametrize("output", ["scalar", "list"])
 def test_scalar_and_list_do_not_construct_a_dataframe(monkeypatch, output):
+    dataframe_module = importlib.import_module("analytics_toolkit.sql.dml.io.dataframes")
     connect(monkeypatch, [(2**63,), (None,)] if output == "list" else [(2**63,)], ["n"])
-    monkeypatch.setattr(
-        read_module,
-        "dataframe_from_column_result",
-        lambda _result: pytest.fail("This output must not construct a DataFrame."),
-    )
+
+    def fail(*_args, **_kwargs):
+        pytest.fail("This output must not construct a DataFrame.")
+
+    monkeypatch.setattr(dataframe_module, "dataframe_from_column_result", fail)
+    monkeypatch.setattr(read_module, "_dataframe_from_owned_column_result", fail)
     result = sql.read("trino", "select n from source", output_type=output, retry_cnt=1)
     if output == "scalar":
         assert result == 2**63
@@ -153,14 +158,143 @@ def test_export_retries_without_publishing_partial_file(monkeypatch, tmp_path):
     assert set(tmp_path.iterdir()) == {destination, tmp_path / ".connections"}
 
 
-def test_failed_excel_export_preserves_destination_and_removes_spools(monkeypatch, tmp_path):
+@pytest.mark.parametrize("page_size", [1, 2, 5])
+def test_streamed_csv_matches_whole_column_formatting(monkeypatch, tmp_path, page_size):
+    rows = [
+        (
+            pd.Timestamp("2025-01-01"),
+            pd.Timestamp("2025-01-01"),
+            2**60 + 1,
+            7,
+            "line\nvalue",
+            True,
+            timedelta(days=-1, microseconds=1),
+        ),
+        (
+            pd.Timestamp("2025-01-02"),
+            pd.Timestamp("2025-01-02"),
+            2.5,
+            1,
+            "β, delimiter",
+            2.5,
+            timedelta64(2, "s"),
+        ),
+        (
+            pd.Timestamp("2025-01-03"),
+            pd.Timestamp("2025-01-03 00:00:00.001"),
+            Decimal("3.2200"),
+            1.25,
+            '"quoted"',
+            False,
+            timedelta(0),
+        ),
+        (float("nan"), float("nan"), None, None, "", float("nan"), None),
+    ]
+    columns = [
+        "midnight",
+        "timestamp",
+        "exact_numeric",
+        "mixed_numeric",
+        "text",
+        "mixed_bool",
+        "interval",
+    ]
+    legacy = tmp_path / "legacy.csv"
+    streamed = tmp_path / "streamed.csv"
+    connect(monkeypatch, rows, columns)
+    sql.read("trino", "select * from source", to_csv=str(legacy), retry_cnt=1)
+    connection = connect(monkeypatch, rows, columns)
+    monkeypatch.setattr(stream_module, "READ_PAGE_SIZE", page_size)
+    assert sql.read(
+        "trino", "select * from source", to_csv=str(streamed), export_only=True, retry_cnt=1
+    ) == len(rows)
+    assert streamed.read_bytes() == legacy.read_bytes()
+    assert len(connection.executed) == 1
+
+
+def test_streamed_csv_does_not_depend_on_target_basename_length(monkeypatch, tmp_path):
+    connect(monkeypatch, [(1,)], ["n"])
+    destination = tmp_path / ("x" * 243 + ".csv")
+    try:
+        destination.write_text("existing\n")
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        pytest.skip("This filesystem does not support the test's destination length.")
+    assert (
+        sql.read("trino", "select n", to_csv=str(destination), export_only=True, retry_cnt=1) == 1
+    )
+    assert destination.read_text() == "n\n1\n"
+    assert set(tmp_path.iterdir()) == {destination, tmp_path / ".connections"}
+
+
+def test_export_unlink_failure_preserves_retryable_stream_error(monkeypatch, tmp_path):
+    adapter = read_module.get_backend_adapter("trino")
+    destination = tmp_path / "result.csv"
+    failed_unlinks = []
+    error = RuntimeError("transient stream error")
+    calls = []
+    original_unlink = Path.unlink
+
+    def batches(_connection, _query):
+        calls.append(True)
+        yield ReadColumnResult(("n",), ([1],), 1)
+        if len(calls) == 1:
+            raise error
+
+    def unlink(path, *args, **kwargs):
+        if path.parent == tmp_path and path.name.startswith(".atk-export-"):
+            failed_unlinks.append(path)
+            message = "Simulated cleanup permission failure."
+            raise PermissionError(message)
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(adapter, "iter_read_columns", batches)
+    monkeypatch.setattr(read_module, "get_sql_connection", lambda _key: FakeDbapiConnection())
+    monkeypatch.setattr(Path, "unlink", unlink)
+    try:
+        assert (
+            sql.read(
+                "trino",
+                "select n",
+                to_csv=str(destination),
+                export_only=True,
+                retry_cnt=2,
+                timeout_increment=0,
+            )
+            == 1
+        )
+    finally:
+        for path in failed_unlinks:
+            original_unlink(path)
+    assert len(failed_unlinks) == 1
+    assert len(calls) == 2
+    assert any("remove_export_temporary_file" in note for note in error.__notes__)
+    assert destination.read_text() == "n\n1\n"
+
+
+@pytest.mark.parametrize(
+    ("limit", "maximum", "message"),
+    [("EXCEL_MAX_ROWS", 2, "row limit"), ("EXCEL_MAX_COLUMNS", 0, "column limit")],
+)
+def test_failed_excel_export_preserves_destination_and_removes_spools(
+    monkeypatch, tmp_path, limit, maximum, message
+):
     exports = importlib.import_module("analytics_toolkit.sql.dml.io.read_exports")
-    connect(monkeypatch, [(1,), (2,)], ["n"])
-    monkeypatch.setattr(exports, "EXCEL_MAX_ROWS", 2)
+    connection = connect(monkeypatch, [(1,), (2,)], ["n"])
+    monkeypatch.setattr(exports, limit, maximum)
     destination = tmp_path / "result.xlsx"
     destination.write_bytes(b"existing workbook")
-    with pytest.raises(ValueError, match="row limit"):
-        sql.read("trino", "select n", to_excel=str(destination), export_only=True, retry_cnt=1)
+    with pytest.raises(ValueError, match=message):
+        sql.read(
+            "trino",
+            "select n",
+            to_excel=str(destination),
+            export_only=True,
+            retry_cnt=3,
+            timeout_increment=0,
+        )
+    assert len(connection.executed) == 1
     assert destination.read_bytes() == b"existing workbook"
     assert set(tmp_path.iterdir()) == {destination, tmp_path / ".connections"}
 

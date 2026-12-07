@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib import import_module
 from io import BytesIO
 from struct import pack
 from types import SimpleNamespace
@@ -47,6 +48,39 @@ def http_query_context(**kwargs: Any) -> Any:
         context.query_tz = None
         context.active_tz = None
     return context
+
+
+def http_dynamic_module() -> Any | None:
+    """The legacy SDK can import and decode ordinary types without Dynamic."""
+    name = "clickhouse_connect.datatypes.dynamic"
+    try:
+        return import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            raise
+        return None
+
+
+def http_type_or_unsupported(native: str, *optional_members: str) -> Any | None:
+    """Exercise the real factory and certify the old SDK's unavailable branch."""
+    from analytics_toolkit.sql.backends.ch.codec_registry import (  # noqa: PLC0415
+        used_codec_registry_issue,
+    )
+    from clickhouse_connect.datatypes.registry import get_from_name  # noqa: PLC0415
+    from clickhouse_connect.driver.exceptions import InternalError  # noqa: PLC0415
+
+    try:
+        return get_from_name(native)
+    except InternalError as exc:
+        prefix = "Unrecognized ClickHouse type base: "
+        message = str(exc)
+        assert message.startswith(prefix)
+        member = message[len(prefix) :].split(" name:", 1)[0].strip()
+        assert member in optional_members, message
+        issue = used_codec_registry_issue("http", [native])
+        assert issue is not None
+        assert member in issue
+        return None
 
 
 def http_dynamic_wire(member: str, payload: bytes, extra_prefix: bytes = b"") -> bytes:

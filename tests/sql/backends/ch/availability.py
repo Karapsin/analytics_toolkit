@@ -6,6 +6,9 @@ from typing import Any
 
 import pytest
 from analytics_toolkit import sql
+from clickhouse_connect.driver.exceptions import DatabaseError
+
+from tests.sql._support.outage import Client
 
 
 @pytest.mark.parametrize("driver", ["http", "native"])
@@ -38,6 +41,51 @@ def test_default_creation_requires_shards_and_warns_for_optional_facade(
     assert optional
     assert all(item["availability_required"] is False for item in optional)
     assert all(item["host_coverage_complete"] is False for item in optional)
+
+
+def test_probe_schema_failure_with_no_remote_hosts_preserves_facade_wait_policy(
+    outage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster, _ = outage
+    cluster.members_by_cluster["edge"] = [(1, 1, "h3", 9000)]
+    original_query = Client.query
+
+    def query(client: Client, statement: str, **kwargs: Any) -> Any:
+        if "clusterAllReplicas('edge', system, one)" in statement:
+            message = (
+                "Received ClickHouse exception, code: 519, server response: Code: 519. "
+                "DB::NetException: All attempts to get table structure failed.\n"
+                "(NO_REMOTE_SHARD_AVAILABLE)"
+            )
+            raise DatabaseError(message)
+        return original_query(client, statement, **kwargs)
+
+    monkeypatch.setattr(Client, "query", query)
+    placement = {
+        "ch_shard_on_cluster": "core",
+        "ch_distributed_on_cluster": "edge",
+        "ch_distributed_cluster": "core",
+    }
+    with pytest.raises(sql.ClickHouseClusterUnavailableError, match="edge"):
+        sql.create_table(
+            "ch",
+            "db.required_edge",
+            table_schema={"id": "UInt64"},
+            ch_ddl_wait_policy="wait_all",
+            retry_cnt=1,
+            **placement,
+        )
+    assert not cluster.commands
+    with pytest.warns(sql.ClickHouseDegradedClusterWarning, match="0/1 hosts"):
+        sql.create_table(
+            "ch",
+            "db.optional_edge",
+            table_schema={"id": "UInt64"},
+            retry_cnt=1,
+            **placement,
+        )
+    assert all((host, "db.optional_edge_shard") in cluster.tables for host in ("h1", "h2"))
+    assert not any("ON CLUSTER edge" in statement for _, statement, _ in cluster.commands)
 
 
 @pytest.mark.parametrize("driver", ["http", "native"])

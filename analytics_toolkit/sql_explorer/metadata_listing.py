@@ -14,6 +14,7 @@ class MetadataListing(Tuple[str, ...]):  # noqa: SLOT001 -- tuple coverage attri
 
     complete: bool
     cluster_status: tuple[dict[str, Any], ...]
+    extracted: bool
 
     def __new__(  # noqa: PYI034 -- preserve the Python 3.8 annotation floor without runtime extras.
         cls,
@@ -21,10 +22,12 @@ class MetadataListing(Tuple[str, ...]):  # noqa: SLOT001 -- tuple coverage attri
         *,
         complete: bool = True,
         cluster_status: Iterable[dict[str, Any]] = (),
+        extracted: bool = True,
     ) -> MetadataListing:
         result = super().__new__(cls, names)
         result.complete = complete
         result.cluster_status = tuple(cluster_status)
+        result.extracted = extracted
         return result
 
 
@@ -44,4 +47,5 @@ def listing_result(values: Iterable[str]) -> MetadataListing:
         values,
         complete=getattr(values, "complete", True),
         cluster_status=getattr(values, "cluster_status", ()),
+        extracted=getattr(values, "extracted", True),
     )

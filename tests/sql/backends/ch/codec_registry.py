@@ -19,6 +19,7 @@ from clickhouse_driver.columns.intcolumn import UInt64Column
 from tests.sql.backends.ch._support.exact_transport import (
     http_query_context,
     http_source,
+    http_type_or_unsupported,
     native_context,
 )
 
@@ -29,9 +30,9 @@ def _isolated_http_type_cache(monkeypatch):
 
 
 class ShiftedHTTP(UInt64, registered=False):
-    def _read_column_binary(self, source, num_rows, context, state):
+    def _read_column_binary(self, source, num_rows, context, *state):
         return [
-            value + 1 for value in super()._read_column_binary(source, num_rows, context, state)
+            value + 1 for value in super()._read_column_binary(source, num_rows, context, *state)
         ]
 
 
@@ -123,6 +124,12 @@ def test_effective_cached_default_codec_leaves_new_unused_override_alone(monkeyp
 def test_only_relevant_deferred_dynamic_members_are_checked(monkeypatch):
     monkeypatch.setattr(registry, "type_cache", {})
     monkeypatch.setitem(registry.type_map, "UInt64", ShiftedHTTP)
+    if http_type_or_unsupported("Dynamic", "Dynamic") is None:
+        assert "Dynamic" in used_codec_registry_issue(
+            "http", ["Array(Dynamic)"], dynamic_types=["Tuple(id UInt64)"]
+        )
+        assert used_codec_registry_issue("http", ["String"], dynamic_types=["UInt64"]) is None
+        return
     assert used_codec_registry_issue("http", ["Dynamic"], dynamic_types=["String"]) is None
     assert "UInt64" in used_codec_registry_issue(
         "http", ["Array(Dynamic)"], dynamic_types=["Tuple(id UInt64)"]

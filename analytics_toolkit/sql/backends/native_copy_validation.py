@@ -9,15 +9,19 @@ from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 
 from .ch.native_source_carrier import nontext_carrier, string_carrier
 from .ch.value_validation import _permits_null
+from .native_copy_budget import require_native_query_size
 from .native_copy_context import (
     NativeChildContexts,
     require_nested_text_encoding,
     selected_copy_context,
 )
+from .native_copy_counts import native_proof_count_scope, require_native_count
 from .native_copy_families import copy_condition
 from .native_copy_precision import native_copy_expression
 from .native_copy_replay import append_native_replay_settings, native_copy_json_replay
 from .native_copy_source import native_copy_source
+from .native_copy_temporal import temporal_condition
+from .native_copy_types import copy_sql, copy_type
 from .native_nested_copy import native_nested_copy
 from .native_text_dispatch import native_text_copy_condition, native_text_copy_expression
 from .native_tuple_fields import tuple_mapping_source
@@ -42,14 +46,32 @@ def validate_native_copy(  # noqa: PLR0913 -- native input, output and aggregate
     """
     for name, target_type in target_types.items():
         source_type = source_types[name]
-        equal = native_copy_condition(adapter, name, source_type, target_type, context=context)
+        alias = "_atk_validated_value"
+        reserved = {name.casefold() for name in source_types}
+        while alias.casefold() in reserved:
+            alias += "_"
+        selected = adapter.quote_identifier(alias)
+        equal = native_copy_condition(
+            adapter, name, source_type, target_type, context=context, conversion_sql=selected
+        )
         if equal == "TRUE":
             continue
         source = native_copy_expression(adapter, name, source_type, target_type, context=context)
         # CASE treats an unknown comparison as an unproved value, never as a pass.
-        query = f"SELECT {source} FROM {table} WHERE CASE WHEN {equal} THEN 0 ELSE 1 END = 1"  # noqa: S608 -- quoted metadata identifiers and validated native types.
+        query = (
+            f"SELECT {selected} FROM (SELECT *, {source} AS {selected} FROM {table}) "  # noqa: S608 -- quoted metadata identifiers and validated native types.
+            f"AS _atk_validation WHERE CASE WHEN {equal} THEN 0 ELSE 1 END = 1"
+        )
         query = append_native_replay_settings(adapter, query, context)
-        failures = adapter.count_source_rows(connection, query, query_label=query_label)
+        count_builder = getattr(adapter, "build_source_count_sql", None)
+        statement = (
+            count_builder(query, query_label=query_label) if callable(count_builder) else query
+        )
+        require_native_query_size(adapter, statement, context)
+        with native_proof_count_scope(adapter, connection, context):
+            failures = require_native_count(
+                adapter.count_source_rows(connection, query, query_label=query_label)
+            )
         if failures:
             message = f"Native query conversion is not lossless for column {name!r}."
             raise InvalidSqlInputError(message)
@@ -63,12 +85,15 @@ def native_copy_condition(  # noqa: PLR0913 -- explicit SQL leaves bind recursiv
     *,
     context: dict[str, Any] | None = None,
     source_sql: str | None = None,
+    conversion_sql: str | None = None,
 ) -> str:
     """Compile scalar or recursively nested policy proof for one source value."""
     original = adapter.quote_identifier(column) if source_sql is None else source_sql
     context = selected_copy_context(adapter.backend, original, context)
+    target_type = copy_type(adapter.backend, target_type)
     replay = native_copy_json_replay(adapter, original, source_type, target_type, context=context)
     if replay is not None:
+        replay = conversion_sql or replay
         nullable = _permits_null(target_type)
         valid = f"isValidJSON(toJSONString({replay}))"
         return (
@@ -77,6 +102,8 @@ def native_copy_condition(  # noqa: PLR0913 -- explicit SQL leaves bind recursiv
     effective, view = native_copy_source(
         adapter, column, source_type, context=context, source_sql=original
     )
+    if adapter.backend == "trino" and parse_native_type(effective).base.name == "unknown":
+        return "TRUE"
     decoded_null_view = view
     encoded = native_text_copy_expression(
         adapter, original, source_type, target_type, context=context
@@ -98,6 +125,7 @@ def native_copy_condition(  # noqa: PLR0913 -- explicit SQL leaves bind recursiv
             ),
             bind=children.bind,
             mapping_source=adapter.backend == "ch" and tuple_mapping_source(context),
+            context=context,
         )
     if nested is not None:
         return nested[1]
@@ -106,20 +134,22 @@ def native_copy_condition(  # noqa: PLR0913 -- explicit SQL leaves bind recursiv
         if adapter.backend == "ch"
         else None
     )
+    source = conversion_sql or native_copy_expression(
+        adapter, column, source_type, target_type, context=context, source_sql=original
+    )
+    temporal = temporal_condition(adapter, view, effective, target_type, source)
     if (
         encoded is None
         and carrier is None
+        and temporal is None
         and declared_domain_fits(
             effective, target_type, adapter.backend, source_backend=adapter.backend
         )
     ):
         return "TRUE"
-    source = native_copy_expression(
-        adapter, column, source_type, target_type, context=context, source_sql=original
-    )
     if carrier is not None:
         effective, view = "String", carrier[0]
-    semantic = copy_condition(adapter, column, effective, target_type, source_sql=view)
+    semantic = temporal or copy_condition(adapter, column, effective, target_type, source_sql=view)
     if encoded is not None:
         semantic = _encoded_text_condition(
             adapter.backend, encoded, (source_type, original), target_type, context=context
@@ -133,9 +163,12 @@ def native_copy_condition(  # noqa: PLR0913 -- explicit SQL leaves bind recursiv
         proof = f"({carrier[1]} AND ({proof}))"
     null_view = encoded if encoded is not None else decoded_null_view
     permits_null = adapter.backend != "ch" or _permits_null(target_type)
-    return (
-        f"(({null_view} IS NULL AND {'TRUE' if permits_null else 'FALSE'}) OR "
-        f"({null_view} IS NOT NULL AND ({proof})))"
+    return copy_sql(
+        adapter.backend,
+        (
+            f"(({null_view} IS NULL AND {'TRUE' if permits_null else 'FALSE'}) OR "
+            f"({null_view} IS NOT NULL AND ({proof})))"
+        ),
     )
 
 
@@ -147,7 +180,7 @@ def _encoded_text_condition(
     *,
     context: dict[str, Any] | None,
 ) -> str:
-    target = parse_native_type(target_type).base
+    target = parse_native_type(copy_type(backend, target_type)).base
     if not target.arguments or not target.arguments[0].isdigit():
         return "TRUE"
     width = f"length({encoded})"
@@ -203,4 +236,6 @@ def native_copy_query(
         for name, target_type in target_types.items()
     ]
     query = f"SELECT {', '.join(projections)} FROM {table}"  # noqa: S608 -- validated owned identifiers.
-    return append_native_replay_settings(adapter, query, context)
+    query = append_native_replay_settings(adapter, query, context)
+    require_native_query_size(adapter, query, context)
+    return query

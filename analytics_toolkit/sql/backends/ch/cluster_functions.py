@@ -56,6 +56,27 @@ def static_name(value: exp.Expression) -> str | None:
     return None
 
 
+def _source_table(text: str) -> exp.Table | None:
+    # A SELECT context prevents reserved database names such as system from
+    # being tokenized as standalone ClickHouse commands.
+    statements = ClickHouseDialect().parse(f"SELECT * FROM {text}")  # noqa: S608 -- parse only.
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        return None
+    query = statements[0]
+    source = query.args.get("from_")
+    if (
+        source is None
+        or not isinstance(source, exp.From)
+        or len(query.expressions) != 1
+        or not isinstance(query.expressions[0], exp.Star)
+        or any(value for key, value in query.args.items() if key not in {"from_", "expressions"})
+        or any(node.comments for node in query.walk())
+    ):
+        return None
+    table = source.this
+    return table if isinstance(table, exp.Table) else None
+
+
 def cluster_arguments(
     function: exp.Anonymous,
     default_database: str | None,
@@ -81,13 +102,12 @@ def cluster_arguments(
                 node.comments = None
             text = identifier.sql(dialect=ClickHouseDialect)
         try:
-            parsed = ClickHouseDialect().parse_into(exp.Table, text)
-            table = parsed[0] if len(parsed) == 1 else None
+            table = _source_table(text)
         except SqlglotError as exc:
             message = "Cluster source identity must be static."
             raise ClickHouseClusterTopologyError(message) from exc
         if (
-            isinstance(table, exp.Table)
+            table is not None
             and isinstance(table.this, exp.Identifier)
             and not table.catalog
             and not any(

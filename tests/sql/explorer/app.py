@@ -67,7 +67,9 @@ def test_mount_has_no_tab_pane_cycle() -> None:
 
 def test_vertical_arrows_stay_inside_focused_pane() -> None:
     async def exercise() -> None:
-        application = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        application = SqlExplorerApp(session)
         async with application.run_test(size=(100, 35)) as pilot:
             editor = application.query_one(SqlEditor)
             command = application.query_one("#command-input", Input)

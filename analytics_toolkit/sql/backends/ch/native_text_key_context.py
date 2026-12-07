@@ -10,7 +10,9 @@ from analytics_toolkit.sql.backends.nested_types import nested_descriptor
 from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 
 from .native_text_key_identity import key_identity
+from .native_text_map_keys import map_pair_hashable, map_pair_identity, map_pair_nan
 from .native_text_read_formats import effective_source_carrier, numeric_format_node_expression
+from .native_text_timestamps import native_json_key_timestamp
 from .storage_types import logical_storage_type
 
 if TYPE_CHECKING:
@@ -80,7 +82,7 @@ def _named_mapping(native: str, encoder: OpaqueEncoder) -> bool:
     )
 
 
-def key_hashable_condition(  # noqa: PLR0911 -- direct cases mirror Python mapping key families.
+def key_hashable_condition(  # noqa: C901, PLR0911 -- direct cases mirror Python mapping key families.
     value: str, native: str, encoder: OpaqueEncoder, *, decoded: bool = False
 ) -> str | None:
     if effective_source_carrier(value, native, encoder.context) is not None:
@@ -105,6 +107,8 @@ def key_hashable_condition(  # noqa: PLR0911 -- direct cases mirror Python mappi
             fallback="true",
         )
     kind, fields = nested_descriptor(native)
+    if kind == "map" and not decoded:
+        return map_pair_hashable(value, native, encoder)
     if kind in {"array", "map"} or parsed.name in {
         "json",
         "object",
@@ -114,6 +118,8 @@ def key_hashable_condition(  # noqa: PLR0911 -- direct cases mirror Python mappi
     }:
         return "false"
     if kind == "tuple":
+        if _named(native) and encoder.context.get("tuple_format") == "json":
+            return "true"
         if _named_mapping(native, encoder):
             return "false"
         checks = []
@@ -129,7 +135,7 @@ def key_hashable_condition(  # noqa: PLR0911 -- direct cases mirror Python mappi
     return "true"
 
 
-def key_nan_condition(  # noqa: PLR0911 -- NULL and recursive carrier families have distinct NaN rules.
+def key_nan_condition(  # noqa: C901, PLR0911 -- NULL and recursive carrier families have distinct NaN rules.
     value: str, native: str, encoder: OpaqueEncoder, *, decoded: bool = False
 ) -> str | None:
     if effective_source_carrier(value, native, encoder.context) is not None:
@@ -155,7 +161,11 @@ def key_nan_condition(  # noqa: PLR0911 -- NULL and recursive carrier families h
         selected = f"toFloat32({value})" if parsed.name == "bfloat16" else value
         return f"ifNull(isNaN({selected}), false)"
     kind, fields = nested_descriptor(native)
+    if kind == "map" and not decoded:
+        return map_pair_nan(value, native, encoder)
     if kind == "tuple":
+        if _named(native) and encoder.context.get("tuple_format") == "json":
+            return "false"
         checks = []
         for index, (_, child) in enumerate(fields):
             selected = encoder.source_child(
@@ -222,6 +232,8 @@ def key_identity_expression(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- exact c
             fallback=_literal('["null"]'),
         )
     kind, fields = nested_descriptor(native)
+    if kind == "map" and not decoded:
+        return map_pair_identity(value, native, encoder, numeric=numeric)
     if (
         kind in {"array", "map"}
         or parsed.name in {"json", "object", "linestring", "multilinestring", "qbit"}
@@ -285,6 +297,11 @@ def key_identity_expression(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- exact c
         )
 
         if parsed.name in {"datetime", "datetime64"} and encoder.read_format(parsed.name) != "int":
+            if (
+                encoder.context.get("driver") == "native"
+                and "json" in encoder.paths.get(value, ())[1:]
+            ):
+                return native_json_key_timestamp(value, native, encoder)
             timestamp = _dynamic_timestamp(value, native, encoder, node=False)
             if timestamp is None:
                 return None

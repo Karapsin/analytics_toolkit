@@ -19,6 +19,8 @@ from tests.sql._support.ch_execute_create_scope import (
     install_execute_create_scope,
 )
 from tests.sql._support.ch_transfer_replacement import _Result
+from tests.sql._support.native_snapshot_protocol import is_snapshot_statement, snapshot_values
+from tests.sql._support.query_snapshot_sql import from_clause
 from tests.sql._support.reconfigure_conversion_scope import _name
 from tests.sql.backends.ch._support.exact_transport import native_context
 
@@ -31,6 +33,12 @@ class RetryCreateConnection(_ExecuteCreateConnection):
 
     def query(self, statement, settings=None, **kwargs):
         body = strip_query_label(statement)
+        if is_snapshot_statement(body):
+            query = parse_one(body, read=ClickHouseDialect)
+            hosts, name = self._reference(from_clause(query).this)
+            table = self.state.host_tables[hosts[0]][name]
+            rows = [row for host in hosts for row in self.state.rows(host, name)]
+            return _Result([snapshot_values("ch", rows, table.schema)], ["snapshot"] * 3)
         if body.startswith("SELECT toTypeName(defaultValueOfTypeName("):
             declarations = [
                 item.this for item in parse_one(body, read=ClickHouseDialect).find_all(exp.Literal)
@@ -54,7 +62,7 @@ class RetryCreateConnection(_ExecuteCreateConnection):
         return super().query(statement, settings=settings, **kwargs)
 
     def _source_columns(self, query):
-        source = query.args.get("from_")
+        source = from_clause(query)
         if source is None:
             columns = []
             for projection in query.expressions:
@@ -73,6 +81,15 @@ class RetryCreateConnection(_ExecuteCreateConnection):
             return columns
         hosts, name = self._reference(source.this)
         schema = self.state.host_tables[hosts[0]][name].schema
+        projections = []
+        for projection in query.expressions:
+            if isinstance(projection.unalias(), exp.Star):
+                assert not any(projection.unalias().args.values()), (
+                    "Star modifiers require an explicit fake model."
+                )
+                projections.extend(exp.column(column, quoted=True) for column in schema)
+            else:
+                projections.append(projection)
         return [
             exp.ColumnDef(
                 this=exp.to_identifier(projection.alias_or_name),
@@ -80,7 +97,7 @@ class RetryCreateConnection(_ExecuteCreateConnection):
                     schema[projection.unalias().name], dialect=ClickHouseDialect
                 ),
             )
-            for projection in query.expressions
+            for projection in projections
         ]
 
     def _create_tables(self, tree, hosts):
@@ -88,7 +105,7 @@ class RetryCreateConnection(_ExecuteCreateConnection):
         if (
             isinstance(tree.this, exp.Schema)
             or not isinstance(source, exp.Select)
-            or source.args.get("from_") is None
+            or from_clause(source) is None
         ):
             return super()._create_tables(tree, hosts)
         target = tree.this
@@ -140,7 +157,7 @@ class RetryCreateConnection(_ExecuteCreateConnection):
 
     def _select(self, select):
         result = super()._select(select)
-        source = select.args.get("from_") if isinstance(select, exp.Select) else None
+        source = from_clause(select) if isinstance(select, exp.Select) else None
         if (
             source is not None
             and isinstance(source.this, exp.Table)

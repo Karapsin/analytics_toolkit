@@ -7,13 +7,21 @@ using TZif metadata and a finite Gregorian cycle for POSIX recurrence rules.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from bisect import bisect_right
 from functools import lru_cache
+from hashlib import sha256
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, Tuple
+from io import BytesIO
+from pathlib import Path
+from threading import RLock
+from typing import TYPE_CHECKING, Any, Tuple, cast
+from weakref import WeakKeyDictionary
 
 from analytics_toolkit.sql.backends.calendar_ticks import civil_from_days, days_from_civil
+from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.core.temporal_zones import ZoneInfoNotFoundError, canonical_named_zone
 
 if TYPE_CHECKING:
     from .native_text_opaque import OpaqueEncoder
@@ -24,6 +32,118 @@ _MIN_WALL_SECONDS = -62135596801
 _CYCLE_YEAR = 2000
 _CYCLE_YEARS = 400
 _CYCLE_SECONDS = 146097 * 86400
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_BINDING_LOCK = RLock()
+_BOUND_TZIF: WeakKeyDictionary[dt.tzinfo, str] = WeakKeyDictionary()
+
+
+def _zone_rule_error() -> InvalidSqlInputError:
+    return InvalidSqlInputError(
+        "Canonical timezone rules changed or could not be certified. "
+        "Reload the named timezone or use an explicit SQL conversion before writing."
+    )
+
+
+def _tzif_bytes(name: str) -> bytes:
+    try:
+        path_module = import_module("zoneinfo._tzpath")
+        common = import_module("zoneinfo._common")
+    except ImportError:
+        path_module = import_module("backports.zoneinfo._tzpath")
+        common = import_module("backports.zoneinfo._common")
+    path = path_module.find_tzfile(name)
+    if path is not None:
+        return Path(path).read_bytes()
+    with common.load_tzdata(name) as handle:
+        return cast("bytes", handle.read())
+
+
+def _rule_probes(zone: Any) -> set[int]:
+    # Check the installed TZif's boundaries against the canonical object before
+    # binding the artifact, including its recurring rules and both local folds.
+    transitions = zone._trans_utc  # noqa: SLF001 -- parsed timezone metadata.
+    local = zone._trans_local  # noqa: SLF001 -- parsed timezone metadata.
+    probes = {0, *transitions, *local[0], *local[1]}
+    for year in (1900, 2000, 2050, 2400):
+        probes.update(days_from_civil(year, month, 1) * 86400 for month in (1, 7))
+    tail = zone._tz_after  # noqa: SLF001 -- parsed POSIX tail metadata.
+    if hasattr(tail, "transitions"):
+        latest = civil_from_days(transitions[-1] // 86400)[0] if transitions else 1970
+        first = max(_CYCLE_YEAR, (latest // _CYCLE_YEARS + 1) * _CYCLE_YEARS)
+        for year in range(first, min(first + _CYCLE_YEARS, 10000)):
+            start, end = tail.transitions(year)
+            std, dst = _info(tail.std)[0], _info(tail.dst)[0]
+            probes.update((start, end, start - std, end - dst))
+            probes.update((start + tail.dst_diff, end - tail.dst_diff))
+    return probes
+
+
+def _wall_info(value: dt.datetime) -> tuple[dt.timedelta | None, str | None, int]:
+    return value.utcoffset(), value.tzname(), value.fold
+
+
+def _matches_installed_rules(canonical: dt.tzinfo, parsed: Any) -> bool:
+    for boundary in _rule_probes(parsed):
+        for seconds in (boundary - 1, boundary):
+            try:
+                instant = _EPOCH + dt.timedelta(seconds=seconds)
+            except OverflowError:
+                continue
+            for fold in (0, 1):
+                wall = instant.replace(tzinfo=canonical, fold=fold)
+                if _wall_info(wall) != _wall_info(wall.replace(tzinfo=parsed)):
+                    return False
+            try:
+                actual = instant.astimezone(canonical)
+                expected = instant.astimezone(parsed)
+            except OverflowError:
+                continue
+            if _wall_info(actual) != _wall_info(expected):
+                return False
+    return True
+
+
+@lru_cache(maxsize=128)
+def _parse_bound_tzif(name: str, canonical: dt.tzinfo, payload: bytes) -> Any:
+    try:
+        module = import_module("zoneinfo._zoneinfo")
+    except ImportError:
+        module = import_module("backports.zoneinfo._zoneinfo")
+    parsed = module.ZoneInfo.from_file(BytesIO(payload), key=name)
+    if not _matches_installed_rules(canonical, parsed):
+        raise _zone_rule_error()
+    return parsed
+
+
+def _canonical_tzif(name: str) -> tuple[str, Any]:
+    try:
+        canonical = canonical_named_zone(name)
+        payload = _tzif_bytes(name)
+        digest = sha256(payload).hexdigest()
+        with _BINDING_LOCK:
+            previous = _BOUND_TZIF.get(canonical)
+            if previous is not None and previous != digest:
+                raise _zone_rule_error()
+            parsed = _parse_bound_tzif(name, canonical, payload)
+            if canonical_named_zone(name) is not canonical:
+                raise _zone_rule_error()
+            _BOUND_TZIF[canonical] = digest
+    except (ValueError, OSError, ImportError, TypeError, ZoneInfoNotFoundError) as error:
+        raise _zone_rule_error() from error
+    return digest, parsed
+
+
+def canonical_timezone_rule_identity(zone_name: str) -> str:
+    """Stable canonical TZif identity for a certification or retry context."""
+    return _canonical_tzif(zone_name)[0]
+
+
+def _descriptor_zone(zone_name: str, encoder: OpaqueEncoder) -> Any:
+    digest, zone = _canonical_tzif(zone_name)
+    expected = encoder.context.get("canonical_timezone_rules", {}).get(zone_name)
+    if expected is not None and expected != digest:
+        raise _zone_rule_error()
+    return zone
 
 
 def _literal(value: str) -> str:
@@ -62,18 +182,15 @@ def _cycle(tail: Any) -> tuple[Entry, ...]:
     return tuple(result)
 
 
-@lru_cache(maxsize=128)
 def canonical_local_metadata(
     zone_name: str,
 ) -> tuple[tuple[Entry, ...], tuple[Entry, ...], int | None]:
-    """Read parsed TZif declarations, including the installed POSIX tail rules."""
-    try:
-        module = import_module("zoneinfo._zoneinfo")
-    except ImportError:
-        module = import_module("backports.zoneinfo._zoneinfo")
-    zone = module.ZoneInfo.no_cache(zone_name)
-    # The pure-Python ZoneInfo is the stdlib's structured TZif implementation;
-    # use the same loaded metadata as the C-backed public canonical ZoneInfo.
+    """Read wall-time rules bound to the active canonical timezone."""
+    return _local_metadata(_canonical_tzif(zone_name)[1])
+
+
+@lru_cache(maxsize=128)
+def _local_metadata(zone: Any) -> tuple[tuple[Entry, ...], tuple[Entry, ...], int | None]:
     local = zone._trans_local[0]  # noqa: SLF001 -- parsed timezone metadata.
     infos = zone._ttinfos  # noqa: SLF001 -- parsed timezone metadata.
     tail = zone._tz_after  # noqa: SLF001 -- parsed POSIX rule or fixed tail.
@@ -118,7 +235,7 @@ def native_json_timezone_descriptor(
         pytz_transition_metadata,
     )
 
-    historical, recurring, cutoff = canonical_local_metadata(zone_name)
+    historical, recurring, cutoff = _local_metadata(_descriptor_zone(zone_name, encoder))
     wall = f"({utc_micros_sql} + toInt128({offset_sql}) * 1000000)"
     wall_seconds = (
         f"(intDiv({wall}, 1000000) - if({wall} < 0 AND modulo({wall}, 1000000) != 0, 1, 0))"
@@ -180,16 +297,15 @@ def _utc_cycle(tail: Any) -> tuple[UtcEntry, ...]:
     return tuple(entries)
 
 
-@lru_cache(maxsize=128)
 def canonical_utc_metadata(
     zone_name: str,
 ) -> tuple[tuple[UtcEntry, ...], tuple[UtcEntry, ...], int | None]:
     """UTC offset/fold declarations matching canonical ZoneInfo.fromutc."""
-    try:
-        module = import_module("zoneinfo._zoneinfo")
-    except ImportError:
-        module = import_module("backports.zoneinfo._zoneinfo")
-    zone = module.ZoneInfo.no_cache(zone_name)
+    return _utc_metadata(_canonical_tzif(zone_name)[1])
+
+
+@lru_cache(maxsize=128)
+def _utc_metadata(zone: Any) -> tuple[tuple[UtcEntry, ...], tuple[UtcEntry, ...], int | None]:
     transitions = zone._trans_utc  # noqa: SLF001 -- parsed TZif declaration.
     infos = zone._ttinfos  # noqa: SLF001 -- parsed TZif declaration.
     tail = zone._tz_after  # noqa: SLF001 -- parsed POSIX rule or fixed declaration.
@@ -230,7 +346,7 @@ def native_json_system_timezone(
     utc_micros_sql: str, zone_name: str, *, encoder: OpaqueEncoder
 ) -> str:
     """Return (offset,fold) for a rounded system-local naive native datetime."""
-    historical, recurring, cutoff = canonical_utc_metadata(zone_name)
+    historical, recurring, cutoff = _utc_metadata(_descriptor_zone(zone_name, encoder))
     seconds = (
         f"(intDiv({utc_micros_sql}, 1000000) - if({utc_micros_sql} < 0 "
         f"AND modulo({utc_micros_sql}, 1000000) != 0, 1, 0))"

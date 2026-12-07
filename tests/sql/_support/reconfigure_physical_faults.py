@@ -153,7 +153,7 @@ def install_unrelated_connection(monkeypatch, write_sql_connections):
         opened.append(client)
         return client
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", open_connection)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", open_connection)
     return opened
 
 

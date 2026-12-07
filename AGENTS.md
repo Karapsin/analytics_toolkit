@@ -332,7 +332,7 @@ repository safety rules and must not access databases or read `.connections`.
 
 ## Project Overview
 
-`analytics_toolkit` is a Python `>=3.8,<3.15` utility package with six public
+`analytics_toolkit` is a Python `>=3.10,<3.15` utility package with six public
 areas:
 
 - `analytics_toolkit.ab_utils`: AB-test metric comparison helpers.

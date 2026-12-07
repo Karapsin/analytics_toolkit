@@ -22,6 +22,10 @@ class Cursor:
     def fetchmany(self, size):
         self.fetches.append(size)
         self.description = [("id", 23)]
+        if self.name is not None and size == 0:
+            # Greenplum 6 reports no rows and drains the named portal.
+            self.rows.clear()
+            return []
         result, self.rows = self.rows[:size], self.rows[size:]
         return result
 
@@ -36,8 +40,12 @@ class Connection:
         self.rollbacks = 0
         self.commits = 0
 
-    def cursor(self, name=None):
+    def cursor(self, name=None, withhold=False):
+        assert not (name and self.autocommit and not withhold), (
+            "psycopg rejects WITHOUT HOLD in autocommit"
+        )
         cursor = Cursor(self, name)
+        cursor.withhold = withhold
         self.cursors.append(cursor)
         return cursor
 

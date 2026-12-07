@@ -21,16 +21,26 @@ _time_print_level = "info"
 _time_print_sink = "print"
 _time_print_clock: Callable[[], datetime] = datetime.now
 _time_print_private: ContextVar[bool] = ContextVar("time_print_private", default=False)
+_private_error_sink: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "private_error_sink", default=None
+)
 
 
 @contextmanager
-def _private_time_print() -> Iterator[None]:
+def _private_time_print(*, on_error: Callable[[str], None] | None = None) -> Iterator[None]:
     """Keep internal metadata diagnostics out of the caller's terminal/log sink."""
     token = _time_print_private.set(True)
+    sink_token = _private_error_sink.set(on_error) if on_error is not None else None
     try:
         yield
     finally:
         _time_print_private.reset(token)
+        if sink_token is not None:
+            _private_error_sink.reset(sink_token)
+
+
+def _diagnostics_are_private() -> bool:
+    return _time_print_private.get()
 
 
 @dataclass(frozen=True)
@@ -64,7 +74,16 @@ def time_print(
     """Print a timestamped message with optional filtering and context."""
 
     normalized_level = _normalize_time_print_level(level)
-    if _time_print_private.get() or not enabled or not _should_print_level(normalized_level):
+    if _time_print_private.get():
+        sink = _private_error_sink.get()
+        if (
+            enabled
+            and sink is not None
+            and _TIME_PRINT_LEVELS[normalized_level] >= _TIME_PRINT_LEVELS["warning"]
+        ):
+            sink(message)
+        return
+    if not enabled or not _should_print_level(normalized_level):
         return
 
     current_time = _time_print_clock()

@@ -6,8 +6,8 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import fields
-from datetime import datetime
-from threading import Event, Lock, Thread
+from datetime import datetime, timezone
+from threading import Event, Lock, RLock, Thread
 from time import time
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +21,7 @@ from analytics_toolkit.sql.execution.cancellation import (
     raise_if_cancelled,
 )
 
-from .journal_workers import cancel_metadata
+from .journal_workers import cancel_metadata, warn_metadata
 from .metadata_coverage import removed_by_parent, scope_keys
 from .metadata_ledger import MetadataLedger, ScanTicket
 from .metadata_listing import IncompleteMetadataError, listing_failure, listing_result
@@ -64,9 +64,14 @@ class BackgroundMetadata:
         self.identity_provider = identity_provider
         self.on_snapshot: Callable[[], None] | None = None
         self.context = context or {"catalog": default_catalog}
+        self._activated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self._history_tail_failed = False
         self.on_ddl: Callable[[dict[SnapshotKey, str]], None] | None = None
         self.on_objects: Callable[[list[Any]], None] | None = None
+        self.on_removed: Callable[[list[Any]], None] | None = None
         self._lock = Lock()
+        self.operation_lock = RLock()
+        self._extraction_locks: dict[SnapshotKey, Any] = {}
         self._persistence_lock = Lock()
         self._wake = Event()
         self._stopping = False
@@ -74,6 +79,7 @@ class BackgroundMetadata:
         self._scope = SqlCancellationScope()
         self._cancellations: list[Thread] = []
         self._snapshots: Snapshots = {}
+        self._volatile_snapshots: Snapshots = {}
         self.incomplete: set[SnapshotKey] = set()
         self._certified_absence: set[SnapshotKey] = set()
         self._unpersisted_incomplete: set[SnapshotKey] = set()
@@ -81,17 +87,20 @@ class BackgroundMetadata:
         self._load_persistence()
         self.incomplete = self.ledger.incomplete()
         self._ticket: ScanTicket | None = None
+        self._resume_scope: SnapshotKey | None = None
         self._history_sequence = self.ledger.checkpoint()
-        self._pending_scopes: set[SnapshotKey] = set()
+        self._history_initialized = self.journal is None or self.ledger.has_checkpoint()
+        self._pending_scopes = self.ledger.pending_user_scopes()
         self._seeded = False
         self._startup_gated = False
+        self._resumed_columns = False
         if self.journal is not None:
             # Old query history is evidence, not a request to rescan its objects.
             try:
                 history = self.journal.store(self.connection_key)
-                self._history_sequence = history.latest_completion_sequence()
+                self._initialize_history(history)
             except (OSError, sqlite3.Error, ValueError) as exc:
-                self.journal.warn(exc)
+                warn_metadata(self.journal, exc)
         self._heartbeat_stop = Event()
         self._heartbeat = Thread(target=self._renew_lease, daemon=True)
         self._thread = Thread(target=self._worker, name="sql-explorer-discovery", daemon=True)
@@ -101,11 +110,15 @@ class BackgroundMetadata:
             try:
                 self._snapshots = self.store.load()
             except Exception as exc:  # noqa: BLE001 -- cache is optional.
+                if self.journal:
+                    self.journal.metadata_warning(exc)
                 self.on_error(exc)
                 self.store = None
         try:
             self.ledger = MetadataLedger(self.store)
         except Exception as exc:  # noqa: BLE001 -- cache is optional.
+            if self.journal:
+                self.journal.metadata_warning(exc)
             self.on_error(exc)
             self.store = None
             self.ledger = MetadataLedger(None)
@@ -141,6 +154,15 @@ class BackgroundMetadata:
                 if schema is None:
                     return None
             return self._snapshots.get((kind, catalog, schema or ""))
+
+    def snapshot_copy(self) -> Snapshots:
+        with self._lock:
+            return dict(self._snapshots)
+
+    def extraction_lock(self, kind: str, catalog: str | None, schema: str | None) -> Any:
+        key = (kind, catalog or "", schema or "")
+        with self._lock:
+            return self._extraction_locks.setdefault(key, RLock())
 
     def invalidate(self) -> None:
         """Wake journal-driven discovery without discarding completed snapshots."""
@@ -218,10 +240,22 @@ class BackgroundMetadata:
             except (OSError, sqlite3.Error, ValueError):
                 if self.store is None:
                     raise
-                self.store = None
-                self.ledger = MetadataLedger(None)
+                self._switch_to_memory()
                 self.ledger.request_retry(tuple(self.incomplete))
             self._unpersisted_incomplete.difference_update(keys)
+
+    def _switch_to_memory(self) -> None:
+        """Retain active demand and the replay cursor when optional SQLite fails."""
+        keys = set(self._pending_scopes)
+        if self._resume_scope is not None:
+            keys.add(self._resume_scope)
+        self.store = None
+        self.ledger = MetadataLedger(None)
+        if self._history_initialized:
+            self.ledger.initialize_checkpoint(self._history_sequence)
+        self.ledger.request_retry(tuple(keys))
+        self._pending_scopes.update(keys)
+        self._wake.set()
 
     def stop(self) -> None:
         with self._lock:
@@ -308,8 +342,14 @@ class BackgroundMetadata:
 
     @_private_time_print()
     def record_listing(
-        self, kind: str, catalog: str | None, schema: str | None, names: tuple[str, ...]
-    ) -> None:
+        self,
+        kind: str,
+        catalog: str | None,
+        schema: str | None,
+        names: tuple[str, ...],
+        *,
+        expected_sequence: int | None = None,
+    ) -> bool:
         """Persist a complete interactive extraction without scheduling descendants."""
         key = (
             kind,
@@ -318,18 +358,27 @@ class BackgroundMetadata:
         )
         with self._lock:
             if self._stopping:
-                return
+                return False
             was_incomplete = bool(self.incomplete)
         try:
-            self.ledger.observed(key, names, time())
+            observed = self.ledger.observed(key, names, time(), expected_sequence=expected_sequence)
         except (OSError, sqlite3.Error, ValueError) as exc:
             if self.journal is not None:
                 self.journal.warn(exc)
             self.on_error(exc)
+            self._volatile_snapshots[key] = names
+        else:
+            self._volatile_snapshots.pop(key, None)
+            if observed is False:
+                with self._lock:
+                    self._snapshots = self._merged_snapshots()
+                self._notify_snapshot(was_incomplete=was_incomplete)
+                return False
         with self._lock:
             self._complete_scope(key, names)
         self._publish(key, names, self._generation, persist=False)
         self._notify_snapshot(was_incomplete=was_incomplete)
+        return True
 
     def _complete_scope(self, key: SnapshotKey, names: tuple[str, ...]) -> None:
         removed = {
@@ -345,15 +394,31 @@ class BackgroundMetadata:
     @_private_time_print()
     def _consume_history(self) -> None:
         try:
-            self._read_history()
+            with self.operation_lock:
+                self._read_history()
         except (OSError, sqlite3.Error, ValueError) as exc:
             if self.journal:
                 self.journal.warn(exc)
+
+    def _initialize_history(self, store: Any) -> None:
+        if not self._history_initialized:
+            try:
+                sequence = (
+                    store.completion_sequence_before(self._activated_at)
+                    if self._history_tail_failed
+                    else store.latest_completion_sequence()
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                self._history_tail_failed = True
+                raise
+            self._history_sequence = self.ledger.initialize_checkpoint(sequence)
+            self._history_initialized = True
 
     def _read_history(self) -> None:
         if self.journal is None:
             return
         store = self.journal.store(self.connection_key)
+        self._initialize_history(store)
         while not self._stopping:
             events = store.completed_since(self._history_sequence, HISTORY_PAGE_SIZE)
             for event in events:
@@ -381,8 +446,24 @@ class BackgroundMetadata:
                 )
                 self._history_sequence = event["sequence"]
                 self._pending_scopes.update(scopes)
+                removed = [
+                    obj
+                    for obj in objects
+                    if any(
+                        statement["action"] == "drop"
+                        and any(
+                            raw.get("name") == obj[3]
+                            and (not raw.get("schema") or raw["schema"] == obj[2])
+                            and (not raw.get("catalog") or raw["catalog"] == obj[1])
+                            for raw in statement.get("targets", statement["objects"])
+                        )
+                        for statement in event["statements"]
+                    )
+                ]
+                if removed and self.on_removed is not None:
+                    self.on_removed(removed)
                 if objects and self.on_objects is not None:
-                    self.on_objects(objects)
+                    self.on_objects([obj for obj in objects if obj not in removed])
                 if self.on_ddl and any(reason == "ddl" for reason in scopes.values()):
                     invalidations = dict(scopes)
                     for kind, catalog, schema, _name in objects:
@@ -423,6 +504,20 @@ class BackgroundMetadata:
                     self.on_error(exc)
 
     def _discover(self, generation: int) -> bool:
+        return self._discover_locked(generation)
+
+    def _merged_snapshots(self) -> Snapshots:
+        saved = self.store.load() if self.store is not None else {}
+        return {
+            key: names
+            for key, names in {**saved, **self._volatile_snapshots}.items()
+            if not any(
+                removed_by_parent(key, parent, values)
+                for parent, values in self._volatile_snapshots.items()
+            )
+        }
+
+    def _discover_locked(self, generation: int) -> bool:
         with self._lock:
             if self._startup_gated:
                 return False
@@ -430,7 +525,7 @@ class BackgroundMetadata:
         self._retry_unpersisted()
         if self.store is not None:
             with self._lock:
-                self._snapshots = self.store.load()
+                self._snapshots = self._merged_snapshots()
                 was_incomplete = bool(self.incomplete)
                 self.incomplete = self.ledger.incomplete() | self._unpersisted_incomplete
             self._notify_snapshot(was_incomplete=was_incomplete)
@@ -439,17 +534,24 @@ class BackgroundMetadata:
                 self._deferred_incomplete.discard((kind, catalog, schema))
                 self.note_incomplete(kind, catalog, schema)
         self._consume_history()
+        self._resume_columns()
         self._seed()
         ticket = self.ledger.claim(time(), keys=tuple(self._pending_scopes))
         if ticket is None:
             return False
         self._ticket = ticket
+        self._resume_scope = ticket.key
         self._pending_scopes.discard(ticket.key)
         try:
-            result = self._read_listing(ticket)
-            raise_if_cancelled()
-            self._consume_history()
-            self._finish_listing(ticket, result, generation)
+            with self.extraction_lock(*ticket.key):
+                if not self.ledger.owns(ticket):
+                    self._resume_scope = None
+                    return True
+                result = self._read_listing(ticket)
+                raise_if_cancelled()
+                with self.operation_lock:
+                    self._consume_history()
+                    self._finish_listing(ticket, result, generation)
         except AsyncSqlCancelled:
             self.ledger.failed(ticket, time(), cancelled=True)
             raise
@@ -464,7 +566,13 @@ class BackgroundMetadata:
             self.on_error(listing_failure(exc))
         finally:
             self._ticket = None
+        self._resume_scope = None
         return True
+
+    def _resume_columns(self) -> None:
+        if not self._resumed_columns and self.on_objects is not None and self.store is not None:
+            self._resumed_columns = True
+            self.on_objects([("table", *json.loads(key)) for key in self.store.stale_column_keys()])
 
     def _read_listing(self, ticket: ScanTicket) -> tuple[str, ...]:
         kind, catalog, schema = ticket.key
@@ -495,7 +603,19 @@ class BackgroundMetadata:
             current = (
                 not self._stopping and not self._scope.cancelled and generation == self._generation
             )
-            finished = current and self.ledger.finish(ticket, names, time())
+            try:
+                finished = current and self.ledger.finish(ticket, names, time())
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                if self.store is None:
+                    raise
+                if self.journal:
+                    self.journal.metadata_warning(exc)
+                self.on_error(exc)
+                self._switch_to_memory()
+                self.ledger.observed(ticket.key, names, time())
+                self._pending_scopes.discard(ticket.key)
+                self._volatile_snapshots[ticket.key] = names
+                finished = current
             was_incomplete = bool(self.incomplete)
             if finished:
                 self._complete_scope(ticket.key, names)
@@ -536,8 +656,7 @@ class BackgroundMetadata:
                 if not self._scope.cancelled:
                     self.on_error(exc)
                     if self.store and isinstance(exc, (OSError, sqlite3.Error, ValueError)):
-                        self.store = None
-                        self.ledger = MetadataLedger(None)
+                        self._switch_to_memory()
 
 
 @_private_time_print()

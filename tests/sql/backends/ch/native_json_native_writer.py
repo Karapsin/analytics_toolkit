@@ -53,25 +53,13 @@ def _source_carrier(member, value):
 
 
 def _source_value(stream, member, value):
-    if member.startswith("Map("):
+    if member.startswith(("Map(", "Array(")):
         chunks = []
         output = BufferedSocketWriter(SimpleNamespace(sendall=chunks.append), 1024)
         column = get_column_by_spec(member, {"context": native_context()})
         column.write_data([value], output)
         output.flush()
         stream.write(b"".join(chunks))
-    elif member.startswith("Array("):
-        write_binary_uint64(len(value), stream)
-        child = member[6:-1]
-        if child.startswith("Nullable("):
-            stream.write(bytes(int(item is None) for item in value))
-            child = child[9:-1]
-        for item in value:
-            _source_value(
-                stream,
-                child,
-                "" if item is None and child == "String" else 0 if item is None else item,
-            )
     elif member == "String":
         write_binary_str(value, stream)
     else:
@@ -313,6 +301,12 @@ def test_native_json_replay_old_v2_writer_rejects_integer_outside_int64_range(va
         ("Array(Nullable(Bool))", [True, None, False], [True, False], "Array(Nullable(Bool))"),
         ("Array(Nullable(Bool))", [None, None], [None, None], "Array(Nullable(String))"),
         ("Array(Nullable(String))", ["a", None], ["a", None], "Array(Nullable(String))"),
+        (
+            "Array(Array(Nullable(Int64)))",
+            [[7, None], [-7, 1]],
+            [[7, 0], [-7, 1]],
+            "Array(Array(Nullable(Int64)))",
+        ),
     ],
 )
 def test_native_json_replay_array_sql_matches_actual_preparation_and_v2_writer(

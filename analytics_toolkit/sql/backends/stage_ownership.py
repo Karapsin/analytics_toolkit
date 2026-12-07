@@ -46,6 +46,11 @@ def drop_owned_resource(
 
             drop_created_resource(adapter, connection, resource)
             return
+        if resource.backend == "trino":
+            from .trino.created_resources import drop_created_resource  # noqa: PLC0415
+
+            drop_created_resource(adapter, connection, resource)
+            return
         raise CreatedResourceChangedError(resource_retention_message(resource))
     from analytics_toolkit.sql.core.identifiers import (  # noqa: PLC0415 -- registry cycle.
         TableIdentifier,

@@ -210,10 +210,20 @@ def test_drop_certification_does_not_swallow_native_catalog_permission_failure(d
         [(1,)],
         [(1, 123)],
         [("bad-position", "Ordinary")],
+        [(True, "Ordinary")],
+        [(1.5, "Ordinary")],
         [(1, "Ordinary"), (1, "Ordinary")],
         [(2, "Ordinary")],
     ],
-    ids=["missing-engine", "nontext-engine", "invalid-position", "duplicate", "foreign-position"],
+    ids=[
+        "missing-engine",
+        "nontext-engine",
+        "invalid-position",
+        "bool-position",
+        "fractional-position",
+        "duplicate",
+        "foreign-position",
+    ],
 )
 def test_zero_uuid_drop_rejects_unverifiable_database_engine_rows(drop_context, engine_rows):
     state, connection = drop_context
@@ -255,13 +265,14 @@ def test_local_only_drop_rejects_verified_remote_resource_before_mutation(
     assert all(client.closed and client.close_calls == 1 for client in state.opened)
 
 
-def test_drop_certification_requires_uuid_and_ddl_occupancy_to_agree(drop_context):
+@pytest.mark.parametrize("missing", ["one", "all"])
+def test_drop_certification_requires_uuid_and_ddl_occupancy_to_agree(drop_context, missing):
     state, connection = drop_context
     state.clusters["storage"] = (state.coordinator, state.remote)
     observed = _replace_rows(
         state,
         lambda query: _catalog_fields(query, ("_shard_num", "uuid"), _PHYSICAL),
-        lambda rows: rows[1:],
+        lambda rows: rows[1:] if missing == "one" else [],
     )
     _reject_without_mutation(state, lambda: certify_explicit_drop(connection, _PHYSICAL, "storage"))
     assert observed

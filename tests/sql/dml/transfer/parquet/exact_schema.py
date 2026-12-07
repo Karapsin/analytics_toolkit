@@ -68,7 +68,7 @@ def test_picosecond_timestamps_keep_exact_text_in_physical_parquet_stage(zoned, 
     with fsspec.open(f"{location}/part-00000.parquet", "rb") as stream:
         table = pq.read_table(pa.BufferReader(stream.read()))
     assert table.schema.field("event_at").type == pa.string()
-    expected = "1970-01-01T00:00:00.123456789012" + ("+00:00" if zoned else "")
+    expected = "1970-01-01 00:00:00.123456789012" + (" UTC" if zoned else "")
     assert table.column("event_at").to_pylist() == [expected, None]
     assert value.ticks == 123456789012
 
@@ -78,7 +78,7 @@ def assert_exact(table):
     assert table.column("id").to_pylist() == [2**53 + 1, None]
     assert table.column("amount").to_pylist() == [Decimal("12345678901234567890.123456789"), None]
     assert table.column("uuid").to_pylist() == [str(UUID(int=1)), None]
-    assert table.column("event_at").to_pylist() == ["2024-01-01T00:00:00.123456+00:00", None]
+    assert table.column("event_at").to_pylist() == ["2024-01-01 00:00:00.123456 UTC", None]
 
 
 def test_every_parquet_column_uses_resolved_physical_stage_type() -> None:
@@ -151,7 +151,10 @@ def test_same_trino_quoted_row_fields_survive_actual_parquet_round_trip() -> Non
     )
     batch = RowBatch(["payload"], [({"MixedCase": 2**53 + 1, "Spaced Name": [UUID(int=1), None]},)])
     table = row_batch_to_arrow_table(pa, batch, column_types=types)
-    assert table.schema.field("payload").type.names == ["MixedCase", "Spaced Name"]
+    assert [field.name for field in table.schema.field("payload").type] == [
+        "MixedCase",
+        "Spaced Name",
+    ]
     target = io.BytesIO()
     pq.write_table(table, target)
     recovered = pq.read_table(pa.BufferReader(target.getvalue()))

@@ -173,6 +173,9 @@ services:
       CLICKHOUSE_USER: integration
       CLICKHOUSE_PASSWORD: integration
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${SQL_INTEGRATION_CLICKHOUSE_REPLICA_PORT:-18124}:8123"
+      - "127.0.0.1:${SQL_INTEGRATION_CLICKHOUSE_REPLICA_NATIVE_PORT:-19002}:9000"
     volumes:
       - ./clickhouse/config.d/integration-cluster.xml:/etc/clickhouse-server/config.d/integration-cluster.xml:ro
       - ./clickhouse/replica-02.xml:/etc/clickhouse-server/config.d/replica-02.xml:ro

@@ -6,7 +6,6 @@ import json
 from typing import TYPE_CHECKING
 
 from analytics_toolkit.sql.backends.key_frames import converted_key_column, owned_key_frame
-from analytics_toolkit.sql.backends.native_values import source_key_validation_frame
 from analytics_toolkit.sql.core.exact_values import encode_value, is_null
 
 if TYPE_CHECKING:
@@ -31,9 +30,10 @@ def validate_source_keys(
     validator: Callable[[pd.DataFrame, list[str] | None], None],
 ) -> None:
     """Reject identical raw inputs early without conflating distinct clock representations."""
+    del backend
     if not key_columns:
         return
-    validate_key_nulls(source_key_validation_frame(df, key_columns, backend), key_columns)
+    validate_key_nulls(df, key_columns)
 
     def prepare_column(_name: str, values: pd.Series) -> pd.Series:
         if not len(values):

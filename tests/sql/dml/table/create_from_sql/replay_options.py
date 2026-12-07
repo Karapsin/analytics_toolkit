@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 from analytics_toolkit.sql.dml.load.load_sql_table import AmbiguousTableLoadError
 from analytics_toolkit.sql.dml.table.create_table_from_sql import create_table_from_sql
+from requests.exceptions import ConnectionError as DriverConnectionError
 from sqlglot import exp, parse_one
-from trino.exceptions import TrinoConnectionError, TrinoUserError
+from trino.exceptions import TrinoUserError
 
 from tests.sql._support.query_replay_options import gp_replay_target, trino_replay_target
 
@@ -126,7 +127,7 @@ def test_query_replay_options_private_driver_diagnostic_never_enters_retry_logs(
     database = trino_replay_target(
         monkeypatch, write_sql_connections, tmp_path, rows=rows, native="VARCHAR"
     )
-    database.failures.append(TrinoConnectionError("driver rejected selected value " + private))
+    database.failures.append(DriverConnectionError("driver rejected selected value " + private))
 
     result = _create("trino", native="VARCHAR")
 

@@ -16,8 +16,14 @@ def execute_source_setup(adapter: Any, connection: Any, statements: list[str]) -
     """Keep Greenplum setup in its transaction until schema inspection or CTAS."""
     sql = ";\n".join(statements)
     if adapter.backend == "gp":
+        from .gp.discarded_results import execute_and_discard  # noqa: PLC0415 -- selected backend.
+
         with cursor_scope(connection) as cursor:
-            run_timed_query(adapter.backend, lambda: cursor.execute(sql), phase="setup")
+            run_timed_query(
+                adapter.backend,
+                lambda: execute_and_discard(connection, cursor, sql),
+                phase="setup",
+            )
         return
     adapter.execute_sql(
         connection,

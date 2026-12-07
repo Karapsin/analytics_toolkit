@@ -168,7 +168,7 @@ The editor displays line numbers, keeps its vertical scrollbar on the right,
 shows the active one-based line and column in its lower-right corner without
 covering the first editor rows, applies SQL syntax
 highlighting, and keeps long SQL lines unwrapped. The `tui` extra installs the Textual 0.73 legacy parser
-stack on Python 3.8–3.12 and Textual 0.89 with `tree-sitter-sql` on Python
+stack on Python 3.10–3.12 and Textual 0.89 with `tree-sitter-sql` on Python
 3.13–3.14, so highlighting is available on every supported Python version. If
 a parser installation is damaged or cannot load, the editor still opens
 without highlighting and remains editable.
@@ -302,10 +302,10 @@ Metadata failures remain in private diagnostics; they do not open error panes or
 replace notices in the terminal interface. A failed lookup keeps saved names.
 
 Table completion is available only after `FROM`, `JOIN`, `UPDATE`, or `INTO`.
-There is no minimum table-name prefix length. Saved snapshots are filtered
-locally; without a snapshot, Tab requests names using the complete typed prefix
-in the current catalog/database/schema. Prefixes match literally, ignoring case;
-characters such as `%` and `_` do not act as SQL wildcards. An empty prefix lists
+There is no minimum table-name prefix length. When a namespace has no saved
+snapshot, Tab requests its complete table listing. Explorer saves the listing
+and filters it locally for the typed prefix. Prefixes match literally, ignoring
+case. Characters such as `%` and `_` do not act as SQL wildcards. An empty prefix lists
 all names in that scope. Saved scoped listings are filtered locally without
 time-based refresh. A catalog,
 database, or schema change permits a new lookup; changing the SQL clause or
@@ -344,7 +344,8 @@ without executing the editor SQL. This requires SELECT access and may read one
 row, whose values are discarded. Empty tables still provide column names.
 ClickHouse probes include materialized and alias columns; HTTP connections use
 JSON metadata so empty results retain their names. A failed probe, or one exceeding
-five seconds, is cancelled before a fresh metadata-only fallback. Failures remain
+five seconds, triggers cancellation and closure requests plus a fresh metadata-only
+fallback. An unresponsive probe driver cannot block that fallback. Failures remain
 in private diagnostics rather than terminal error notices. Successfully extracted
 column names are saved and reused across launches without timer expiry; successful
 user SQL updates the affected table's metadata. Frequency ranking uses accepted
@@ -767,10 +768,10 @@ Package updates reuse the same version-independent paths. Supported storage
 upgrades migrate in place transactionally, preserving actions, submissions,
 search, and exports; the SQLite storage version is independent of export version 1.
 Successful actions include an opaque connection fingerprint and namespace defaults
-for metadata refresh scheduling. An ordered completion feed supports incremental
-replay after a restart without repeatedly loading historical SQL text. Legacy
-records without sufficient namespace context contribute only unambiguous object
-references. SQLite
+for metadata refresh scheduling. Refresh work is scoped to already used objects.
+Startup reads the top-level namespace listing and uses saved descendant metadata
+when those scopes are requested. Opening old journal entries does not trigger
+metadata discovery. SQLite
 uses WAL mode and may create adjacent `-wal` and `-shm` files. Short transactions
 and a bounded busy timeout allow independent Explorer workers to share an alias's
 history. Database failures produce a deduplicated warning without blocking SQL or

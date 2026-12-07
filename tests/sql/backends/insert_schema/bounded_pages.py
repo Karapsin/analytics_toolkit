@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.gp import insert as gp
 from analytics_toolkit.sql.backends.trino import insert as trino
 
@@ -57,14 +58,32 @@ def test_gp_late_encoding_failure_rolls_back_all_pages(monkeypatch):
 
 
 def test_trino_dataframe_rows_are_not_materialized_before_first_page(monkeypatch):
-    batch = pd.DataFrame({"id": [1, 2, 3]})
-    captured = []
+    batch = pd.DataFrame({"id": [1, 2, 3, 4, 5]})
+    produced = []
+    submitted = []
+    original = pd.DataFrame.itertuples
 
-    def insert(*args, **kwargs):
-        rows = args[4]
-        assert not isinstance(rows, list)
-        captured.extend(rows)
+    def rows(frame, *args, **kwargs):
+        for row in original(frame, *args, **kwargs):
+            produced.append(row)
+            yield row
 
-    monkeypatch.setattr(trino, "insert_rows", insert)
-    trino.insert_dataframe_batch(object(), object(), "target", batch)
-    assert captured == [(1,), (2,), (3,)]
+    class Cursor:
+        def execute(self, _query, params):
+            assert len(produced) == len(submitted) + len(params)
+            assert len(params) <= 2
+            submitted.extend(params)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pd.DataFrame, "itertuples", rows)
+    trino.insert_dataframe_batch(
+        get_backend_adapter("trino"),
+        SimpleNamespace(cursor=Cursor),
+        "target",
+        batch,
+        target_column_types={"id": "BIGINT"},
+        trino_insert_chunk_size=2,
+    )
+    assert submitted == [1, 2, 3, 4, 5]

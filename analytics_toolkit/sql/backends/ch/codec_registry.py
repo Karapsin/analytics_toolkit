@@ -69,7 +69,7 @@ class _HTTPRegistry:
         if instance is None:
             instance = self.registry.type_cache.get(native)
         selected = type(instance) if instance is not None else self.registry.type_map.get(base)
-        if selected is not original:
+        if original is None or selected is not original:
             return _issue("HTTP", native)
         key = (native, id(instance))
         if key in self.seen:

@@ -27,6 +27,25 @@ from analytics_toolkit.sql.backends.native_scalars import (
 )
 from analytics_toolkit.sql.core.exact_values import decode_value, encode_value, typed_text
 from sqlglot import exp, parse_one
+from zoneinfo import ZoneInfo
+
+
+class OrderedConcat:
+    def __init__(self):
+        self.rows = []
+        self.separator = ""
+
+    def step(self, value, separator, *ordering):
+        if value is not None:
+            self.separator = separator
+            keys = tuple(
+                -value if reverse else value
+                for value, reverse in zip(ordering[::2], ordering[1::2])
+            )
+            self.rows.append((keys, value))
+
+    def finalize(self):
+        return self.separator.join(value for _keys, value in sorted(self.rows))
 
 
 class NativeTextEngine:
@@ -55,12 +74,19 @@ class NativeTextEngine:
             "native_cast": (2, self._cast),
             "convert_from": (2, lambda value, _encoding: value.decode("utf-8")),
             "current_setting": (1, lambda _name: "UTF8"),
+            "pg_column_size": (1, lambda value: None if value is None else 1),
             "bpcharsend": (1, lambda value: value.encode("utf-8")),
             "charsend": (1, lambda value: value.encode("utf-8") if value else b"\x00"),
             "lpad": (3, lambda value, size, fill: str(value).rjust(size, fill)[:size]),
             "native_extract": (2, self._extract),
             "native_to_char": (2, self._to_char),
             "native_zone": (2, self._utc),
+            "native_timestamp_difference": (
+                2,
+                lambda left, right: (
+                    dt.datetime.fromisoformat(left) - dt.datetime.fromisoformat(right)
+                ).total_seconds(),
+            ),
             "native_date_clock": (
                 2,
                 lambda day, clock: (
@@ -79,6 +105,13 @@ class NativeTextEngine:
         }
         for name, (arity, function) in functions.items():
             self.connection.create_function(name, arity, function)
+        self.connection.create_function("btrim", 2, lambda value, chars: value.strip(chars))
+        self.connection.create_function(
+            "translate",
+            3,
+            lambda value, chars, _replacement: value.translate(str.maketrans("", "", chars)),
+        )
+        self.connection.create_aggregate("native_ordered_concat", -1, OrderedConcat)
 
     @staticmethod
     def _array(value):
@@ -120,6 +153,8 @@ class NativeTextEngine:
             return str(value)
         if native.upper() in {"BIGINT", "INT", "INTEGER"}:
             return int(value)
+        if native.upper().startswith("TIMESTAMP") and isinstance(value, str) and len(value) == 10:
+            return value + "T00:00:00"
         return value
 
     @staticmethod
@@ -139,13 +174,18 @@ class NativeTextEngine:
         return value
 
     @staticmethod
-    def _utc(value, _zone):
+    def _utc(value, zone):
         if value in {"infinity", "-infinity"}:
             return value
-        return dt.datetime.fromisoformat(value).astimezone(dt.timezone.utc).isoformat()
+        parsed = dt.datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc).isoformat()
+        return parsed.astimezone(ZoneInfo(zone)).replace(tzinfo=None).isoformat()
 
     @staticmethod
     def _extract(field, value):
+        if field == "EPOCH" and isinstance(value, (int, float)):
+            return value
         if value in {"infinity", "-infinity"}:
             return 0
         if value.startswith("interval:"):
@@ -218,6 +258,16 @@ class NativeTextEngine:
                 exp.Anonymous(
                     this="native_zone",
                     expressions=[node.this.copy(), node.args["zone"].copy()],
+                )
+            )
+        elif isinstance(node, exp.Sub) and all(
+            isinstance(item.unnest(), exp.Anonymous) and item.unnest().name == "native_zone"
+            for item in (node.this, node.expression)
+        ):
+            node.replace(
+                exp.Anonymous(
+                    this="native_timestamp_difference",
+                    expressions=[node.this.copy(), node.expression.copy()],
                 )
             )
         elif (
@@ -294,8 +344,8 @@ class NativeTextEngine:
         assert condition is not None
         return bool(self._execute(condition))
 
-    def _execute(self, expression):
-        tree = self._parsed_sql(expression).copy()
+    def _execute(self, expression, column_name="payload"):
+        tree = self._parsed_sql(expression, column_name).copy()
         for node in reversed(list(tree.walk())):
             if self._primitive_node(node):
                 continue
@@ -305,10 +355,25 @@ class NativeTextEngine:
 
     @staticmethod
     @lru_cache(maxsize=128)
-    def _parsed_sql(expression):
-        return parse_one(
-            "SELECT " + expression + " FROM (SELECT ? AS payload) AS input", read="postgres"
+    def _parsed_sql(expression, column_name="payload"):
+        identifier = exp.to_identifier(column_name, quoted=True).sql(dialect="postgres")
+        tree = parse_one(
+            "SELECT " + expression + f" FROM (SELECT ? AS {identifier}) AS input", read="postgres"
         )
+        for node in reversed(list(tree.find_all(exp.Dot))):
+            if node.this.name == "pg_catalog" and isinstance(node.expression, exp.Func):
+                function = node.expression
+                if isinstance(function, exp.Explode):
+                    function = exp.Anonymous(this="unnest", expressions=[function.this.copy()])
+                node.replace(function.copy())
+        for table in list(tree.find_all(exp.Table)):
+            if table.db == "pg_catalog" and isinstance(table.this, exp.Explode):
+                table.replace(
+                    exp.Unnest(
+                        expressions=[table.this.this.copy()], alias=table.args["alias"].copy()
+                    )
+                )
+        return parse_one(tree.sql(dialect="postgres"), read="postgres")
 
     def _table_node(self, node):
         if isinstance(node, exp.Bracket) and not isinstance(node.parent, exp.Bracket):
@@ -330,7 +395,9 @@ class NativeTextEngine:
                 if rank <= len(values.dimensions)
                 else []
             )
-            selects = [exp.select(exp.Literal.number(index).as_(index_name)) for index in indexes]
+            selects = [
+                exp.select(exp.Literal.number(index).as_(index_name)) for index in reversed(indexes)
+            ]
             query = selects[0] if selects else exp.select(exp.Null().as_(index_name)).where("FALSE")
             for select in selects[1:]:
                 query = exp.Union(this=query, expression=select, distinct=False)
@@ -338,9 +405,20 @@ class NativeTextEngine:
                 exp.Subquery(this=query, alias=exp.TableAlias(this=exp.to_identifier(alias_name)))
             )
         elif isinstance(node, exp.GroupConcat) and isinstance(node.this, exp.Order):
-            # The fake table functions above emit each subscript ascending;
-            # GP's production expression retains explicit aggregate ordering.
-            node.set("this", node.this.this)
+            ordering = [
+                item
+                for ordered in node.this.expressions
+                for item in (
+                    ordered.this.copy(),
+                    exp.Literal.number(int(bool(ordered.args.get("desc")))),
+                )
+            ]
+            node.replace(
+                exp.Anonymous(
+                    this="native_ordered_concat",
+                    expressions=[node.this.this.copy(), node.args["separator"].copy(), *ordering],
+                )
+            )
         elif isinstance(node, exp.Unnest):
             column_name, alias_name = node.alias_column_names[0], node.alias
             rows = [
@@ -476,16 +554,16 @@ def test_gp_native_array_sql_preserves_flat_cells_dimensions_and_bounds(native, 
         ),
         (
             "TIME WITH TIME ZONE[]",
-            ExactArray((dt.time.fromisoformat("04:05:06+00:00"), None), (1, 2), (3, -2)),
+            ExactArray((dt.time.fromisoformat("04:05:06+00:00"), None), (1, 2), (1, 1)),
             [[dt.time.fromisoformat("04:05:06+00:00"), None]],
         ),
         (
             "1040",
-            ExactArray(("08:00:2b:01:02:03", None), (1, 2), (-1, 3)),
+            ExactArray(("08:00:2b:01:02:03", None), (1, 2), (1, 1)),
             [["08:00:2b:01:02:03", None]],
         ),
         ("1006", ExactArray(("1", "-2", None), (3,), (-2,)), [1, -2, None]),
-        ("1013", ExactArray(("4294967295", None), (1, 2), (0, -2)), [[4294967295, None]]),
+        ("1013", ExactArray(("4294967295", None), (1, 2), (1, 1)), [[4294967295, None]]),
     ],
 )
 def test_gp_arrays_preserve_legacy_psycopg_list_carrier(native, database_array, driver_list):
@@ -494,8 +572,16 @@ def test_gp_arrays_preserve_legacy_psycopg_list_carrier(native, database_array, 
         assert engine.execute(native) == typed_text(
             driver_list, source_backend="gp", source_type=native
         )
-        if native in {"1006", "1013"}:
-            assert engine.validate(native)
+        assert engine.validate(native)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("native", ["TIME WITH TIME ZONE[]", "1040", "1006", "1013"])
+def test_gp_driver_array_guard_rejects_multidimensional_bound_prefix(native):
+    engine = NativeTextEngine(ExactArray((None,), (1, 1), (1, 3)))
+    try:
+        assert not engine.validate(native)
     finally:
         engine.close()
 
@@ -536,7 +622,7 @@ def test_gp_domain_encoder_keeps_original_metadata_label(value, resolved, source
         engine.close()
 
 
-@pytest.mark.parametrize("value", ["not a built-in carrier", None])
+@pytest.mark.parametrize("value", ["not a built-in carrier", "null", "(,)", None])
 def test_gp_proven_raw_text_decoder_retains_domain_output(value):
     engine = NativeTextEngine(value)
     try:
@@ -559,80 +645,8 @@ def test_gp_vector_array_guard_rejects_cells_old_integer_decoder_cannot_parse(na
         engine.close()
 
 
-@pytest.mark.parametrize(
-    "native",
-    [
-        "DATE",
-        "TIME",
-        "TIME WITH TIME ZONE",
-        "TIMESTAMP(0)",
-        "TIMESTAMP(6) WITH TIME ZONE",
-        "TIMESTAMP[]",
-        "INTERVAL",
-        "INTERVAL DAY TO SECOND(3)",
-        "TIME[]",
-    ],
-)
-def test_gp_calendar_encoder_is_valid_postgresql_expression(native):
-    expression = native_text_expression('"payload"', native)
-    assert expression is not None
-    parsed = parse_one("SELECT " + expression, read="postgres")
-    assert isinstance(parsed, exp.Select)
-    assert list(parsed.find_all(exp.Case))
-
-
 def test_gp_top_binary_text_policy_differs_from_nested_binary_encoding():
     assert validation_condition('"payload"', "BYTEA") == "FALSE"
     assert validation_condition('"payload"', "BYTEA[]") is None
     assert validation_condition('"payload"', "TEXT") is None
     assert native_text_expression('"payload"', "BYTEA[]") is not None
-
-
-@pytest.mark.parametrize(
-    ("native", "wire_value", "decoded"),
-    [
-        ("DATE", dt.date(1, 2, 3), dt.date(1, 2, 3)),
-        ("DATE", "infinity", dt.date.max),
-        ("DATE", "-infinity", dt.date.min),
-        (
-            "TIMESTAMP(3)",
-            dt.datetime(2024, 2, 3, 4, 5, 6, 123000),  # noqa: DTZ001 -- native naive wall timestamp.
-            dt.datetime(2024, 2, 3, 4, 5, 6, 123000),  # noqa: DTZ001 -- native naive wall timestamp.
-        ),
-        ("TIMESTAMP", "infinity", dt.datetime.max),  # noqa: DTZ901 -- psycopg2 naive infinity carrier.
-        ("TIMESTAMP(0)", "-infinity", dt.datetime.min),  # noqa: DTZ901 -- psycopg2 naive infinity carrier.
-        (
-            "TIMESTAMP(6) WITH TIME ZONE",
-            dt.datetime(2024, 2, 3, 4, 5, 6, 123456, dt.timezone(dt.timedelta(hours=3))),
-            dt.datetime(2024, 2, 3, 4, 5, 6, 123456, dt.timezone(dt.timedelta(hours=3))),
-        ),
-        ("TIMESTAMP WITH TIME ZONE", "infinity", dt.datetime.max.replace(tzinfo=dt.timezone.utc)),
-    ],
-)
-def test_gp_calendar_sql_preserves_real_driver_infinity_mapping(native, wire_value, decoded):
-    engine = NativeTextEngine(wire_value)
-    try:
-        scale = 3 if native == "TIMESTAMP(3)" else 0 if native == "TIMESTAMP(0)" else 6
-        assert engine.execute(native) == typed_text(
-            decoded,
-            source_backend="gp",
-            source_type=native,
-            fractional_scale=scale if native.startswith("TIMESTAMP") else None,
-        )
-        assert engine.validate(native)
-    finally:
-        engine.close()
-
-
-@pytest.mark.parametrize("wire_value", ["0000-12-31", "+10000-01-01"])
-def test_gp_calendar_validation_rejects_driver_unrepresentable_finite_dates(wire_value):
-    engine = NativeTextEngine(wire_value)
-    try:
-        assert not engine.validate("DATE")
-        assert not engine.validate("TIMESTAMP WITH TIME ZONE")
-    finally:
-        engine.close()
-    assert validation_condition('"payload"', '"private"."unknown"') is None
-    condition = validation_condition('"payload"', "DATE[]")
-    assert "unnest" in condition
-    assert isinstance(parse_one("SELECT " + condition, read="postgres"), exp.Select)

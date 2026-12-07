@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from analytics_toolkit.sql_explorer.app import SqlExplorerApp
@@ -32,6 +33,7 @@ def test_namespace_completion_leaves_caret_ready_for_qualification(
     async def exercise() -> None:
         session = FakeSession()
         session.database.backend = backend
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
@@ -44,7 +46,7 @@ def test_namespace_completion_leaves_caret_ready_for_qualification(
             names = ("iceberg", "iceland") if is_catalog else ("sandbox", "sales")
             expected = names[0]
             available = (expected,) if mode.endswith("single") else names
-            initial = () if mode.startswith("async") else available
+            initial = None if mode.startswith("async") else available
             if is_catalog:
                 stub.catalogs = initial
             else:
@@ -94,9 +96,11 @@ def test_star_shortcut_accepts_missing_or_extra_trailing_whitespace() -> None:
     asyncio.run(exercise())
 
 
-def test_table_results_replace_namespace_spacing_and_keywords_keep_spaces() -> None:
+def test_table_and_namespace_results_share_menu_and_keep_insertion_spacing() -> None:
     async def exercise() -> None:
-        app = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
             stub.schemas[None] = ("sample_schema", "sample_other")
@@ -109,6 +113,15 @@ def test_table_results_replace_namespace_spacing_and_keywords_keep_spaces() -> N
             stub.table_cache = ("sample_table", "sample_table_two")
             app._receive_completion(
                 CompletionResult(app._completion_at_cursor().request, 1, stub.table_cache)
+            )
+            assert set(workspace.completion_menu.suggestions) == {
+                "sample_other.",
+                "sample_schema.",
+                "sample_table",
+                "sample_table_two",
+            }
+            workspace.completion_menu.highlighted = workspace.completion_menu.suggestions.index(
+                "sample_table"
             )
             await pilot.press("tab")
             assert editor.text == "select * from sample_table "

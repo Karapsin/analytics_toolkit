@@ -46,7 +46,7 @@ def test_public_load_cleanup_keeps_a_recreated_target_generation(
             raise failure
         return state.open(config, **kwargs)
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", open_publication)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", open_publication)
     frame = pd.DataFrame({"id": [1]})
     original_frame = frame.copy(deep=True)
 

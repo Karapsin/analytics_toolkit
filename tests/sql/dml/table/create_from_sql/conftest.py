@@ -29,5 +29,5 @@ def _owned_query_driver_boundaries(monkeypatch):
             cursor.casters[oid] = caster
 
     for backend in ("gp", "trino", "ch"):
-        monkeypatch.setattr(get_backend_adapter(backend), "open_connection", open_unowned)
+        monkeypatch.setitem(vars(get_backend_adapter(backend)), "open_connection", open_unowned)
     monkeypatch.setattr(extensions, "register_type", register)

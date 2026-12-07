@@ -277,6 +277,19 @@ def test_unsupported_temporal_type_is_not_encoded(native):
 
 
 @pytest.mark.parametrize(
+    "inner", ["TIMESTAMP(9)", "TIMESTAMP(12) WITH TIME ZONE", "INTERVAL DAY TO SECOND"]
+)
+def test_nested_temporal_ranges_avoid_trino_lambda_between_rewrite(inner):
+    expression = native_text_expression("v", f"ARRAY({inner})")
+    assert expression is not None
+    tree = parse_one(expression, read="trino")
+    assert tree.find(exp.Lambda) is not None
+    assert tree.find(exp.Between) is None
+    assert tree.find(exp.GTE) is not None
+    assert tree.find(exp.LTE) is not None
+
+
+@pytest.mark.parametrize(
     "wire", ["2024-11-03 01:30:00 America/New_York", "10000-01-02 01:30:00 America/New_York"]
 )
 def test_unsupported_source_timezone_wall_is_rejected_before_serialization(wire):

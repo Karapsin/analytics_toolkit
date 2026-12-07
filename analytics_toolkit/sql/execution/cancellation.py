@@ -160,16 +160,23 @@ def cancel_scope_queries(
         return
 
     deadline = time.monotonic() + timeout
-    executor = ThreadPoolExecutor(
-        max_workers=max(1, min(32, len(aliases) + len(callbacks))),
+    driver_executor = ThreadPoolExecutor(
+        max_workers=max(1, min(32, len(callbacks))),
         thread_name_prefix="async-sql-cancel",
     )
+    alias_executor = ThreadPoolExecutor(
+        max_workers=max(1, min(32, len(aliases))),
+        thread_name_prefix="async-sql-cancel-alias",
+    )
     futures: dict[Future[tuple[str, tuple[int | str, ...], str | None]], str] = {
-        executor.submit(_cancel_driver, callback): "driver connection" for callback in callbacks
+        driver_executor.submit(
+            contextvars.copy_context().run, _cancel_driver, callback
+        ): "driver connection"
+        for callback in callbacks
     }
     futures.update(
         {
-            executor.submit(
+            alias_executor.submit(
                 contextvars.copy_context().run,
                 _cancel_alias_until_clear,
                 alias,
@@ -180,7 +187,8 @@ def cancel_scope_queries(
         }
     )
     done, pending = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
-    shutdown_executor(executor, wait=False, cancel_futures=True)
+    shutdown_executor(driver_executor, wait=False, cancel_futures=True)
+    shutdown_executor(alias_executor, wait=False, cancel_futures=True)
 
     for future in done:
         alias, remaining_ids, error = future.result()

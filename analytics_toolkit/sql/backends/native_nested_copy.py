@@ -8,7 +8,8 @@ from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 
 from .ch.value_validation import _permits_null
 from .map_key_domains import map_key_conversion_is_injective
-from .native_tuple_fields import tuple_conversion_fields
+from .native_copy_types import copy_type
+from .native_tuple_fields import tuple_binary_source, tuple_conversion_fields
 from .nested_types import nested_descriptor
 from .type_resolution import parse_native_type
 
@@ -29,6 +30,7 @@ def native_nested_copy(  # noqa: PLR0913 -- two scalar callbacks bind native con
     prove: Callable[[str, str, str], str],
     bind: Callable[[str, tuple[Any, ...]], None] | None = None,
     mapping_source: bool = False,
+    context: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """Build a converted container and a per-value native validity predicate.
 
@@ -36,15 +38,26 @@ def native_nested_copy(  # noqa: PLR0913 -- two scalar callbacks bind native con
     NULL policy. Only SQL expressions and declared type metadata enter Python.
     Optional bind receives each child's local metadata path immediately before
     its callback, so recursive callbacks cannot leak deeper lambda provenance.
-    Named dictionary tuple carriers select values by target name, while their
-    admission proof also retains the original positional profile checks.
+    Named dictionary tuple carriers are normalized into destination field order
+    by the same selection used by the authoritative decoded prepass.
     """
+    backend = adapter.backend
+    source_type = copy_type(backend, source_type)
+    target_type = copy_type(backend, target_type)
     source_kind, source_fields = nested_descriptor(parse_native_type(source_type).base.original)
     target_kind, target_fields = nested_descriptor(parse_native_type(target_type).base.original)
-    backend = adapter.backend
+    if backend == "gp" and source_kind == target_kind == "gp_array":
+        from .gp.native_array_copy import native_array_copy  # noqa: PLC0415
+
+        return native_array_copy(
+            source_sql, source_type, target_type, convert=convert, prove=prove, bind=bind
+        )
     compatible = source_kind == target_kind or {source_kind, target_kind} <= {"row", "tuple"}
     if backend not in {"trino", "ch"} or not source_kind or not compatible:
         return None
+    if backend == "ch" and source_kind == "tuple" and tuple_binary_source(source_type, context):
+        message = "The selected source tuple decoder returns binary data, not a structured value."
+        raise InvalidSqlInputError(message)
     if len(source_fields) != len(target_fields):
         message = "Selected source container width differs from its destination schema."
         raise InvalidSqlInputError(message)
@@ -55,26 +68,14 @@ def native_nested_copy(  # noqa: PLR0913 -- two scalar callbacks bind native con
         values: list[str] = []
         proofs: list[str] = []
         selected = tuple_conversion_fields(source_type, target_type, mapping_source=mapping_source)
-        for position, (index, source, target) in enumerate(selected, start=1):
+        for index, source, target in selected:
             item = (
                 f"({source_sql})[{index}]"
                 if backend == "trino"
                 else f"tupleElement({source_sql}, {index})"
             )
             values.append(_invoke(bind, ("tuple", index), convert, item, source, target))
-            positional_item = (
-                f"({source_sql})[{position}]"
-                if backend == "trino"
-                else f"tupleElement({source_sql}, {position})"
-            )
-            positional_source = source_fields[position - 1][1]
-            proofs.append(
-                _invoke(
-                    bind, ("tuple", position), prove, positional_item, positional_source, target
-                )
-            )
-            if index != position:
-                proofs.append(_invoke(bind, ("tuple", index), prove, item, source, target))
+            proofs.append(_invoke(bind, ("tuple", index), prove, item, source, target))
         value = f"ROW({', '.join(values)})" if backend == "trino" else f"tuple({', '.join(values)})"
         valid = " AND ".join(f"({proof})" for proof in proofs) or "TRUE"
     elif source_kind == "map" and len(fields) == _MAP_ARITY:

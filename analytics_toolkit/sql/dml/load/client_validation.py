@@ -8,11 +8,8 @@ from analytics_toolkit.sql.backends.client_validation import (
     supports_client_validation,
     validate_client_write_capabilities,
 )
-from analytics_toolkit.sql.core.exact_values import (
-    dataframe_from_columns,
-    decode_value,
-    encode_value,
-)
+from analytics_toolkit.sql.core.owned_frames import freeze_dataframe_values
+from analytics_toolkit.sql.core.prepared_frames import frame_is_owned
 
 from .native_assignment import freeze_assignment_identity, require_assignment_identity
 
@@ -61,15 +58,7 @@ def prepare_load_client_values(
         if len(schema) != len(frame.columns):
             schema = incoming_types(options, state, df)
         options.destination_context.setdefault("client_inferred_schema", schema)
-    owned = dataframe_from_columns(
-        [
-            [decode_value(encode_value(value)) for value in frame.iloc[:, index]]
-            for index in range(len(frame.columns))
-        ],
-        [str(name) for name in frame.columns],
-        index=frame.index,
-        object_dtype=True,
-    )
+    owned = frame if frame_is_owned(frame) else freeze_dataframe_values(frame)
     incoming = incoming_types(options, state, owned)
     physical = (
         {name: state.target_column_types[name] for name in incoming}

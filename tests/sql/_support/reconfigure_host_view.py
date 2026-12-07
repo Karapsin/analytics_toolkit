@@ -149,4 +149,4 @@ def install_conversion_host_views(monkeypatch, client):
         client.host_views.append(connection)
         return connection
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", open_connection)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", open_connection)

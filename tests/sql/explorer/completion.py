@@ -535,7 +535,8 @@ def test_app_completion_namespace_paths() -> None:
                 backend="gp",
                 connection_key="gp",
             )
-            assert application._open_namespace_completion(qualified) is True
+            assert application._open_namespace_completion(qualified) is False
+            assert stub.schema_enqueues == 1
 
             stub.catalogs = ("iceberg",)
             trino_catalog = parse_completion_context(

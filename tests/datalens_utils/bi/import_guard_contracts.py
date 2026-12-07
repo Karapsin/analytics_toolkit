@@ -1,6 +1,7 @@
 """Offline import must retain location, identity and unrelated security metadata."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,12 +14,13 @@ from analytics_toolkit.datalens_utils import bi_import_ui as importing_ui
 from analytics_toolkit.datalens_utils import bi_pull as pulling
 from analytics_toolkit.datalens_utils.deployment import BIProjectDeployment, TargetLocation
 from analytics_toolkit.datalens_utils.errors import DataLensConfigurationError, DataLensUtilsError
+from datalens_sdk import EntryLocation
 
 from tests.datalens_utils._support.bi import dataset
 
 
 @pytest.mark.parametrize("reference", ["id", "definition", "checkpoint"])
-def test_import_accepts_only_the_resolved_target_workbook(monkeypatch, tmp_path, reference):
+def test_legacy_location_helper_resolves_the_target_workbook(monkeypatch, tmp_path, reference):
     target = (
         TargetLocation.workbook(by_id="workbook-id")
         if reference == "id"
@@ -43,7 +45,7 @@ def test_import_accepts_only_the_resolved_target_workbook(monkeypatch, tmp_path,
         importing._compatible_location(SimpleNamespace(id="chart", workbook_id="another"), registry)
 
 
-def test_folder_import_never_adopts_a_workbook_or_sibling_folder(monkeypatch):
+def test_legacy_location_helper_rejects_objects_outside_the_folder(monkeypatch):
     state = SimpleNamespace(
         deployment=BIProjectDeployment(
             "Dashboard", TargetLocation.path("Users/team/"), organization_id="org"
@@ -62,6 +64,34 @@ def test_folder_import_never_adopts_a_workbook_or_sibling_folder(monkeypatch):
             importing._compatible_location(entity, registry)
 
 
+def test_adopt_import_preserves_each_source_workbook(bi_project, import_source):
+    expected = {}
+    for entity, workbook in (
+        (import_source.dataset, "source-data-book"),
+        (import_source.chart, "source-chart-book"),
+    ):
+        raw = {**entity.raw, "workbookId": workbook, "key": None}
+        import_source.entities[entity.id] = replace(
+            entity, raw=raw, location=EntryLocation.workbook(workbook)
+        )
+        expected[entity.id] = {"kind": "workbook", "value": workbook, "reference": "id"}
+    bi_project.client_factory = lambda _: nullcontext(import_source.client)
+    before = list(import_source.api.writes)
+    report = bi_project.import_dashboard(dashboard_id=import_source.dashboard.id)
+    assert not report["blockers"]
+    files = report["proposed_files"]
+    definitions = [
+        *files["configs/DL objects/datasets.json"].values(),
+        *(definition for path, definition in files.items() if "/charts/" in path),
+    ]
+    assert {
+        definition["id"]: definition["location"]
+        for definition in definitions
+        if definition.get("id") in expected
+    } == expected
+    assert import_source.api.writes == before
+
+
 @pytest.mark.parametrize(
     ("dashboard_id", "tab_id", "mode"),
     [
@@ -72,9 +102,19 @@ def test_folder_import_never_adopts_a_workbook_or_sibling_folder(monkeypatch):
         ("dashboard", 3, "adopt"),
     ],
 )
-def test_invalid_import_selection_is_rejected_without_a_client(dashboard_id, tab_id, mode):
+def test_invalid_import_selection_is_rejected_without_a_client(
+    bi_project, dashboard_id, tab_id, mode
+):
+    client = Mock(side_effect=AssertionError("Invalid selection must not open a client."))
+    bi_project.client_factory = client
+    entrypoint, selection = (
+        (bi_project.import_dashboard, {})
+        if tab_id is None
+        else (bi_project.import_tab, {"tab_id": tab_id})
+    )
     with pytest.raises(DataLensConfigurationError, match=r"Import mode|Import requires"):
-        importing.validate_import_inputs(dashboard_id, tab_id, mode)
+        entrypoint(dashboard_id=dashboard_id, mode=mode, **selection)
+    client.assert_not_called()
 
 
 def test_ql_dependencies_retain_the_referenced_connection():
@@ -406,17 +446,27 @@ def test_managed_connection_pull_retains_only_declared_nonsecret_parameters():
         name="New name",
         description="Details",
         type="clickhouse",
-        raw={"host": "new-host", "password": "synthetic-secret"},
+        raw={
+            "host": "new-host",
+            "password": "synthetic-secret",
+            "url": "https://user:synthetic@example.test/query?api_key=key&format=json#secret",
+        },
     )
     resource = SimpleNamespace(
         kind="connection",
-        definition={"mode": "managed", "parameters": {"host": "old-host", "port": 8123}},
+        definition={
+            "mode": "managed",
+            "parameters": {"host": "old-host", "port": 8123, "url": "https://example.test"},
+        },
         capture=False,
     )
     result = pulling.extract_resource(
         None, resource, entity, {}, {"definition": resource.definition}, {}, {}
     )
-    assert result["definition"]["parameters"] == {"host": "new-host"}
+    assert result["definition"]["parameters"] == {
+        "host": "new-host",
+        "url": "https://example.test/query?format=json",
+    }
 
 
 def test_shared_asset_collision_does_not_replace_the_existing_proposal():

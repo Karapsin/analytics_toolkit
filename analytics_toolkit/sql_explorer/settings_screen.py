@@ -48,7 +48,8 @@ class SettingsScreen(ModalScreen[Optional[str]]):
         border: solid $accent; background: $panel; padding: 1 2;
     }
     #settings-title { height: 1; text-style: bold; color: $accent; }
-    #settings-fields {
+    #settings-fields { height: 1fr; }
+    #settings-fields-scroll {
         height: 1fr; scrollbar-size-vertical: 1;
         scrollbar-background: $panel; scrollbar-color: $accent-darken-1;
         scrollbar-corner-color: $panel;
@@ -81,68 +82,71 @@ class SettingsScreen(ModalScreen[Optional[str]]):
         settings = self.initial_settings
         with Vertical(id="settings-dialog"):
             yield Static("Settings", id="settings-title")
-            with VerticalScroll(id="settings-fields"):
-                yield Static("Execution", classes="settings-section")
-                with Horizontal(classes="settings-row"):
-                    yield Static("Run shortcut")
-                    yield EditableInput(settings.run_binding, id="settings-run-binding")
-                yield Static(
-                    "F5 always runs SQL. Reserved editing keys cannot be used.",
-                    classes="settings-hint",
-                )
-                yield BooleanCheckbox(
-                    "Confirm SQL changes before running",
-                    settings.confirm_mutations,
-                    id="settings-confirm",
-                )
-                yield Static("Editor", classes="settings-section")
-                yield BooleanCheckbox(
-                    "Show SQL autocomplete automatically",
-                    settings.aggressive_autocomplete,
-                    id="settings-autocomplete",
-                )
-                yield BooleanCheckbox(
-                    "Keyboard mode (disable editor mouse actions)",
-                    settings.keyboard_mode,
-                    id="settings-keyboard",
-                )
-                yield Static("Results layout", classes="settings-section")
-                yield Static(
-                    "Applies to this tab and becomes the default for new tabs.",
-                    classes="settings-hint",
-                )
-                with Horizontal(classes="settings-row"):
-                    yield Static("Position")
-                    yield Select(
-                        (("Below editor", "horizontal"), ("Right of editor", "vertical")),
-                        value=settings.results_orientation,
-                        allow_blank=False,
-                        id="settings-orientation",
+            with Vertical(id="settings-fields"):
+                with VerticalScroll(id="settings-fields-scroll"):
+                    yield Static("Execution", classes="settings-section")
+                    with Horizontal(classes="settings-row"):
+                        yield Static("Run shortcut")
+                        yield EditableInput(settings.run_binding, id="settings-run-binding")
+                    yield Static(
+                        "F5 always runs SQL. Reserved editing keys cannot be used.",
+                        classes="settings-hint",
                     )
-                with Horizontal(classes="settings-row"):
-                    yield Static("Height below (rows)")
-                    yield EditableInput(
-                        "" if settings.horizontal_size is None else str(settings.horizontal_size),
-                        placeholder="Automatic",
-                        id="settings-horizontal-size",
+                    yield BooleanCheckbox(
+                        "Confirm SQL changes before running",
+                        settings.confirm_mutations,
+                        id="settings-confirm",
                     )
-                with Horizontal(classes="settings-row"):
-                    yield Static("Width on right (columns)")
-                    yield EditableInput(
-                        "" if settings.vertical_size is None else str(settings.vertical_size),
-                        placeholder="Automatic",
-                        id="settings-vertical-size",
+                    yield Static("Editor", classes="settings-section")
+                    yield BooleanCheckbox(
+                        "Show SQL autocomplete automatically",
+                        settings.aggressive_autocomplete,
+                        id="settings-autocomplete",
                     )
-                yield Static(
-                    "Leave sizes blank for automatic sizing. Sizes fit the terminal.",
-                    classes="settings-hint",
-                )
-                yield Static("Connections file", classes="settings-section")
-                yield Static(
-                    str(self.connections_path) if self.connections_path else "No file selected",
-                    id="settings-connections-path",
-                    markup=False,
-                )
+                    yield BooleanCheckbox(
+                        "Keyboard mode (disable editor mouse actions)",
+                        settings.keyboard_mode,
+                        id="settings-keyboard",
+                    )
+                    yield Static("Results layout", classes="settings-section")
+                    yield Static(
+                        "Applies to this tab and becomes the default for new tabs.",
+                        classes="settings-hint",
+                    )
+                    with Horizontal(classes="settings-row"):
+                        yield Static("Position")
+                        yield Select(
+                            (("Below editor", "horizontal"), ("Right of editor", "vertical")),
+                            value=settings.results_orientation,
+                            allow_blank=False,
+                            id="settings-orientation",
+                        )
+                    with Horizontal(classes="settings-row"):
+                        yield Static("Height below (rows)")
+                        yield EditableInput(
+                            ""
+                            if settings.horizontal_size is None
+                            else str(settings.horizontal_size),
+                            placeholder="Automatic",
+                            id="settings-horizontal-size",
+                        )
+                    with Horizontal(classes="settings-row"):
+                        yield Static("Width on right (columns)")
+                        yield EditableInput(
+                            "" if settings.vertical_size is None else str(settings.vertical_size),
+                            placeholder="Automatic",
+                            id="settings-vertical-size",
+                        )
+                    yield Static(
+                        "Leave sizes blank for automatic sizing. Sizes fit the terminal.",
+                        classes="settings-hint",
+                    )
+                    yield Static("Connections file", classes="settings-section")
+                    yield Static(
+                        str(self.connections_path) if self.connections_path else "No file selected",
+                        id="settings-connections-path",
+                        markup=False,
+                    )
                 yield Button("Save & change connections", id="settings-connections")
             yield Static("", id="settings-notice", markup=False)
             with Horizontal(id="settings-actions"):

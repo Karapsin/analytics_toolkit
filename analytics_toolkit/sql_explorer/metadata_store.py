@@ -95,6 +95,15 @@ class MetadataStore:
                 is not None
             )
 
+    def stale_column_keys(self) -> tuple[str, ...]:
+        with closing(self._connect()) as connection:
+            return tuple(
+                row[0]
+                for row in connection.execute(
+                    "SELECT table_key FROM column_refresh WHERE identity=?", (self.identity,)
+                )
+            )
+
     def forget_columns(self, table_keys: tuple[str, ...]) -> None:
         with closing(self._connect()) as connection, connection:
             connection.executemany(
@@ -207,6 +216,10 @@ class MetadataStore:
         self, connection: sqlite3.Connection, key: SnapshotKey, names: tuple[str, ...]
     ) -> None:
         kind, catalog, schema = key
+        if kind == "table":
+            # Suggestion listings may intentionally omit existing partition children.
+            # Only an explicit object deletion proves their column snapshots invalid.
+            return
         removed = []
         for (table_key,) in connection.execute(
             "SELECT table_key FROM column_snapshots WHERE identity=? UNION "

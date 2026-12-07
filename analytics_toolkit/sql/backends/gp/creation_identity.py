@@ -15,6 +15,8 @@ from analytics_toolkit.sql.ddl.creation_resources import (
 )
 from analytics_toolkit.sql.execution.labels import apply_query_label
 
+from .native_text_session import capture_before_commit
+
 _IDENTITY_SQL = (
     "SELECT current_database(), inet_server_addr()::text, inet_server_port(), "
     "c.oid::bigint, c.relfilenode::bigint, c.relnamespace::bigint "
@@ -93,6 +95,7 @@ def execute_created_table(
     try:
         cursor.execute(sql)
         identity = _required_identity(cursor, resource)
+        capture_before_commit(connection)
         if adapter.commit_commands:
             connection.commit()
         return replace(resource, certificate=identity)

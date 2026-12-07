@@ -21,6 +21,7 @@ from tests.sql._support.assertions import strip_query_label
 from tests.sql._support.ch_drop_scope import install_drop_scope
 from tests.sql._support.ch_lifecycle import LifecycleConnection
 from tests.sql._support.ch_transfer_replacement import _Result
+from tests.sql._support.native_snapshot_protocol import is_snapshot_statement, snapshot_values
 from tests.sql._support.query_replay_options import (
     ReplayTrinoConnection,
     ReplayTrinoCursor,
@@ -141,7 +142,7 @@ def indirect_ch_pair(monkeypatch, write_sql_connections):
         state.wrappers.append(wrapped)
         return wrapped
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", connect)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", connect)
     return state
 
 
@@ -168,10 +169,14 @@ class IndirectTrinoCursor(ReplayTrinoCursor):
             return True
         if table.name == "tables":
             DriverParameterCursor.execute(self, statement, values)
-            requested = next(
-                item.expression.this
-                for item in tree.find_all(exp.EQ)
-                if item.this.name == "table_name"
+            requested = (
+                values[-1]
+                if values
+                else next(
+                    item.expression.this
+                    for item in tree.find_all(exp.EQ)
+                    if item.this.name == "table_name"
+                )
             )
             found = database.exists if requested == "events" else requested in database.stages
             self.rows = [(1,)] if found else []
@@ -185,6 +190,7 @@ class IndirectTrinoCursor(ReplayTrinoCursor):
         if isinstance(tree, exp.Create):
             assert relation_name not in database.stages
             database.stages[relation_name] = []
+            database.stage_ddls[relation_name] = statement
             database.events.append("create_stage")
         elif relation_name == "events":
             database.rows = []
@@ -192,13 +198,32 @@ class IndirectTrinoCursor(ReplayTrinoCursor):
             database.events.append("drop")
         else:
             database.stages.pop(relation_name, None)
+            database.stage_ddls.pop(relation_name, None)
             database.events.append("drop_stage")
         self.rows = []
         self.description = None
 
-    def execute(self, statement, values=None):
+    def _control_metadata(self, statement, values):
         body = strip_query_label(statement)
         database = self.connection.database
+        if "$metadata_log_entries" in body:
+            DriverParameterCursor.execute(self, statement, values)
+            self.rows = [("fixture-live-generation.json",)]
+            self.description = [("file", "VARCHAR", None, None, None, None, None)]
+            return True
+        if body.upper().startswith("SHOW CREATE TABLE "):
+            DriverParameterCursor.execute(self, statement, values)
+            relation = parse_one(body[len("SHOW CREATE TABLE ") :], read="trino").name
+            self.rows = [(database.stage_ddls[relation],)]
+            self.description = [("Create Table", "VARCHAR", None, None, None, None, None)]
+            return True
+        if is_snapshot_statement(body):
+            DriverParameterCursor.execute(self, statement, values)
+            table = parse_one(body, read="trino").find(exp.Table)
+            selected = database.rows if table.name == "events" else database.stages[table.name]
+            self.rows = [snapshot_values("trino", selected, {"id": "BIGINT"})]
+            self.description = [("snapshot", "VARCHAR", None, None, None, None, None)] * 2
+            return True
         if body.upper().startswith("SHOW CREATE VIEW "):
             DriverParameterCursor.execute(self, statement, values)
             self.rows = [
@@ -209,6 +234,13 @@ class IndirectTrinoCursor(ReplayTrinoCursor):
             ]
             self.description = [("Create View", "VARCHAR", None, None, None, None, None)]
             database.view_metadata.append(statement)
+            return True
+        return False
+
+    def execute(self, statement, values=None):
+        body = strip_query_label(statement)
+        database = self.connection.database
+        if self._control_metadata(statement, values):
             return self
         tree = parse_one(body, read="trino")
         table = tree.find(exp.Table)
@@ -266,6 +298,7 @@ def indirect_trino_view(monkeypatch, write_sql_connections, tmp_path):
     database.view_metadata = []
     database.server_copies = []
     database.stages = {}
+    database.stage_ddls = {}
     path = tmp_path / ".connections"
     configurations = json.loads(path.read_text())
     configurations["trino"]["transfer_staging_schema"] = "iceberg.scratch"
@@ -277,5 +310,5 @@ def indirect_trino_view(monkeypatch, write_sql_connections, tmp_path):
         database.opened.append(client)
         return client
 
-    monkeypatch.setattr(get_backend_adapter("trino"), "open_connection", connect)
+    monkeypatch.setitem(vars(get_backend_adapter("trino")), "open_connection", connect)
     return database

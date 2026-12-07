@@ -20,6 +20,7 @@ from sqlglot import Dialect, exp, parse_one
 
 from tests.sql._support.load_column_state import ExistingColumnStore
 from tests.sql._support.load_table import gp_insert_module
+from tests.sql._support.query_snapshot_sql import from_clause
 
 
 class TransferDatabase:
@@ -68,7 +69,7 @@ class TransferDatabase:
 
     def metadata(self, statement, params):
         if "to_regclass" in statement:
-            table = parse_one(f"SELECT * FROM {params[0]}", read=self.dialect).args["from_"].this
+            table = from_clause(parse_one(f"SELECT * FROM {params[0]}", read=self.dialect)).this
             return [(params[0] if self.identity(table) in self.tables else None,)]
         if "information_schema.tables" in statement:
             return [(1,)] if tuple(params) in self.tables else []
@@ -190,7 +191,7 @@ class TransferDatabase:
             left, columns = self.select(tree.left, outer)
             right, _ = self.select(tree.right, outer)
             return left + right, columns
-        source = tree.args["from_"].this
+        source = from_clause(tree).this
         if isinstance(source, exp.Subquery):
             values, columns = self.select(source.this, outer)
             rows = [dict(zip(columns, row)) for row in values]

@@ -164,6 +164,13 @@ def _effective(connection: Any, cursor: Any, oid: int) -> Any:
     return None
 
 
+def source_decoder_is_standard(connection: Any, cursor: Any, oid: int) -> bool:
+    """Check the actual callback selected by libpq, including local overrides."""
+    _name, allowed = _standard(oid)
+    actual = _effective(_registration_cursor(connection), _registration_cursor(cursor), oid)
+    return any(actual is caster for caster in allowed)
+
+
 def _token(connection: Any, cursor: Any, scope: str, oid: int) -> tuple[str, int, str]:
     from psycopg2 import extensions  # noqa: PLC0415 -- optional selected-backend dependency.
 
@@ -183,6 +190,13 @@ def _token(connection: Any, cursor: Any, scope: str, oid: int) -> tuple[str, int
 def _known_oid(source: str) -> int | None:
     if source.isdecimal():
         return int(source)
+    declaration = _DECLARATION.fullmatch(source)
+    if declaration is not None and _catalog_name(declaration["name"]) in {"bpchar", "_bpchar"}:
+        return (
+            1014
+            if declaration["arrays"] or _catalog_name(declaration["name"]) == "_bpchar"
+            else 1042
+        )
     carrier = source_carrier_type(source)
     if carrier is None:
         return None

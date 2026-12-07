@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import uuid
 from typing import TYPE_CHECKING
 
@@ -126,7 +125,7 @@ def test_existing_not_null_constraints_reject_invalid_rows_before_truncation(
         operations.setattr(adapter, "execute_command", record_command)
         operations.setattr(adapter, "insert_dataframe_batch", record_insert)
         for frame, message in invalid:
-            with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            with pytest.raises(ValueError) as failure:  # noqa: PT011 -- exact message follows.
                 sql.load_df(
                     alias,
                     table,
@@ -136,6 +135,7 @@ def test_existing_not_null_constraints_reject_invalid_rows_before_truncation(
                     query_label=_label("not-null-reject"),
                     **options,
                 )
+            assert str(failure.value) == message
             assert commands == []
             assert inserts == []
             assert _rows(alias, table, backend) == seeded

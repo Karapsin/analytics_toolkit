@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from sqlglot import exp, parse_one
+
 from analytics_toolkit.sql.connection.errors import AmbiguousSqlReplaceError
+from analytics_toolkit.sql.ddl.creation_resources import CreatedTableResource, CreationScope
 from analytics_toolkit.sql.ddl.schema import (
     _build_column_definitions,
     build_table_schema_column_definitions,
@@ -13,7 +16,10 @@ from analytics_toolkit.sql.ddl.schema import (
 from analytics_toolkit.sql.execution.backend_options import current_backend_operation
 from analytics_toolkit.sql.execution.labels import apply_query_label
 
+from .created_resources import SubmittedGeneration, prepare_created_table
 from .creation_policy import build_policy_create_sqls
+from .dialect import ClickHouseDialect
+from .drop_layout import ResourceInspection, _database_engines, inspect_resource
 from .reconfigure_execution import execute_reconfiguration_sqls
 from .routing import local_sql
 from .wait import (
@@ -24,6 +30,8 @@ from .wait_policy import waits_for_shard
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from .drop_layout import VerifiedDropResource
 
 
 @dataclass(frozen=True)
@@ -37,31 +45,71 @@ def submit_replacement_create(
     adapter: Any,
     request: Any,
     resource: ReplacementCreate,
-    on_resource_created: Callable[[tuple[str, str | None]], None] | None = None,
+    on_resource_created: Callable[[VerifiedDropResource], None] | None = None,
 ) -> None:
+    scope = (
+        CreationScope("cluster", cluster=resource.cluster) if resource.cluster else CreationScope()
+    )
+    sql, submitted = prepare_created_table(
+        request.connection,
+        resource.sql,
+        CreatedTableResource(
+            resource.table, "ch", scope=scope, connection_key=request.connection_key
+        ),
+    )
     try:
         with local_sql(request.connection):
-            execute_reconfiguration_sqls(adapter, request.connection, [resource.sql])
+            execute_reconfiguration_sqls(adapter, request.connection, [sql])
+        if on_resource_created is not None:
+            observed = inspect_resource(
+                request.connection,
+                resource.table,
+                resource.cluster,
+                "owned replacement",
+                ResourceInspection(sqls=("SELECT 1",)),
+            )
+            identity = (
+                submitted.certificate.uuid
+                if isinstance(submitted.certificate, SubmittedGeneration)
+                else None
+            )
+            # Inspection certifies zero UUIDs using the Ordinary database engine.
+            if observed is None or any(
+                actual.int and actual != identity for _, actual in observed.table_identities
+            ):
+                message = "The observed table does not match the submitted replacement generation."
+                raise AmbiguousSqlReplaceError(message)  # noqa: TRY301 - retain the candidate.
+            on_resource_created(observed)
     except Exception as exc:
         state = current_backend_operation()
         if state is not None:
             state.preserve_recovery = True
             state.structural_replay_blocked = True
         message = (
-            "ClickHouse replacement CREATE was not acknowledged; the candidate is retained "
+            "ClickHouse replacement CREATE ownership was not verified; the candidate is retained "
             f"without claiming ownership: {resource.table}, scope={resource.cluster!r}. "
             f"Original failure: {exc}"
         )
         raise AmbiguousSqlReplaceError(message) from exc
-    if on_resource_created is not None:
-        on_resource_created((resource.table, resource.cluster))
+
+
+def _ordinary_replacement_sql(connection: Any, sql: str, table: str) -> str:
+    create = parse_one(sql, read=ClickHouseDialect)
+    uuid = create.find(exp.UuidProperty)
+    if uuid is None:
+        return sql
+    target = parse_one(table, read=ClickHouseDialect, into=exp.Table)
+    if _database_engines(connection, target.db, None).get(1, "").casefold() != "ordinary":
+        return sql
+    uuid.pop()
+    return create.sql(dialect=ClickHouseDialect)
 
 
 def create_replacement_physical(
     adapter: Any,
     request: Any,
     replacement_physical: str,
-    on_resource_created: Callable[[tuple[str, str | None]], None] | None = None,
+    on_resource_created: Callable[[VerifiedDropResource], None] | None = None,
 ) -> None:
     policy = request.ch_creation_policy
     columns = (
@@ -79,6 +127,8 @@ def create_replacement_physical(
         ch_replace_table=False,
         if_not_exists=False,
     )[0]
+    if policy.shard_on_cluster is None:
+        sql = _ordinary_replacement_sql(request.connection, sql, replacement_physical)
     from .ddl import build_ch_shard_table_name  # noqa: PLC0415 - backend registry cycle.
     from .replication_isolation import certify_replication_isolation  # noqa: PLC0415
 

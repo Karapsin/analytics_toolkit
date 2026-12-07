@@ -94,6 +94,7 @@ def test_healthy_physical_cluster_survives_optional_facade_outage(
                 alias,
                 tables["query"],
                 sql=f"SELECT id FROM {table}_shard",
+                insert_data=True,
                 **placement,
                 retry_cnt=1,
                 query_label=label,

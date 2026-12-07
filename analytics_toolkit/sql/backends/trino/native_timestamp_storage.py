@@ -16,6 +16,7 @@ from .timestamp_capabilities import (
     _NS_MIN,
     TrinoTimestampCapabilityError,
     _require_timestamp_storage_receipt,
+    _validate_iceberg_nanos,
     require_timestamp_capabilities,
     timestamp_capability_options,
 )
@@ -53,25 +54,32 @@ def native_timestamp_storage_unrestricted(
     return receipt is not None and receipt.get("timestamp_storage") == "trino-native"
 
 
-def _require_planned_storage_layout(
+def _require_planned_storage_layout(  # noqa: PLR0913 -- selected declaration, source facts and planned storage authority.
     connection: Any,
     schema: Mapping[str, str],
     table: str,
     cache: dict[str, Any],
     properties: Mapping[str, Any] | None,
+    profiles: Mapping[str, ColumnProfile],
 ) -> None:
     """Reject a known unsupported planned DDL before replacing a live target."""
-    failure = None
-    with suppress(Exception):
-        try:
-            _require_timestamp_storage_receipt(
-                connection, table, schema, cache, creating=True, properties=properties
-            )
-        except TrinoTimestampCapabilityError as exc:
-            failure = exc
+    try:
+        receipt = _require_timestamp_storage_receipt(
+            connection, table, schema, cache, creating=True, properties=properties
+        )
+    except TrinoTimestampCapabilityError as exc:
+        raise_if_cancelled()
+        # Known non-Iceberg connectors may store values within signed64 nanos;
+        # missing connector metadata cannot establish the planned DDL policy.
+        if exc.native_ddl_invalid or exc.native_connector is None:
+            raise
+        return
+    except Exception:
+        raise_if_cancelled()
+        raise
     raise_if_cancelled()
-    if failure is not None and failure.native_ddl_invalid:
-        raise failure
+    if receipt["connector"] == "iceberg":
+        _validate_iceberg_nanos(schema, profiles)
 
 
 def require_native_timestamp_storage(  # noqa: PLR0913 -- explicit existing storage authority inputs.
@@ -95,7 +103,7 @@ def require_native_timestamp_storage(  # noqa: PLR0913 -- explicit existing stor
     """
     profiles = {}
     for name, native in schema.items():
-        expression = "native_storage." + adapter.quote_identifier(name)
+        expression = f"CAST(native_storage.{adapter.quote_identifier(name)} AS {native})"
         profile, conditions = _profile_conditions(expression, native)
         profiles[name] = profile
         for leaf, condition in conditions:
@@ -109,7 +117,7 @@ def require_native_timestamp_storage(  # noqa: PLR0913 -- explicit existing stor
         and timestamp_capability_options(schema)
         and not timestamp_capability_options(schema, profiles)
     ):
-        _require_planned_storage_layout(connection, schema, table, cache, properties)
+        _require_planned_storage_layout(connection, schema, table, cache, properties, profiles)
     return require_timestamp_capabilities(
         connection, table, schema, profiles, cache, creating=creating, properties=properties
     )

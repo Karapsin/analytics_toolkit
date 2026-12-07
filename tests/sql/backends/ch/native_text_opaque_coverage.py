@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 from analytics_toolkit.sql.backends.ch import native_text_opaque as opaque
 from analytics_toolkit.sql.backends.ch.http_codec import exact_http_type
+from analytics_toolkit.sql.backends.ch.native_http_timezone import resolve_http_timezone
 from analytics_toolkit.sql.backends.ch.native_text_encoding import _Encoder
 from analytics_toolkit.sql.backends.type_resolution import ResolvedColumn
 from analytics_toolkit.sql.core.exact_values import ExactTemporal, encode_value
@@ -65,9 +66,9 @@ def test_dynamic_inventory_traverses_storage_wrappers_and_only_declared_members(
 @pytest.mark.parametrize(
     ("module", "name", "expected"),
     [
-        ("ujson", "dumps", "ujson"),
-        ("application", "_ujson_to_json", "ujson"),
-        ("application", "custom_serializer", "application.custom_serializer"),
+        ("ujson", "dumps", "unsupported"),
+        ("application", "_ujson_to_json", "unsupported"),
+        ("application", "custom_serializer", "unsupported"),
     ],
 )
 def test_serializer_metadata_does_not_call_the_selected_serializer(
@@ -84,7 +85,7 @@ def test_serializer_metadata_does_not_call_the_selected_serializer(
 
 @pytest.mark.parametrize("serializer", ["python", "ujson", "orjson"])
 def test_json_string_matches_ascii_surrogate_and_slash_contract(serializer):
-    value = 'é🙂/\n"'
+    value = 'é🙂/\n"' + ("\x7f" if serializer == "python" else "")
     codec = encoder()
     expression = opaque._json_string("payload", serializer, codec)
     expected = json.dumps(value, ensure_ascii=serializer != "orjson", separators=(",", ":"))
@@ -370,6 +371,8 @@ def test_dynamic_timestamp_node_and_top_match_truncated_source_datetime(zone, no
     codec = encoder({"dynamic_default_timezone": zone, "dynamic_utc_naive": False})
     value = ExactTemporal(1700000000123456789, 9, zone)
     carrier = value.calendar_datetime()
+    if zone is not None:
+        carrier = carrier.astimezone(resolve_http_timezone(zone))
     expression = opaque._dynamic_timestamp("payload", "DateTime64(9)", codec, node=node)
     assert expression is not None
     actual = TimezoneExpressionEngine(value).run(codec.finish(expression))

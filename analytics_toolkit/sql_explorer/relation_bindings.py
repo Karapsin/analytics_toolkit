@@ -5,20 +5,21 @@ from __future__ import annotations
 import json
 from contextlib import nullcontext
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled, raise_if_cancelled
 
-from .metadata_listing import IncompleteMetadataError
+from .journal_workers import warn_metadata
+from .metadata_listing import IncompleteMetadataError, MetadataListing
+from .quiet_sql import quiet_parse_one
 
 
 def parsed_table(coordinator: Any, table: str) -> exp.Table:
     dialect = {"gp": "postgres", "ch": "clickhouse"}.get(coordinator.backend, coordinator.backend)
-    parsed = sqlglot.parse_one(table, read=dialect, into=exp.Table)
+    parsed = cast("exp.Table", quiet_parse_one(table, read=dialect, into=exp.Table))
     if not isinstance(parsed.this, exp.Identifier):
         message = "Derived relation is not a physical metadata table."
         raise ValueError(message)  # noqa: TRY004 -- invalid SQL shape, not a Python argument type.
@@ -94,24 +95,67 @@ def bind(coordinator: Any, table: str, generation: int) -> tuple[tuple[str, str,
     return bound, physical.sql(dialect=dialect)
 
 
-def _cached_columns(coordinator: Any, table: str, key: str) -> tuple[str, ...] | None:
+def _cached_columns(coordinator: Any, key: str) -> tuple[str, ...] | None:
     store = getattr(coordinator.discovery, "store", None)
     with coordinator._lock:  # noqa: SLF001
-        cached: tuple[str, ...] | None = coordinator._table_columns.get(table)  # noqa: SLF001
+        cached: tuple[str, ...] | None = coordinator._physical_columns.get(key)  # noqa: SLF001
     if cached is None and store is not None:
         try:
             cached = store.column_names(key)
             if store.columns_stale(key):
                 coordinator._stale_columns.add(key)  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001 -- optional local cache.
+            coordinator._stale_columns.add(key)  # noqa: SLF001 -- unknown refresh state is stale.
             if coordinator.journal:
                 coordinator.journal.warn(exc)
     return cached
 
 
-def columns(coordinator: Any, table: str) -> tuple[str, ...]:
-    from . import completion as api  # noqa: PLC0415 -- preserve injectable compatibility seams.
+def _read_columns(coordinator: Any, physical: str) -> tuple[str, ...]:
+    from . import completion as api  # noqa: PLC0415 -- injectable facade.
 
+    context = (
+        coordinator.journal.action(
+            coordinator.connection_key,
+            coordinator.backend,
+            "metadata",
+            context={"kind": "column", "table": physical},
+        )
+        if coordinator.journal
+        else nullcontext()
+    )
+    with context, api.backend_operation() as operation:
+        fresh = api.table_column_names(coordinator.connection_key, physical)
+        if operation.partial:
+            message = "Column metadata is incomplete; retaining the last complete names."
+            raise IncompleteMetadataError(message)
+    return fresh
+
+
+def _publish_columns(
+    coordinator: Any, table: str, key: str, cached: tuple[str, ...], generation: int
+) -> None:
+    store = getattr(coordinator.discovery, "store", None)
+    raise_if_cancelled()
+    if coordinator.discovery is not None:
+        coordinator.discovery._check_identity()  # noqa: SLF001 -- frozen publication identity.
+    with coordinator._lock:  # noqa: SLF001
+        if generation == coordinator._cache_generation:  # noqa: SLF001
+            coordinator._table_columns[table] = cached  # noqa: SLF001
+            coordinator._physical_columns[key] = cached  # noqa: SLF001
+            coordinator._stale_columns.discard(key)  # noqa: SLF001
+            coordinator._columns_cached_at[table] = monotonic()  # noqa: SLF001
+            if store is not None:
+                try:
+                    store.save_columns(key, cached)
+                except Exception as exc:  # noqa: BLE001 -- optional persistence cannot hide names.
+                    if coordinator.journal:
+                        warn_metadata(coordinator.journal, exc)
+
+
+def columns(coordinator: Any, table: str) -> tuple[str, ...]:
+    if coordinator.discovery is not None:
+        coordinator.discovery._check_identity()  # noqa: SLF001 -- frozen connection identity.
     with coordinator._lock:  # noqa: SLF001
         generation = coordinator._cache_generation  # noqa: SLF001
     bound, physical = bind(coordinator, table, generation)
@@ -120,35 +164,24 @@ def columns(coordinator: Any, table: str) -> tuple[str, ...]:
             message = "Metadata relation changed during binding resolution."
             raise AsyncSqlCancelled(message)
     key = json.dumps(bound)
-    store = getattr(coordinator.discovery, "store", None)
-    cached = _cached_columns(coordinator, table, key)
+    cached = _cached_columns(coordinator, key)
     if cached is None or key in coordinator._stale_columns:  # noqa: SLF001
-        context = (
-            coordinator.journal.action(
-                coordinator.connection_key,
-                coordinator.backend,
-                "metadata",
-                context={"kind": "column", "table": physical},
-            )
-            if coordinator.journal
-            else nullcontext()
-        )
-        with context, api.backend_operation() as operation:
-            cached = api.table_column_names(coordinator.connection_key, physical)
-            if operation.partial:
-                message = "Column metadata is incomplete; retaining the last complete names."
-                raise IncompleteMetadataError(message)
-        raise_if_cancelled()
-        with coordinator._lock:  # noqa: SLF001
-            if generation == coordinator._cache_generation:  # noqa: SLF001
-                coordinator._table_columns[table] = cached  # noqa: SLF001
-                coordinator._stale_columns.discard(key)  # noqa: SLF001
-                coordinator._columns_cached_at[table] = monotonic()  # noqa: SLF001
-                if store is not None:
-                    store.save_columns(key, cached)
+        try:
+            fresh = _read_columns(coordinator, physical)
+        except AsyncSqlCancelled:
+            raise
+        except Exception as exc:  # Retain the last certified names during outages.
+            if cached is None:
+                raise
+            if coordinator.journal:
+                warn_metadata(coordinator.journal, exc)
+            return MetadataListing(cached, complete=False, extracted=False)
+        cached = fresh
+        _publish_columns(coordinator, table, key, cached, generation)
     with coordinator._lock:  # noqa: SLF001
         if generation == coordinator._cache_generation:  # noqa: SLF001
             coordinator._table_columns[table] = cached  # noqa: SLF001
+            coordinator._physical_columns[key] = cached  # noqa: SLF001
     return cached
 
 

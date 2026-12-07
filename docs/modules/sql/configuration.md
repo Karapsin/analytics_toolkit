@@ -464,7 +464,9 @@ remains enabled.
 Both transports preserve `DateTime64` fractional ticks at scales 0 through 9,
 including nested values, using `pandas.Timestamp` when Python `datetime` would
 lose precision. A declared timezone keeps its default timezone-aware result,
-including an explicit `UTC` zone. HTTP per-column timezone overrides follow the
+including an explicit `UTC` zone. Second-precision `DateTime` follows the selected
+SDK's ordinary timezone policy, which can return naive UTC values.
+HTTP per-column timezone overrides follow the
 selected SDK query context, including its UTC-naive policy; integer read formats
 return the original ticks. Dataframe reads use positional column blocks and preserve
 duplicate labels, nullable large integers, decimals and nested values. Streaming

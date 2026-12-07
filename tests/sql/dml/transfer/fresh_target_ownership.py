@@ -85,10 +85,10 @@ def test_public_transfer_fresh_target_collision_keeps_competing_hundred_rows(
     monkeypatch.setattr(extensions, "register_type", register_type)
     monkeypatch.setattr(source, "select", compete_during_selected_source_read)
     monkeypatch.setattr(state, "_create", refuse_colliding_plain_create)
-    monkeypatch.setattr(
-        get_backend_adapter("gp"), "open_connection", lambda *_a, **_kw: Connection(source)
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")), "open_connection", lambda *_a, **_kw: Connection(source)
     )
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
 
     with pytest.raises(Exception, match=r"already exists|row[- ]count|ownership|acknowledged"):
         sql.transfer(

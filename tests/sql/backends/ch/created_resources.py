@@ -87,6 +87,10 @@ def test_submitted_create_generation_controls_exact_scoped_cleanup(
         created = state.host_tables[host][target]
         assert created.uuid == receipt.certificate.uuid
         assert created.uuid != state.host_tables[foreign_host][target].uuid
+        if scope:
+            assert any(
+                f"UUID '{created.uuid}' ON CLUSTER" in statement for statement in state.commands
+            )
         state.insert_rows(host, target, [(9,)])
         assert operation.resources.get(("ch_owned", "ch", ("analytics", "owned_stage")))
         operation.observed_partial = partial

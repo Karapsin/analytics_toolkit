@@ -19,8 +19,8 @@ def test_public_stale_cleanup_quotes_discovered_stage_dots_as_one_raw_component(
     configs["gp"]["transfer_staging_schema"] = "scratch"
     write_sql_connections(configs)
     database, _aliases, connect = install_query_native(monkeypatch, [(1,)], native_type="BIGINT")
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )

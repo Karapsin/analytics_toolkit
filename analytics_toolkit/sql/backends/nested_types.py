@@ -145,6 +145,12 @@ def nested_descriptor(type_name: str) -> tuple[str, list[tuple[str, str]]]:
             (f"field{index}", child) for index, child in enumerate(parsed.arguments)
         ]
     if parsed.name in {"row", "tuple"}:
+        if (
+            parsed.name == "tuple"
+            and not any(parsed.arguments)
+            and parsed.original.partition("(")[2].strip() == ")"
+        ):
+            return "tuple", []
         dialect = "trino" if parsed.name == "row" else "clickhouse"
         dtype = parse_one(type_name, read=dialect, into=exp.DataType)
         fields = []

@@ -15,16 +15,38 @@ from analytics_toolkit.sql_explorer.completion import (
     CompletionCoordinator,
     parse_completion_context,
 )
+from analytics_toolkit.sql_explorer.metadata_listing import MetadataListing
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
 from tests.sql._support.completion import FakeProvider
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_projection_retains_certified_fallback_completeness_and_extraction_flags(fallback):
+    def columns(table):
+        if table == "sales.orders":
+            return MetadataListing(("id",), complete=not fallback, extracted=not fallback)
+        return ("name",)
+
+    values = projection_suggestions(
+        "SELECT __explorer_cursor_column__ FROM sales.orders a JOIN hr.users b ON a.id=b.id",
+        "gp",
+        columns,
+    )
+    assert tuple(values) == ("id", "name")
+    assert values.complete is not fallback
+    assert values.extracted is not fallback
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
         ("select i| from public.users", ("id", "name")),
+        ("select na|me from public.users", ("id", "name")),
+        ("select id|, name from public.users", ("id", "name")),
+        ("select id from public.users having na|", ("id", "name")),
+        ("select id from public.users qualify na|", ("id", "name")),
         ("select u.i| from public.users u", ("id", "name")),
         ("select u.| from public.users as u", ("id", "name")),
         ("select U.| from public.users as u", ("id", "name")),
@@ -83,8 +105,6 @@ def test_projection_scope(query: str, expected: tuple[str, ...]) -> None:
         "select | from users",
         "select distinct| from users",
         "select id | from users",
-        "select na|me from users",
-        "select id|, name from users",
         "select id\n| from users",
         "-- select i| from users",
     ],
@@ -101,6 +121,8 @@ def test_non_projection_does_not_fetch_columns(query: str) -> None:
         ("ch", "select `Full N`| from users", "Full Name"),
         ("trino", 'select "Full N"| from users', "Full Name"),
         ("gp", "select na| from users", "name"),
+        ("gp", "select na|me from users", "name"),
+        ("gp", "select id|, name from users", "id"),
     ],
 )
 def test_column_fragment_replaces_quotes_and_suffix(backend: str, query: str, column: str) -> None:
@@ -160,7 +182,6 @@ def test_derived_projection_outputs(statement: str) -> None:
 def test_malformed_or_non_projection_context_is_ignored() -> None:
 
     assert column_fragment("select 'unclosed", 10, "gp") is None
-    assert projection_context("select id from t having na", 24, 26, "gp") is None
     assert projection_context("select na", 7, 9, "gp") is None
     assert projection_context("update t set id = na", 18, 20, "gp") is None
 
@@ -219,7 +240,7 @@ def test_column_cache_filters_qualified_names_and_ignores_stale_generation(
         ("select | from users", True),
         ("select\n|\nfrom users", True),
         ("select id, | from users", True),
-        ("select |name from users", False),
+        ("select |name from users", True),
         ("select |", False),
         ("select id from users where |", True),
     ],

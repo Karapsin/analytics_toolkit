@@ -242,8 +242,7 @@ ClickHouse timestamp columns without an explicit timezone use the actual
 client/server write policy. The operation resolves and freezes that policy for
 validation and retries without rewriting the column's SQL type. An explicit
 column timezone takes precedence. Named zones use IANA `ZoneInfo` rules,
-including future daylight-saving transitions; packaged `tzdata` and the
-Python 3.8 backport provide portable support. Unknown timezone context is never
+including future daylight-saving transitions; packaged `tzdata` provides portable support on every supported Python version. Unknown timezone context is never
 assumed to be UTC; dry-run plans mark required live resolution as pending.
 
 Naive datetime and date values denote local wall time in the selected policy;

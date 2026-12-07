@@ -67,11 +67,24 @@ def dataframe_from_columns(
         return pd.DataFrame(index=pd.RangeIndex(row_count))
     arrays = {index: _modern_array(column) for index, column in enumerate(columns)}
     dataframe = pd.DataFrame(arrays, copy=False)
-    dataframe.columns = list(column_names)
+    dataframe.columns = [str(name) for name in column_names]
     return dataframe
 
 
 def _modern_array(values: Sequence[Any]) -> Any:
+    dtype = _modern_dtype(values)
+    if dtype == "object":
+        return _object_array(values)
+    if dtype is not None:
+        return pd.array(values, dtype=dtype)
+    try:
+        return pd.array(values)
+    except (OverflowError, TypeError, ValueError):
+        return _object_array(values)
+
+
+def _modern_dtype(values: Sequence[Any]) -> str | None:
+    """Infer exact integral/object policies without constructing a value buffer."""
     from analytics_toolkit.sql.backends.native_scalars import (  # noqa: PLC0415 -- decoded carrier identity is established after registry initialization.
         ExactArray,
         ExactInterval,
@@ -97,8 +110,8 @@ def _modern_array(values: Sequence[Any]) -> Any:
         bytearray,
         memoryview,
     )
-    if not values:
-        return _object_array(values)
+    if len(values) == 0:
+        return "object"
     minimum: int | None = None
     maximum: int | None = None
     integers_only = True
@@ -106,8 +119,8 @@ def _modern_array(values: Sequence[Any]) -> Any:
         if value is None or value is pd.NA or value is pd.NaT:
             continue
         if is_native_float_nan(value) or isinstance(value, opaque_types):
-            return _object_array(values)
-        if isinstance(value, Integral) and not isinstance(value, bool):
+            return "object"
+        if isinstance(value, Integral) and not isinstance(value, (bool, np.timedelta64)):
             integer = int(value)
             minimum = integer if minimum is None else min(minimum, integer)
             maximum = integer if maximum is None else max(maximum, integer)
@@ -121,12 +134,8 @@ def _modern_array(values: Sequence[Any]) -> Any:
             if minimum >= 0 and maximum <= _UINT64_MAX
             else None
         )
-        return pd.array(values, dtype=dtype) if dtype is not None else _object_array(values)
-
-    try:
-        return pd.array(values)
-    except (OverflowError, TypeError, ValueError):
-        return _object_array(values)
+        return dtype if dtype is not None else "object"
+    return None
 
 
 def _object_array(values: Sequence[Any]) -> Any:

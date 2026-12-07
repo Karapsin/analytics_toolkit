@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 from agent_tools.sql_explorer_lifecycle_trace import RulerLifecycleTrace
@@ -27,6 +27,7 @@ from agent_tools.sql_explorer_render_diagnostics import (
     strip_record,
     styled_content_row,
 )
+from agent_tools.sql_explorer_visual_metadata import VisualCompletionPool
 from analytics_toolkit.sql_explorer.app import SqlExplorerApp
 from analytics_toolkit.sql_explorer.connections import ConnectionsRestart
 from analytics_toolkit.sql_explorer.connections_picker import (
@@ -140,6 +141,7 @@ class VisualExplorerApp(SqlExplorerApp):
         self._visual_workspace_restore_pending = False
         self._visual_database_restore_pending = False
         super().__init__(VisualSession())
+        cast("Any", self)._completion_pool = VisualCompletionPool()  # noqa: SLF001 -- scene workers never resolve real connections.
         self.ruler_trace: RulerLifecycleTrace | None = None
         if scene_id == "tab-database-change":
             self.ruler_trace = RulerLifecycleTrace(self)
@@ -745,7 +747,7 @@ def _scene_control_readiness(app: Any, screen: Any, details: dict[str, Any]) -> 
         details["conditions"]["automatic_completion_settled"] = (
             workspace.completion_auto_timer is None
         )
-        if workspace.completion_menu.is_open:
+        if scene == "editor-ready" or workspace.completion_menu.is_open:
             _completion_readiness(app, details)
     if scene in {"save-changes", "save-changes-cancel"}:
         _save_readiness(app, screen, details)

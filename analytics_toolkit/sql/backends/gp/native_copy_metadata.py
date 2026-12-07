@@ -8,6 +8,8 @@ from analytics_toolkit.sql.backends.execution_outcome import close_cursor
 from analytics_toolkit.sql.backends.native_copy_source import gp_raw_text_expression
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 
+from .native_source_decoders import capture_source_decoders
+
 
 def source_checkpoint_declarations(
     connection: Any,
@@ -20,6 +22,8 @@ def source_checkpoint_declarations(
         for name, source in source_types.items()
     }
     declarations = {}
+    if any(source.isdecimal() for source in source_types.values()):
+        capture_source_decoders(connection, ("TEXT",))
     for source in set(source_types.values()):
         if not source.isdecimal():
             continue

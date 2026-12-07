@@ -27,6 +27,23 @@ def _cat(*parts: str) -> str:
     return "concat(" + ", ".join(parts) + ")"
 
 
+def _closed_range(value: str, lower: int | str, upper: int | str) -> str:
+    # Trino 482 can fail while desugaring BETWEEN inside a lambda. The two
+    # comparisons keep the SQL null semantics without that planner rewrite.
+    return f"({value} >= {lower} AND {value} <= {upper})"
+
+
+def _calendar_years_valid() -> str:
+    local_year = _closed_range("_atk_temporal[5]", 1, 9999)
+    utc_year = _closed_range("_atk_temporal[6]", 1, 9999)
+    return f"({local_year} AND {utc_year})"
+
+
+def _pandas_timestamp_range(precision: int) -> str:
+    ticks = f"(_atk_temporal[3] * DECIMAL '{10 ** (9 - precision)}')"
+    return _closed_range(ticks, f"DECIMAL '{_MIN_PANDAS_NS}'", f"DECIMAL '{_MAX_PANDAS_NS}'")
+
+
 def _default_quote(value: str) -> str:
     # Keep this import lazy to avoid the temporal/outer encoder cycle.
     from .native_text_encoding import _json_quote  # noqa: PLC0415
@@ -67,7 +84,7 @@ def _iso_year(year: str) -> str:
         f"IF({year} > 0, '+', '-')",
         f"lpad({absolute}, greatest(4, length({absolute})), '0')",
     )
-    return f"IF({year} BETWEEN 0 AND 9999, {ordinary}, {expanded})"
+    return f"IF({_closed_range(year, 0, 9999)}, {ordinary}, {expanded})"
 
 
 def _calendar_prefix(wire: str, year: str) -> str:
@@ -117,7 +134,12 @@ def _ambiguity(value: str, precision: int) -> str:
     difference = f"({after} - {before})"
     earlier = f"CAST(date_add('second', -{difference}, {value}) AS TIMESTAMP({precision}))"
     later = f"CAST(date_add('second', {difference}, {value}) AS TIMESTAMP({precision}))"
-    return f"({difference} <> 0 AND ({earlier} = {local} OR {later} = {local}))"
+    fixed = (
+        f"(regexp_like(timezone({value}), '^[+-]') OR "
+        f"timezone({value}) IN ('UTC', 'GMT', 'Z', 'Etc/UTC', 'Etc/GMT'))"
+    )
+    probe = f"({difference} <> 0 AND ({earlier} = {local} OR {later} = {local}))"
+    return f"IF({fixed} OR NOT {_closed_range(f'year({value})', 1, 9999)}, FALSE, {probe})"
 
 
 def _failure(wire: str) -> str:
@@ -150,7 +172,7 @@ def _timestamp_fields(value: str, precision: int, *, aware: bool) -> list[str]:
 def _timestamp_valid(*, aware: bool) -> str:
     if not aware:
         return "TRUE"
-    calendar = "(_atk_temporal[5] BETWEEN 1 AND 9999 AND _atk_temporal[6] BETWEEN 1 AND 9999)"
+    calendar = _calendar_years_valid()
     permitted_wide_zone = (
         "(regexp_like(_atk_temporal[4], '^[+-]') OR "
         "_atk_temporal[4] IN ('UTC', 'GMT', 'Z', 'Etc/UTC', 'Etc/GMT'))"
@@ -168,13 +190,9 @@ def top_text_expression(
     _family, precision, aware = metadata
     fraction = _fixed_fraction("_atk_temporal[2]", precision)
     if nested_conversion and precision <= _PANDAS_PRECISION:
-        carrier = "(_atk_temporal[5] BETWEEN 1 AND 9999 AND _atk_temporal[6] BETWEEN 1 AND 9999)"
+        carrier = _calendar_years_valid()
         if precision > _PYTHON_PRECISION:
-            ns = f"(_atk_temporal[3] * DECIMAL '{10 ** (9 - precision)}')"
-            carrier = (
-                f"({carrier} AND {ns} BETWEEN DECIMAL '{_MIN_PANDAS_NS}' "
-                f"AND DECIMAL '{_MAX_PANDAS_NS}')"
-            )
+            carrier = f"({carrier} AND {_pandas_timestamp_range(precision)})"
         # convert_nested drops source precision hints at its scalar boundary.
         # Datetime/pandas ISO therefore uses its natural 0/6/9 digit fraction;
         # ExactTemporal retains declared precision, including expanded years.
@@ -235,7 +253,7 @@ def _zone_descriptor(quote: Callable[[str], str]) -> str:
 def _encoded_timestamp(
     value: str, precision: int, *, aware: bool, quote: Callable[[str], str]
 ) -> str:
-    calendar = "(_atk_temporal[5] BETWEEN 1 AND 9999 AND _atk_temporal[6] BETWEEN 1 AND 9999)"
+    calendar = _calendar_years_valid()
     raw = _cat(
         "'[\"ticks\",'",
         quote("CAST(_atk_temporal[3] AS VARCHAR)"),
@@ -259,11 +277,7 @@ def _encoded_timestamp(
     if precision <= _PYTHON_PRECISION:
         use_datetime = calendar
     elif precision <= _PANDAS_PRECISION:
-        ns = f"(_atk_temporal[3] * DECIMAL '{10 ** (9 - precision)}')"
-        use_datetime = (
-            f"({calendar} AND {ns} BETWEEN DECIMAL '{_MIN_PANDAS_NS}' "
-            f"AND DECIMAL '{_MAX_PANDAS_NS}')"
-        )
+        use_datetime = f"({calendar} AND {_pandas_timestamp_range(precision)})"
     else:
         use_datetime = "FALSE"
     selected = f"IF({use_datetime}, {datetime}, {raw})"
@@ -341,7 +355,7 @@ def _interval_days() -> str:
 
 
 def _interval_valid() -> str:
-    return f"({_interval_days()} BETWEEN DECIMAL '-999999999' AND DECIMAL '999999999')"
+    return _closed_range(_interval_days(), "DECIMAL '-999999999'", "DECIMAL '999999999'")
 
 
 def _encoded_interval(value: str) -> str:
@@ -350,11 +364,11 @@ def _encoded_interval(value: str) -> str:
     seconds = f"(({remainder} - mod({remainder}, DECIMAL '1000')) / DECIMAL '1000')"
     encoded = _cat(
         "'[\"timedelta\",'",
-        f"CAST({_interval_days()} AS VARCHAR)",
+        f"CAST(CAST({_interval_days()} AS BIGINT) AS VARCHAR)",
         "','",
-        f"CAST({seconds} AS VARCHAR)",
+        f"CAST(CAST({seconds} AS BIGINT) AS VARCHAR)",
         "','",
-        f"CAST({micros} AS VARCHAR)",
+        f"CAST(CAST({micros} AS BIGINT) AS VARCHAR)",
         "']'",
     )
     return _bound(

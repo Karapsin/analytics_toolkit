@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.sql.backends.execution_outcome import (
     close_cursor,  # noqa: F401 -- historical helper import.
@@ -27,11 +26,17 @@ from .models import (
 )
 from .utils import extract_row_count
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+    from sqlglot import Dialect
+
 
 class BackendAdapter(_common_methods.DataframePreparationPolicy):
     backend: BackendName
     display_name: str
     sqlglot_dialect: str
+    create_ddl_dialect: type[Dialect] | None = None
     identifier_quote: str
     supports_transactions: bool
     supports_analyze: bool

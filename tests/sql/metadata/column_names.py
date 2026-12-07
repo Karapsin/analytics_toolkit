@@ -12,7 +12,12 @@ from analytics_toolkit.sql.execution.cancellation import (
     SqlCancellationScope,
     activate_cancellation_scope,
 )
-from analytics_toolkit.sql.metadata import column_names
+from analytics_toolkit.sql.metadata import column_names, column_probe
+
+
+@pytest.fixture(autouse=True)
+def offline_probe_cancellation(monkeypatch):
+    monkeypatch.setattr(column_probe, "cancel_scope_queries", lambda scope: None)
 
 
 @pytest.mark.parametrize(
@@ -168,6 +173,57 @@ def test_ch_http_probe_retains_cluster_routing_and_cancellation(
     assert len(calls) == 2
     assert calls[0][1]["fmt"] == "JSON"
     assert calls[-1] == "closed"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_ch_metadata_fallback_describes_the_routed_relation(monkeypatch, native):
+    calls = []
+    clients = []
+
+    def probe(statement, **kwargs):
+        calls.append(("probe", statement))
+        message = "SELECT denied"
+        raise PermissionError(message)
+
+    def metadata(statement, **kwargs):
+        calls.append(("metadata", statement))
+        assert "cluster(" in statement
+        assert "remote_cluster" in statement
+        assert "odd.db" in statement
+        assert "Mixed Name" in statement
+        if native:
+            assert kwargs["settings"]["strings_as_bytes"] is True
+            assert "query_limit" not in kwargs
+        else:
+            assert "query_limit" not in kwargs  # Minimum HTTP SDK has no per-call override.
+            assert kwargs["query_formats"] == {"String": "bytes"}
+        return SimpleNamespace(result_rows=[("remote_only", "UInt64")])
+
+    def query(statement, **kwargs):
+        if statement.lstrip().startswith("DESCRIBE"):
+            return metadata(statement, **kwargs)
+        return probe(statement, **kwargs)
+
+    def connect(key):
+        raw = SimpleNamespace(
+            raw_query=probe,
+            query=query,
+            is_native_transport=native,
+            close=lambda: calls.append(("closed", "")),
+        )
+        config = SimpleNamespace(
+            cluster_routing=ChClusterRouting("remote_cluster"), database="default"
+        )
+        client = wrap_client(raw, config)
+        monkeypatch.setattr(client._managed_pairs, "resolve", lambda *args, **kwargs: None)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(column_names, "get_sql_connection", connect)
+    assert column_names.table_column_names("ch", "`odd.db`.`Mixed Name`") == ("remote_only",)
+    assert len(clients) == 2
+    assert clients[0] is not clients[1]
+    assert [kind for kind, statement in calls] == ["probe", "closed", "metadata", "closed"]
 
 
 @pytest.mark.parametrize("cancel_before_connect", [False, True])

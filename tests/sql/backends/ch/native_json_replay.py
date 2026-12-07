@@ -16,14 +16,18 @@ from analytics_toolkit.sql.backends.type_resolution import resolve_profile
 from analytics_toolkit.sql.backends.value_profiles import ColumnProfile
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from clickhouse_connect import json_impl
-from clickhouse_connect.datatypes import base, dynamic
+from clickhouse_connect.datatypes import base
 from clickhouse_connect.datatypes import format as source_formats
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_driver.reader import read_binary_bytes
 from sqlglot import exp
 
-from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
+from tests.sql.backends.ch._support.exact_transport import (
+    http_dynamic_module,
+    http_query_context,
+    http_source,
+)
 from tests.sql.backends.ch.native_json_native_writer import (
     _native_writer_readback,
     _profile_and_prepare,
@@ -36,6 +40,18 @@ from tests.sql.backends.ch.native_text_opaque import (
     _native_json_wire,
 )
 from tests.sql.backends.ch.native_text_read_formats import ReadFormatEngine
+
+dynamic = http_dynamic_module()
+
+
+def _legacy_writer_unavailable():
+    if dynamic is not None:
+        return False
+    assert capture_json_writer_metadata("http") == {
+        "json_writer_serializer": "unsupported",
+        "json_writer_format": "native",
+    }
+    return True
 
 
 class ReplayEngine(OpaqueExpressionEngine, ReadFormatEngine):
@@ -112,7 +128,7 @@ def _context(types, modes, column="payload", path=None):
     return {
         "driver": "http",
         "native_decoded_replay": True,
-        "json_writer_serializer": _serializer(dynamic.any_to_json),
+        "json_writer_serializer": _serializer(dynamic.any_to_json) if dynamic else "python",
         "registered_formats": {native.lower(): mode for native, mode in modes.items()},
         "json_paths": {(path or (column,)): {key: (native,) for key, native in types.items()}},
         **({"_native_copy_path": path} if path is not None else {}),
@@ -121,6 +137,8 @@ def _context(types, modes, column="payload", path=None):
 
 @pytest.mark.parametrize("column", ["payload", "_atk_text_1"])
 def test_decoded_json_numeric_string_replay_matches_actual_sdk_writer(monkeypatch, column):
+    if _legacy_writer_unavailable():
+        return
     modes = {"Int64": "string"}
     _formats(monkeypatch, modes)
     expected = _old_writer(_native_json_wire(("a", 7), ("z", 2)))
@@ -135,6 +153,8 @@ def test_decoded_json_numeric_string_replay_matches_actual_sdk_writer(monkeypatc
 
 
 def test_signed_uint64_replay_does_not_apply_unrelated_int64_string_mode(monkeypatch):
+    if _legacy_writer_unavailable():
+        return
     modes = {"UInt64": "signed", "Int64": "string"}
     _formats(monkeypatch, modes)
     maximum = 2**64 - 1
@@ -155,6 +175,8 @@ def test_signed_uint64_replay_does_not_apply_unrelated_int64_string_mode(monkeyp
 
 @pytest.mark.parametrize("serializer", ["selected", "python"])
 def test_replay_preserves_stable_primitive_siblings_and_selected_writer(monkeypatch, serializer):
+    if _legacy_writer_unavailable():
+        return
     if serializer == "python":
         monkeypatch.setattr(dynamic, "any_to_json", json_impl._pyjson_to_json)
     modes = {"Int64": "string"}
@@ -217,6 +239,9 @@ def test_replayed_json_child_uses_original_metadata_path_and_null_policy():
 
 
 def test_writer_metadata_uses_actual_function_identity_and_invokes_no_callback(monkeypatch):
+    if _legacy_writer_unavailable():
+        assert capture_json_writer_metadata("native")["json_writer_serializer"] == "native_v2"
+        return
     calls = []
 
     def untrusted(value):
@@ -235,6 +260,8 @@ def test_writer_metadata_uses_actual_function_identity_and_invokes_no_callback(m
 
 @pytest.mark.parametrize("writer_mode", ["native", "string"])
 def test_json_string_read_mode_fails_in_standard_old_insert_sampling(monkeypatch, writer_mode):
+    if _legacy_writer_unavailable():
+        return
     _formats(monkeypatch, {"Int64": "string", "JSON": "string"})
     monkeypatch.setattr(dynamic, "any_to_json", json_impl._pyjson_to_json)
     monkeypatch.setattr(base, "ch_write_formats", dict(base.ch_write_formats))
@@ -266,6 +293,8 @@ def test_unproved_json_replay_carrier_fails_before_generating_assignment():
 
 
 def test_writer_metadata_captures_selected_standard_binding_without_data(monkeypatch):
+    if _legacy_writer_unavailable():
+        return
     monkeypatch.setattr(dynamic, "any_to_json", json_impl._pyjson_to_json)
     metadata = capture_json_writer_metadata("http")
     assert metadata["json_writer_serializer"] == "python"

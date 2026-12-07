@@ -283,8 +283,10 @@ def test_clickhouse_current_database_is_resolved_before_cached_table_use() -> No
         assert discovery.cached("table") is None
         coordinator = CompletionCoordinator("ch", "ch", provider=Provider(), discovery=discovery)
         assert coordinator._run(CompletionRequest("ch", "ch", "table", "")) == ("local",)
-        assert discovery.cached("table") == ("local",)
-        assert discovery.context["database"] == "current"
+        assert discovery.cached("table") is None
+        assert coordinator.cached(CompletionRequest("ch", "ch", "table", "")) == ("local",)
+        assert "database" not in discovery.context
+        assert coordinator._resolved_namespace == ("", "current")
         coordinator.stop()
         _wait_for(lambda: coordinator.is_stopped)
     finally:
@@ -311,6 +313,7 @@ def test_partial_columns_retain_certified_names_until_complete_refresh(
     errored, ready = Event(), Event()
     try:
         coordinator._table_columns["t"] = ("certified",)
+        coordinator._physical_columns['["", "default", "t"]'] = ("certified",)
         coordinator._columns_cached_at["t"] = 0
         coordinator._stale_columns.add('["", "default", "t"]')
         coordinator._store_result(request, ("certified",))
@@ -319,7 +322,9 @@ def test_partial_columns_retain_certified_names_until_complete_refresh(
         coordinator.enqueue(request, refresh=True, on_error=lambda *args: errored.set())
         assert errored.wait(2)
         assert coordinator.metadata_incomplete
-        assert coordinator.cached(request) == ("certified",)
+        assert coordinator.cached(request) is None  # Active use must retry the stale source.
+        entry = coordinator._cache[request.cache_key]
+        assert entry.values == ("certified",)  # noqa: PD011 - metadata tuple, not a Series.
         assert coordinator._table_columns["t"] == ("certified",)
         partial[0] = False
         entry = coordinator._cache[request.cache_key]

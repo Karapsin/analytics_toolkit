@@ -125,17 +125,20 @@ def _registration_cursor(cursor: Any) -> Any:
     )
     from analytics_toolkit.sql.execution.observation import _ObservedConnection  # noqa: PLC0415
 
+    from .labeled_portal import _LabeledPortalCursor  # noqa: PLC0415 -- stream wrapper cycle.
+
     seen = set()
-    while isinstance(cursor, (_ObservedConnection, _MetadataConnection)):
+    while isinstance(cursor, (_ObservedConnection, _MetadataConnection, _LabeledPortalCursor)):
         if id(cursor) in seen:
             message = "Cannot resolve the native source cursor through a cyclic wrapper."
             raise ValueError(message)
         seen.add(id(cursor))
-        cursor = (
-            vars(cursor)["_target"]
-            if isinstance(cursor, _ObservedConnection)
-            else cursor.connection
-        )
+        if isinstance(cursor, _ObservedConnection):
+            cursor = vars(cursor)["_target"]
+        elif isinstance(cursor, _LabeledPortalCursor):
+            cursor = vars(cursor)["_cursor"]
+        else:
+            cursor = cursor.connection
     return cursor
 
 

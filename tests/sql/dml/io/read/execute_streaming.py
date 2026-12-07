@@ -66,7 +66,8 @@ class TransactionConnection:
     def get_transaction_status(self):
         return 2 if self.manual_transaction or self.pending or self.pending_setting else 0
 
-    def cursor(self, name=None):
+    def cursor(self, name=None, withhold=False):
+        assert not (name and self.autocommit and not withhold)
         cursor = TransactionCursor(self, name)
         self.cursors.append(cursor)
         return cursor

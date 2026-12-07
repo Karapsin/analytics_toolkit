@@ -12,7 +12,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 
-def converted_key_column(source: pd.Series, convert: Callable[[Any], Any]) -> pd.Series:
+def converted_key_column(
+    source: pd.Series,
+    convert: Callable[[Any], Any],
+    *,
+    copy_unchanged: bool = True,
+    object_dtype: bool = False,
+) -> pd.Series:
     """Convert each cell once and allocate object storage only after a change."""
     owned: np.ndarray[Any, np.dtype[np.object_]] | None = None
     for position, value in enumerate(source):
@@ -24,7 +30,9 @@ def converted_key_column(source: pd.Series, convert: Callable[[Any], Any]) -> pd
         if owned is not None:
             owned[position] = identity
     if owned is None:
-        return source.copy(deep=True)
+        if object_dtype:
+            return source.astype(object, copy=copy_unchanged)
+        return source.copy(deep=True) if copy_unchanged else source
     return pd.Series(owned, index=source.index, name=source.name, dtype=object, copy=False)
 
 

@@ -40,14 +40,25 @@ class FakeResult:
 class FakeClickHouseClient:
     def __init__(self) -> None:
         self.queries: list[str] = []
+        self.query_options: list[dict[str, Any]] = []
 
-    def query(self, sql: str) -> FakeResult:
+    def query(
+        self,
+        sql: str,
+        *,
+        settings: dict[str, Any] | None = None,
+        encoding: str | None = None,
+        query_formats: dict[str, str] | None = None,
+    ) -> FakeResult:
         self.queries.append(sql)
+        self.query_options.append(
+            {"settings": settings, "encoding": encoding, "query_formats": query_formats}
+        )
         if sql == "DESCRIBE TABLE (select id, amount from source)":
             return FakeResult(
                 [
-                    ("id", "UInt64"),
-                    ("amount", "Nullable(Decimal(18, 4))"),
+                    (b"id", b"UInt64"),
+                    (b"amount", b"Nullable(Decimal(18, 4))"),
                 ]
             )
         if sql == "DESCRIBE TABLE target":

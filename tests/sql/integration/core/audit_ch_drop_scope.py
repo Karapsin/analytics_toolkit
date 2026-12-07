@@ -254,7 +254,7 @@ def test_execute_create_skips_existing_remote_plain_target_before_setup(
 
     assert isinstance(result, sql.SqlOperationResult)
     assert result.rows == 0
-    assert result.data == 0
+    assert result.data is None
     assert result.metadata.statement_count == 0
     assert {scope: inventory(scope, [_DATABASE], relation) for scope in (_CORE, _ARCHIVE)} == before
     assert stored_rows(_ARCHIVE, _DATABASE, relation) == rows

@@ -69,7 +69,12 @@ def parse_completion_context(  # noqa: PLR0913 -- explicit cursor, backend and c
                 )
             )
         )
-        and (cursor_offset == len(text) or text[cursor_offset].isspace())
+        and (
+            fragment is not None
+            or cursor_offset == len(text)
+            or text[cursor_offset].isspace()
+            or text[cursor_offset] in ",)"
+        )
         else None
     )
     if projection is not None:
@@ -94,8 +99,8 @@ def parse_completion_context(  # noqa: PLR0913 -- explicit cursor, backend and c
         )
         return CompletionContext(
             request,
-            column_start if quoted_column else replacement_start,
-            column_end if quoted_column else replacement_end,
+            column_start if fragment is not None else replacement_start,
+            column_end if fragment is not None else replacement_end,
             raw_column_prefix if quoted_column else final_prefix,
             request.prefix,
         )
@@ -109,7 +114,9 @@ def parse_completion_context(  # noqa: PLR0913 -- explicit cursor, backend and c
         if replacement_end == cursor_offset and text[cursor_offset : cursor_offset + 1] == quote:
             replacement_end += 1
     final_prefix = text[replacement_start:cursor_offset]
-    catalog, schema, database = _namespace(parts, normalized_backend, trino_catalogs)
+    catalog, schema, database = _namespace(
+        parts, normalized_backend, trino_catalogs, relation.quoted
+    )
 
     prefix = parts[-1]
     request = CompletionRequest(
@@ -133,7 +140,10 @@ def parse_completion_context(  # noqa: PLR0913 -- explicit cursor, backend and c
 
 
 def _namespace(
-    parts: tuple[str, ...], backend: str, trino_catalogs: tuple[str, ...] | None
+    parts: tuple[str, ...],
+    backend: str,
+    trino_catalogs: tuple[str, ...] | None,
+    quoted: tuple[bool, ...] = (),
 ) -> tuple[str | None, str | None, str | None]:
     from .completion import (  # noqa: PLC0415 -- retain shared facade constants.
         _CATALOG_SCHEMA_TABLE_PARTS,
@@ -143,12 +153,21 @@ def _namespace(
     catalog: str | None = None
     schema: str | None = None
     database: str | None = None
+    canonical_catalog = next(
+        (
+            name
+            for name in trino_catalogs or ()
+            if name == parts[0]
+            or (not (quoted and quoted[0]) and name.casefold() == parts[0].casefold())
+        ),
+        None,
+    )
     if backend == "trino":
         if len(parts) >= _CATALOG_SCHEMA_TABLE_PARTS:
-            catalog, schema = parts[0], parts[1]
+            catalog, schema = canonical_catalog or parts[0], parts[1]
         elif len(parts) == _SCHEMA_TABLE_PARTS:
-            if trino_catalogs and parts[0] in trino_catalogs:
-                catalog = parts[0]
+            if canonical_catalog is not None:
+                catalog = canonical_catalog
             else:
                 schema = parts[0]
     elif len(parts) >= _SCHEMA_TABLE_PARTS:

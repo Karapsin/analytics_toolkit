@@ -398,15 +398,33 @@ def test_staged_source_full_retry_rematerializes_completed_ranges(  # noqa: PLR0
         target_alias,
         "retry_type_target",
     )
-    frame = canonical_frame()
+    # Calendar values require full source certification, which deliberately uses
+    # frozen replay rather than ordinal workers. Exercise the ranged retry plan
+    # with metadata-proven domains and nullable targets for nullable Trino SQL.
+    columns = ["row_id", "flag", "signed_value", "decimal_value", "float_value", "uuid_value"]
+    frame = canonical_frame()[columns]
+    source_schema = {name: canonical_schema("trino")[name] for name in columns}
+    target_schema = {
+        name: native if native.startswith("Nullable(") else f"Nullable({native})"
+        for name, native in canonical_schema("ch").items()
+        if name in columns
+    }
+    source_options = {**table_options("trino"), "partition_by": ["row_id"]}
+    # These nullable target domains cannot be MergeTree sorting keys. No
+    # partition or sort key is needed to exercise ordinal retry semantics.
+    target_options = {
+        **table_options("ch", only_shard=True),
+        "partition_by": None,
+        "order_by": "tuple()",
+    }
     sql.load_df(
         source_alias,
         source_table,
         frame,
         write_mode="replace",
-        table_schema=canonical_schema("trino"),
+        table_schema=source_schema,
         retry_cnt=1,
-        **table_options("trino"),
+        **source_options,
     )
     transferred = sql.transfer(
         source_alias,
@@ -421,9 +439,9 @@ def test_staged_source_full_retry_rematerializes_completed_ranges(  # noqa: PLR0
         target_rows_per_second=False,
         full_retry_cnt=2,
         full_timeout_increment=0,
-        table_schema=canonical_schema("ch"),
+        table_schema=target_schema,
         retry_cnt=1,
-        **table_options("ch", only_shard=True),
+        **target_options,
     )
     assert transferred == len(frame)
     assert fault_count == 1 and read_counts[parent] == 2
@@ -441,7 +459,22 @@ def test_staged_source_full_retry_rematerializes_completed_ranges(  # noqa: PLR0
     assert set(reads_by_attempt[2]) == expected_ranges
     assert completed_first in reads_by_attempt[1]
     assert completed_first in reads_by_attempt[2]
-    _assert_canonical_table(target_alias, target_table, "ch", frame)
+    projection = ", ".join(_quote_column("ch", name) for name in columns)
+    actual = sql.read(target_alias, f"SELECT {projection} FROM {target_table} ORDER BY row_id")
+    assert_exact_frame(actual, frame, decimal_columns=("decimal_value",))
+    info = sql.table_info(target_alias, target_table, include_row_count=True)
+    assert info.exists and info.row_count == len(frame)
+    assert set(info.columns) == set(columns)
+    schema_contains(
+        info.columns,
+        {
+            name: tuple(
+                token if token.startswith("nullable(") else f"nullable({token})"
+                for token in canonical_type_tokens("ch")[name]
+            )
+            for name in columns
+        },
+    )
 
 
 @pytest.mark.sql_scenario("types.transfer.staged_small.ch.gp")
@@ -509,14 +542,18 @@ def test_staged_ch_to_gp_consolidation_replaces_closed_coordinator(
 
     def close_before_consolidation(*args: Any, **kwargs: Any) -> Any:
         nonlocal coordinator_closed
+        target_ref = args[1]
         if not coordinator_closed:
-            target_ref = args[1]
+            assert len(args[3]) > 1, "the fixture must consolidate multiple worker stages"
             target_ref["connection"] = staged_module.get_sql_connection(
                 args[0].to_db_key,
             )
             target_ref["connection"].close()
             coordinator_closed = True
-        return real_consolidate(*args, **kwargs)
+        closed_connection = target_ref["connection"]
+        result = real_consolidate(*args, **kwargs)
+        assert target_ref["connection"] is not closed_connection
+        return result
 
     monkeypatch.setattr(
         staged_module,
@@ -537,15 +574,22 @@ def test_staged_ch_to_gp_consolidation_replaces_closed_coordinator(
         target_alias,
         "staged_refresh_target",
     )
-    frame = canonical_frame()
+    # ClickHouse String -> PostgreSQL text needs value certification (including
+    # encoding/NUL checks), which takes frozen replay before consolidation.
+    # Keep rich numeric/null/UUID values whose declared domains admit workers.
+    columns = ["row_id", "flag", "signed_value", "decimal_value", "float_value", "uuid_value"]
+    frame = canonical_frame()[columns]
+    source_schema = {name: canonical_schema("ch")[name] for name in columns}
+    target_schema = {name: canonical_schema("gp")[name] for name in columns}
+    source_options = {**table_options("ch", only_shard=True), "partition_by": ["row_id"]}
     sql.load_df(
         source_alias,
         source_table,
         frame,
         write_mode="replace",
-        table_schema=canonical_schema("ch"),
+        table_schema=source_schema,
         retry_cnt=1,
-        **table_options("ch", only_shard=True),
+        **source_options,
     )
 
     transferred = sql.transfer(
@@ -558,11 +602,17 @@ def test_staged_ch_to_gp_consolidation_replaces_closed_coordinator(
         batch_size=2,
         adaptive_batch_size=False,
         target_rows_per_second=False,
-        table_schema=canonical_schema("gp"),
+        table_schema=target_schema,
         retry_cnt=1,
         **table_options("gp"),
     )
 
     assert coordinator_closed
     assert transferred == len(frame)
-    _assert_canonical_table(target_alias, target_table, "gp", frame)
+    projection = ", ".join(_quote_column("gp", name) for name in columns)
+    actual = sql.read(target_alias, f"SELECT {projection} FROM {target_table} ORDER BY row_id")
+    assert_exact_frame(actual, frame, decimal_columns=("decimal_value",))
+    info = sql.table_info(target_alias, target_table, include_row_count=True)
+    assert info.exists and info.row_count == len(frame)
+    assert set(info.columns) == set(columns)
+    schema_contains(info.columns, {name: canonical_type_tokens("gp")[name] for name in columns})

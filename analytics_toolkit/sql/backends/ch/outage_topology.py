@@ -11,6 +11,7 @@ from importlib import import_module
 from typing import Any
 from uuid import UUID
 
+from analytics_toolkit.general.logging import _diagnostics_are_private
 from analytics_toolkit.sql.connection.errors import (
     ClickHouseClusterTopologyError,
     ClickHouseClusterUnavailableError,
@@ -31,6 +32,7 @@ _PROBE_FIELDS = 4
 _HOST_FIELDS = 4
 _TABLE_FIELDS = 5
 _MAX_TCP_PORT = 65535
+_NO_REMOTE_SHARD_AVAILABLE = 519
 
 PROBE_SETTINGS = {
     "skip_unavailable_shards": 1,
@@ -85,6 +87,35 @@ def query_rows(
     sql = apply_query_label(sql, current_backend_query_label())
     result = client.query(sql, **({"settings": settings} if settings is not None else {}))
     return decode_metadata_rows(list(result.result_rows), text_columns)
+
+
+def _probe_hosts(client: Any, cluster_literal: str, settings: dict[str, Any]) -> list[Any]:
+    try:
+        return query_rows(
+            client,
+            "SELECT _shard_num, hostName(), toString(serverUUID()), tcpPort() "  # noqa: S608 - escaped literals or parsed SQL identifiers
+            f"FROM clusterAllReplicas({cluster_literal}, system, one)",
+            settings=settings,
+            text_columns=(1, 2),
+        )
+    except Exception as exc:
+        http_exceptions = sys.modules.get("clickhouse_connect.driver.exceptions")
+        if isinstance(exc, getattr(http_exceptions, "DatabaseError", ())):
+            message = str(exc)
+            unavailable = (
+                f"Code: {_NO_REMOTE_SHARD_AVAILABLE}." in message.partition("\n")[0]
+                and "(NO_REMOTE_SHARD_AVAILABLE)" in message
+            )
+        else:
+            unavailable = (
+                type(exc).__module__ == "clickhouse_driver.errors"
+                and type(exc).__name__ == "ServerException"
+                and getattr(exc, "code", None) == _NO_REMOTE_SHARD_AVAILABLE
+            )
+        if not unavailable:
+            raise
+        # The server may fail to infer the probe's schema when every host is down.
+        return []
 
 
 def _probe_settings(client: Any) -> tuple[dict[str, Any], dict[str, tuple[str, bool]]]:
@@ -163,6 +194,8 @@ def warn_degraded(
         state.warned.add(key)
         state.observed_partial = True
         state.incomplete_aliases.add(config.connection_key)
+        if _diagnostics_are_private():
+            return
         state.resources.setdefault("completion_callbacks", {})[config.connection_key] = (
             lambda success: _completion_banner(state, config.connection_key, succeeded=success)
         )
@@ -251,13 +284,7 @@ class ClusterScope:
             msg = f"Cluster {self.cluster!r} has no unique hosts."
             raise ClickHouseClusterTopologyError(msg)
         self.probe_settings, self.setting_metadata = _probe_settings(client)
-        reached = query_rows(
-            client,
-            f"SELECT _shard_num, hostName(), toString(serverUUID()), tcpPort() "  # noqa: S608 - escaped literals or parsed SQL identifiers
-            f"FROM clusterAllReplicas({literal}, system, one)",
-            settings=self.probe_settings,
-            text_columns=(1, 2),
-        )
+        reached = _probe_hosts(client, literal, self.probe_settings)
         try:
             positions = [int(row[0]) for row in reached]
             if any(len(row) < _PROBE_FIELDS or not row[1] for row in reached):
@@ -347,6 +374,8 @@ class ClusterScope:
             self.require_all(selected, reason)
 
     def objects(self, database: str, table: str) -> list[TableObject]:
+        if not self.reachable:
+            return []
         sql = (
             "SELECT _shard_num, engine, engine_full, create_table_query, toString(uuid) "  # noqa: S608 - escaped literals or parsed SQL identifiers
             f"FROM clusterAllReplicas({sql_string_literal(self.cluster)}, system, tables) "
@@ -427,7 +456,7 @@ class ClusterScope:
                     require_replica_layout,
                 )
 
-                by_position = replica_metadata(self, database, relation)
+                by_position = replica_metadata(self, database, relation, selected=selected)
                 require_replica_layout(selected, by_position, table)
                 usable = [
                     host

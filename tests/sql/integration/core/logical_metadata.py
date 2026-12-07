@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.backends.ch.outage_context import internal_io
+from analytics_toolkit.sql.execution.labels import apply_query_label
 
 from tests.sql.integration._support.reconfiguration import (
     create_owned,
@@ -50,13 +52,26 @@ def test_native_clickhouse_logical_statistics_and_replica_identity(
                 f"DROP TABLE IF EXISTS {table} SYNC",
             )
             function = "cluster" if replicated else "clusterAllReplicas"
-            sql.execute(
-                "ch",
+            statement = apply_query_label(
                 f"INSERT INTO FUNCTION {function}({literal(_CLUSTER)}, "
-                f"{literal(_DATABASE)}, {literal(physical)}) VALUES (1), (2), (3)",
-                retry_cnt=1,
-                query_label=label("metadata-owned-seed"),
+                f"{literal(_DATABASE)}, {literal(physical)}, rand()) VALUES (1), (2), (3)",
+                label("metadata-owned-seed"),
             )
+            connection = sql.get_sql_connection("ch")
+            try:
+                # Seed every independent storage instance once. Replicated
+                # storage gets one insert and the existing synchronization barrier.
+                with internal_io():
+                    for position in (1,) if replicated else (1, 2):
+                        connection.command(
+                            statement,
+                            settings={
+                                "insert_shard_id": position,
+                                "distributed_foreground_insert": 1,
+                            },
+                        )
+            finally:
+                connection.close()
             if replicated:
                 sql.execute(
                     "ch",

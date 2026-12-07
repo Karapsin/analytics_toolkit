@@ -13,6 +13,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from .completion_scope import DIALECTS, marked_statement
 from .identifier_completion import identifier_tokens, quote_completion_name
+from .quiet_sql import quiet_parse, quiet_parse_one
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,7 +35,7 @@ def column_fragment(text: str, cursor: int, backend: str) -> tuple[int, int] | N
         (
             (token.start, token.end + 1)
             for token in tokens
-            if token.start < cursor <= token.end + 1
+            if token.start <= cursor <= token.end + 1
             and (
                 token.token_type == TokenType.IDENTIFIER
                 or text[token.start : token.end + 1].isidentifier()
@@ -49,7 +50,7 @@ def projection_context(text: str, start: int, end: int, backend: str) -> str | N
     dialect = _DIALECTS.get(backend, backend)
     candidate = marked_statement(text, start, end, _MARKER)
     try:
-        statements = sqlglot.parse(candidate, read=dialect)
+        statements = quiet_parse(candidate, read=dialect)
         for statement in statements:
             if statement is None:
                 continue
@@ -59,12 +60,21 @@ def projection_context(text: str, start: int, end: int, backend: str) -> str | N
                 select = column.find_ancestor(exp.Select)
                 if select is None:
                     continue
-                # Resolve only expressions belonging to this SELECT's projection
-                # or WHERE, never aliases or an enclosing query's sources.
+                # Keep the marker in the current SELECT's expression clauses,
+                # excluding declarations/aliases and nested source scopes.
                 node: exp.Expression = column
                 while node.parent is not select and node.parent is not None:
                     node = cast("exp.Expression", node.parent)
-                if node not in select.expressions and node is not select.args.get("where"):
+                allowed = (
+                    *select.expressions,
+                    select.args.get("where"),
+                    select.args.get("order"),
+                    select.args.get("group"),
+                    select.args.get("having"),
+                    select.args.get("qualify"),
+                    *select.args.get("joins", ()),
+                )
+                if node not in allowed:
                     continue
                 if not (select.args.get("from_") or select.args.get("from")):
                     continue
@@ -81,21 +91,30 @@ def projection_suggestions(
 ) -> tuple[str, ...]:
     """Resolve aliases, CTE output names and stars in the cursor's scope."""
     dialect = _DIALECTS.get(backend, backend)
-    root = normalize_identifiers(sqlglot.parse_one(statement, read=dialect), dialect=dialect)
+    root = normalize_identifiers(quiet_parse_one(statement, read=dialect), dialect=dialect)
     scopes = traverse_scope(root)
     target = next(
-        (scope for scope in scopes if any(c.name == _MARKER for c in scope.columns)),
+        (scope for scope in scopes if any(c.name == _MARKER for c in scope.find_all(exp.Column))),
         None,
     )
     if target is None:
         return ()
-    marker = next(c for c in target.columns if c.name == _MARKER)
+    marker = next(c for c in target.find_all(exp.Column) if c.name == _MARKER)
+    complete = True
+    extracted = True
+
+    def load_table(table: str) -> tuple[str, ...]:
+        nonlocal complete, extracted
+        names = columns_for_table(table)
+        complete = complete and getattr(names, "complete", True)
+        extracted = extracted and getattr(names, "extracted", True)
+        return names
 
     def quoted(name: str) -> str:
         return quote_completion_name(name, backend)
 
     available = {
-        alias: _source_columns(source, frozenset(), dialect, columns_for_table)
+        alias: _source_columns(source, frozenset(), dialect, load_table)
         for alias, (_, source) in target.selected_sources.items()
         if not marker.table or alias == marker.table
     }
@@ -105,7 +124,11 @@ def projection_suggestions(
         for alias, names in available.items()
         for name in names
     }
-    return tuple(sorted(suggestions, key=str.casefold))
+    from .metadata_listing import MetadataListing  # noqa: PLC0415 -- preserve tuple metadata.
+
+    return MetadataListing(
+        sorted(suggestions, key=str.casefold), complete=complete, extracted=extracted
+    )
 
 
 def _source_columns(

@@ -95,7 +95,7 @@ def test_inferred_timestamp_adaptation_uses_native_checkpoint_without_authoritat
     monkeypatch,
 ):
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend="trino", input_resolution={}),
+        options=SimpleNamespace(to_db_backend="trino", to_db_key="trino", input_resolution={}),
         schema={"value": "TIMESTAMP(9)"},
         state=SimpleNamespace(),
         frozen=False,
@@ -144,7 +144,7 @@ def test_native_missing_source_type_fails_before_decoder_metadata_or_mutation(mo
 @pytest.mark.parametrize("native", ["Dynamic", "JSON"])
 def test_dynamic_text_defers_only_its_guard_until_native_schema_inventory(monkeypatch, native):
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend="ch", input_resolution={}),
+        options=SimpleNamespace(to_db_backend="ch", to_db_key="ch", input_resolution={}),
         schema={"value": "String", "id": "Int64"},
         state=SimpleNamespace(),
         frozen=False,
@@ -187,6 +187,7 @@ def test_direct_native_retry_rebinds_source_decoder_before_any_assignment(monkey
         options=SimpleNamespace(
             to_db_backend="gp",
             from_db_key="gp",
+            to_db_key="gp",
             source_sql="SELECT value FROM source",
             input_resolution=resolution,
         ),
@@ -213,7 +214,12 @@ def test_direct_native_retry_rebinds_source_decoder_before_any_assignment(monkey
             resolution,
             source["connection"],
             {"value": "BIGINT"},
-            {"source_types": {"value": "BIGINT"}, "source_query": "SELECT value FROM source"},
+            {
+                "source_types": {"value": "BIGINT"},
+                "source_query": "SELECT value FROM source",
+                "target_config": query_input.get_connection_config("gp"),
+                "target_connection": target["connection"],
+            },
         )
     ]
 
@@ -225,6 +231,7 @@ def test_equal_precision_timestamp_requires_checkpoint_unless_storage_metadata_p
     prepared = SimpleNamespace(
         options=SimpleNamespace(
             to_db_backend="trino",
+            to_db_key="trino",
             target_table="catalog.sandbox.events",
             regular_ddl_properties={"format_version": 3},
             input_resolution={},
@@ -267,6 +274,7 @@ def test_direct_timestamp_retry_rejects_lost_unrestricted_storage_proof(monkeypa
     prepared = SimpleNamespace(
         options=SimpleNamespace(
             to_db_backend="trino",
+            to_db_key="trino",
             target_table="catalog.sandbox.events",
             regular_ddl_properties=None,
             input_resolution={"query_python_consumer": False},
@@ -336,7 +344,7 @@ def test_equal_fixed_type_keeps_raw_disjoint_and_decoded_self_replay_routes(
     monkeypatch, native, context, overlap
 ):
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend="ch", input_resolution={}),
+        options=SimpleNamespace(to_db_backend="ch", to_db_key="ch", input_resolution={}),
         schema={"value": native},
         state=SimpleNamespace(),
         frozen=False,
@@ -371,7 +379,7 @@ def test_owner_chosen_unsupported_codecs_fail_before_checkpoint_or_target_work(
     monkeypatch, backend, source_type, target_type, context
 ):
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend=backend, input_resolution={}),
+        options=SimpleNamespace(to_db_backend=backend, to_db_key=backend, input_resolution={}),
         schema={"value": target_type},
     )
     request = query_input.QueryInputRequest(
@@ -393,3 +401,35 @@ def test_owner_chosen_unsupported_codecs_fail_before_checkpoint_or_target_work(
         query_input._prepare_native_query_input(
             prepared, request, [SourceColumn("value", source_type)], ref, ref
         )
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_type"),
+    [("String", "String"), ("Tuple(a Int64, b Int64)", "Tuple(Int64, Int64)")],
+)
+def test_raw_metadata_copy_never_admits_an_unused_python_decoder(
+    monkeypatch, source_type, target_type
+):
+    prepared = SimpleNamespace(
+        options=SimpleNamespace(to_db_backend="ch", to_db_key="ch", input_resolution={}),
+        schema={"value": target_type},
+        state=SimpleNamespace(),
+        frozen=False,
+    )
+    request = query_input.QueryInputRequest("ch", "ch", "db.target", "SELECT value FROM source")
+
+    def unused(*_args, **_kwargs):
+        pytest.fail("Raw SQL assignment must not bind or validate a Python decoder")
+
+    monkeypatch.setattr(query_input, "bind_native_text_context", unused)
+    monkeypatch.setattr(query_input, "require_supported_native_text_copy", unused)
+    monkeypatch.setattr(query_input, "prepare_native_checkpoint", unused)
+    monkeypatch.setattr(type_resolution, "requires_adaptive_resolution", lambda *_args: False)
+    monkeypatch.setattr(query_input, "freeze_destination_timezone", lambda *_args: None)
+    ref = {"connection": object()}
+    query_input._prepare_native_query_input(
+        prepared, request, [SourceColumn("value", source_type)], ref, ref
+    )
+    assert prepared.frozen is False
+    assert prepared.options.input_resolution["native_decoded_replay"] is False
+    assert "native_text_scopes" not in prepared.options.input_resolution

@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.dml.load.load_sql_table import AmbiguousTableLoadError
 
 from tests.conftest import DEFAULT_SQL_CONNECTIONS
 from tests.sql._support.adaptive_transfer import track_spools
@@ -34,7 +35,8 @@ def test_public_self_replacement_retains_certified_input_after_terminal_publicat
 
     monkeypatch.setattr(database, "_insert", fail_target_population)
     try:
-        with pytest.raises(failure_type, match="Publication stopped") as caught:
+        expected = AmbiguousTableLoadError if failure_type is ConnectionError else failure_type
+        with pytest.raises(expected) as caught:
             sql.create_table(
                 "gp",
                 "sandbox.events",
@@ -45,8 +47,12 @@ def test_public_self_replacement_retains_certified_input_after_terminal_publicat
                 timeout_increment=0,
             )
 
-        assert caught.value is failure
-        retained = failure.analytics_toolkit_sql_retained_query_checkpoints
+        if failure_type is ConnectionError:
+            assert caught.value.__cause__ is failure
+            assert "Publication stopped" not in str(caught.value)
+        else:
+            assert caught.value is failure
+        retained = caught.value.analytics_toolkit_sql_retained_query_checkpoints
         assert retained["row_count"] == len(rows)
         assert retained["final_stage"]
         assert submissions

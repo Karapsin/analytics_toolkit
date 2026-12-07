@@ -20,14 +20,16 @@ def test_unavailable_source_factory_is_reported_without_a_partial_dataset():
         proposed={"configs/DL objects/datasets.json": {}},
         report={"fidelity": [], "blockers": []},
         dataset_keys={"sales": "sales"},
-        connection_keys={},
+        connection_keys={"ch": "ch"},
         mode="adopt",
     )
     importing.import_dataset(
         SimpleNamespace(capabilities={"dataset_sources": {}}), dataset(), context
     )
     assert context.proposed["configs/DL objects/datasets.json"] == {}
-    assert context.report["blockers"][0]["resource"] == "dataset:sales"
+    assert context.report["blockers"] == [
+        {"resource": "dataset:sales", "reason": "Source factory unavailable: CH_TABLE"}
+    ]
     assert context.report["fidelity"][0]["status"] == "unsupported"
 
 

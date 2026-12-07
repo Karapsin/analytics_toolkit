@@ -88,7 +88,8 @@
         "#run-query",
         "#command-row",
         "#command-input",
-        "#column-ruler"
+        "#column-ruler",
+        "#completion-menu"
       ]
     },
     {
@@ -568,6 +569,7 @@
         "#settings-dialog",
         "#settings-title",
         "#settings-fields",
+        "#settings-fields-scroll",
         "#settings-run-binding",
         "#settings-confirm",
         "#settings-keyboard",
@@ -589,6 +591,7 @@
         "#settings-dialog",
         "#settings-title",
         "#settings-fields",
+        "#settings-fields-scroll",
         "#settings-run-binding",
         "#settings-confirm",
         "#settings-keyboard",

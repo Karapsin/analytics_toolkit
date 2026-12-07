@@ -9,6 +9,7 @@ from sqlglot import exp, parse_one
 from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 
 from .native_text_float_repr import python_float_text_expression
+from .storage_types import logical_storage_type
 
 if TYPE_CHECKING:
     from .native_text_opaque import OpaqueEncoder
@@ -49,7 +50,7 @@ def selected_source_context(column_sql: str, context: dict[str, Any]) -> dict[st
 
 def scalar_numeric_format(source_type: str, context: dict[str, Any]) -> str | None:
     """Return the effective numeric representation mode; no rows are inspected."""
-    name = parse_native_type(source_type).base.name
+    name = parse_native_type(logical_storage_type(source_type)).base.name
     if name in _INTERVALS and context.get("driver", "native") != "http":
         return "interval"
     if context.get("driver", "native") != "http":
@@ -58,13 +59,15 @@ def scalar_numeric_format(source_type: str, context: dict[str, Any]) -> str | No
     mode = context.get("read_formats", {}).get(name, registered.get(name, "native"))
     if mode == "string" and name in _SMALL_INTEGERS | _BIG_INTEGERS | _FLOATS | _INTERVALS:
         return "string"
+    if name in {"date", "date32", "time", "time64"} and mode == "int":
+        return "date_int" if name.startswith("date") else "clock_int"
     if name == "uint64" and mode == "signed":
         return "signed"
     return "interval" if name in _INTERVALS else None
 
 
 def _nullable(source_type: str) -> bool:
-    parsed = parse_native_type(source_type)
+    parsed = parse_native_type(logical_storage_type(source_type))
     if parsed.name == "nullable":
         return True
     return parsed.name == "lowcardinality" and _nullable(parsed.arguments[0])
@@ -83,8 +86,19 @@ def effective_source_carrier(
     mode = scalar_numeric_format(source_type, context)
     if mode is None:
         return None
-    name = parse_native_type(source_type).base.name
+    name = parse_native_type(logical_storage_type(source_type)).base.name
     nullable = _nullable(source_type)
+    if mode == "date_int":
+        value = (
+            f"reinterpret(reinterpret({column_sql}, 'FixedString(4)'), 'Int32')"
+            if name == "date32"
+            else f"toUInt32({column_sql})"
+        )
+        return ("Nullable(Int64)" if nullable else "Int64", value)
+    if mode == "clock_int":
+        width, storage = (4, "Int32") if name == "time" else (8, "Int64")
+        value = f"reinterpret(reinterpret({column_sql}, 'FixedString({width})'), '{storage}')"
+        return ("Nullable(Int64)" if nullable else "Int64", value)
     if mode in {"signed", "interval"}:
         value = (
             f"reinterpretAsInt64({column_sql})" if mode == "signed" else _interval_value(column_sql)

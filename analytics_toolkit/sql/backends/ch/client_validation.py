@@ -696,7 +696,9 @@ def _encode_native_batch(codecs: _ClientCodecs, rows: Sequence[Sequence[Any]]) -
         raise ClientWriteValidationError(message)
     counts = []
     for start in range(0, len(rows), size):
-        block = rows[start : start + size]
+        # Normalize each SDK-sized row block once, then expose its columns to
+        # their encoders without re-running whole-row preparation per column.
+        block = list(rows[start : start + size])
         counts.append(len(block))
         for index, (name, native) in enumerate(codecs.schema):
             if name in codecs.encoded:

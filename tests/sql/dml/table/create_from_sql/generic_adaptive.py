@@ -16,6 +16,9 @@ from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.dml import query_input, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
+from sqlglot import exp, parse_one
+
+from tests.sql._support.generic_native_stage import acknowledge, metadata_connection
 
 create = importlib.import_module("analytics_toolkit.sql.dml.table.create_table_from_sql")
 
@@ -36,77 +39,55 @@ def record_native_copy(state, _backend, _connection, table, query, schema, **_kw
 
 
 def _install_native_stage(monkeypatch, state, backend):
-    frozen_rows = []
-
     def native_stage(_backend, _connection, _table, _frame, **kwargs):
-        stage = "sandbox.native_checkpoint"
+        stage = f"sandbox.native_checkpoint_{len(state.tables)}"
         kwargs["on_stage_candidate"](stage)
-        kwargs["on_resource_created"](stage)
+        acknowledge(state, backend, stage, kwargs, stage=True)
         return stage
 
     def native_insert(_connection, table, query, schema, **_kwargs):
-        if table == "sandbox.native_checkpoint":
-            if schema["id"] == "SMALLINT" and any(row[0] > 32767 for row in state.rows):
+        tree = parse_one(query, read="postgres" if backend == "gp" else "trino")
+        sources = [
+            state.tables[name]
+            for source in tree.find_all(exp.Table)
+            if (name := ".".join(part.name for part in source.parts)) in state.tables
+            and name != "sandbox.events"
+        ]
+        selected = list(sources[0].rows if sources else state.rows)
+        if table.startswith("sandbox.native_checkpoint_"):
+            if schema["id"] == "SMALLINT" and any(row[0] > 32767 for row in selected):
                 error = ValueError("native integer out of range")
                 error.analytics_toolkit_sql_retry_safe = False
                 raise error
-            frozen_rows[:] = list(state.rows)
+            frozen_rows = selected
             if schema["id"] == "TIMESTAMP(3) WITH TIME ZONE":
-                frozen_rows[:] = [(row[0].replace(microsecond=123000),) for row in state.rows]
+                frozen_rows = [(row[0].replace(microsecond=123000),) for row in selected]
+            state.tables[table].rows = frozen_rows
             state.events.append("certified")
         else:
             state.native_copies.append((table, query, schema))
-            state.inserts.append(list(frozen_rows))
+            state.inserts.append(selected)
             if state.fail_insert and len(state.inserts) == 1:
                 state.rows = ((999,),)
                 message = "lost data acknowledgement"
                 raise ConnectionError(message)
-        return len(frozen_rows)
+            state.tables[table].rows.extend(selected)
+        return len(selected)
 
     monkeypatch.setattr(query_native_checkpoint, "create_stage_table", native_stage)
-    monkeypatch.setattr(
-        query_native_checkpoint, "supports_created_resource_identity", lambda _a: False
-    )
     monkeypatch.setattr(query_native_checkpoint, "cleanup_acknowledged_stages", lambda *_a: None)
 
     def count_failures(_connection, query, **_kwargs):
         if "AS SMALLINT" in query or "32768" in query:
-            return sum(row[0] > 32767 for row in frozen_rows)
+            return sum(row[0] > 32767 for row in state.rows)
         return 0
 
     monkeypatch.setattr(get_backend_adapter(backend), "count_source_rows", count_failures)
     monkeypatch.setattr(get_backend_adapter(backend), "insert_from_query", native_insert)
     monkeypatch.setattr(
-        get_backend_adapter(backend), "count_table_rows", lambda *_a, **_k: len(frozen_rows)
-    )
-
-
-def _metadata_connection(state):
-    class MetadataCursor:
-        string_types = None
-        tzinfo_factory = dt.timezone
-
-        def execute(self, *_args, **_kwargs):
-            pytest.fail("Known source types must not need catalog queries")
-
-        def fetchone(self):
-            pytest.fail("Decoder inspection must not fetch source values")
-
-        def fetchmany(self, _size=None):
-            pytest.fail("Decoder inspection must not fetch source values")
-
-        def fetchall(self):
-            pytest.fail("Decoder inspection must not fetch source values")
-
-        def close(self):
-            state.metadata_closed += 1
-
-    def metadata_cursor():
-        state.metadata_opened += 1
-        return MetadataCursor()
-
-    return SimpleNamespace(
-        close=lambda: None, rollback=lambda: None, cursor=metadata_cursor, string_types=None
+        get_backend_adapter(backend),
+        "count_table_rows",
+        lambda _connection, name, **_k: len(state.tables[name].rows),
     )
 
 
@@ -135,8 +116,10 @@ def install(monkeypatch):
             metadata_closed=0,
         )
         states.append(state)
-        connection = _metadata_connection(state)
-        monkeypatch.setattr(create, "get_sql_connection", lambda _key: connection)
+        state.tables = {}
+        monkeypatch.setattr(
+            create, "get_sql_connection", lambda _key: metadata_connection(state, backend)
+        )
         monkeypatch.setattr(create, "table_exists", lambda *_a: False)
 
         def inspect(*_args):
@@ -152,7 +135,7 @@ def install(monkeypatch):
         def create_table(_backend, _connection, table, _frame, **kwargs):
             state.schema = kwargs["table_schema"]
             state.events.append("create")
-            kwargs["on_resource_created"](table)
+            acknowledge(state, backend, table, kwargs)
 
         def read(*_args, **_kwargs):
             state.reads += 1

@@ -29,7 +29,7 @@ class Connection:
         self.results = list(results)
         self.queries = []
 
-    def query(self, query):
+    def query(self, query, **kwargs):
         self.queries.append(query)
         return SimpleNamespace(result_rows=self.results.pop(0))
 
@@ -75,6 +75,8 @@ def test_collector_discovers_nested_dynamic_metadata_without_reading_values():
     assert len(connection.queries) == 2
     assert "JSONAllPathsWithTypes" in connection.queries[0]
     assert "dynamicType" in connection.queries[1]
+    assert "CAST(getSubcolumn(" in connection.queries[1]
+    assert "AS Dynamic)" in connection.queries[1]
     assert not connection.results
 
 

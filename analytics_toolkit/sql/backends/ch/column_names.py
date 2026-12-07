@@ -14,6 +14,27 @@ _NONINSERTABLE_KINDS = {"ALIAS", "MATERIALIZED", "EPHEMERAL"}
 _INSERTABLE_KINDS = {"", "DEFAULT", "EPHEMERAL"}
 
 
+def get_table_column_names_metadata(
+    adapter: Any, connection: Any, table_name: str, *, connection_key: str
+) -> tuple[str, ...]:
+    """Describe the same routed relation as the one-row completion probe."""
+    from analytics_toolkit.sql.core.identifiers import (  # noqa: PLC0415 -- adapter registry cycle.
+        TableIdentifier,
+    )
+
+    from .native_metadata import native_metadata_rows  # noqa: PLC0415 -- optional SDK boundary.
+
+    del connection_key
+    table = TableIdentifier.parse(table_name, adapter.backend).render_quoted(adapter.backend)
+    rows = native_metadata_rows(
+        connection,
+        f"DESCRIBE TABLE {table}",
+        text_columns=(0,),
+        driver="native" if getattr(connection, "is_native_transport", False) else "http",
+    )
+    return tuple(str(row[0]) for row in rows if len(row) >= _DESCRIBE_TYPE_FIELDS)
+
+
 def get_writable_table_column_types(
     adapter: Any, connection: Any, table_name: str, *, connection_key: str
 ) -> dict[str, str]:

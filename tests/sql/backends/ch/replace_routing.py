@@ -19,7 +19,7 @@ from analytics_toolkit.sql.connection.errors import (
     InvalidSqlInputError,
     SqlConfigError,
 )
-from sqlglot import exp
+from sqlglot import exp, parse_one
 
 from tests.sql._support.ch_replace import (
     LOCAL,
@@ -83,8 +83,15 @@ def test_guarded_replacement_preserves_configured_distributed_template_arguments
         distributed_cluster="core",
     )
     statement, _ = client.commands[-1]
-    assert "    'async_policy'" in statement
-    assert "    cityHash64(id)," in statement
+    engine = parse_one(statement, read="clickhouse").find(exp.EngineProperty).this
+    assert engine.name == "Distributed"
+    assert [argument.sql(dialect="clickhouse") for argument in engine.expressions] == [
+        "'core'",
+        "'sandbox'",
+        "'events_shard'",
+        "cityHash64(id)",
+        "'async_policy'",
+    ]
 
 
 def test_local_policy_controls_guarded_replacement_without_shard_alias() -> None:
@@ -549,6 +556,11 @@ def test_local_replace_retains_local_loading_counting_and_rename(engine, only_sh
     assert client.local_loads
     assert len(client.swaps) == (2 if only_shard else 4)
     assert all(scope == LOCAL for scope, _left, _right in client.swaps)
+    assert all(
+        parse_one(sql, read="clickhouse").find(exp.UuidProperty) is None
+        for sql, _ in client.commands
+        if "CREATE TABLE" in sql and "__replace_" in sql
+    )
     assert not any(
         "ON CLUSTER" in sql for sql, _ in client.commands if "SYSTEM SYNC REPLICA" not in sql
     )

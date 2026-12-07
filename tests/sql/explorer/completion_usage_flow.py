@@ -44,7 +44,11 @@ def test_accepted_table_ranking_survives_app_restart_and_stays_in_its_namespace(
                     editor.cursor_location = (0, len(editor.text))
                     await pilot.pause()
                     app._request_completion(workspace, automatic=True)
-                    await pilot.pause()
+                    for _attempt in range(100):
+                        await pilot.pause(0.01)
+                        if not workspace.completion_rank_pending:
+                            break
+                    assert not workspace.completion_rank_pending
 
                 await complete("sandbox")
                 assert workspace.completion_menu.suggestions == (

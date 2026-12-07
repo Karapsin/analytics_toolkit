@@ -13,9 +13,14 @@ import re
 from analytics_toolkit.sql.backends.native_copy_source import gp_raw_text_expression
 from analytics_toolkit.sql.backends.temporal_values import timestamp_scale
 
+from .native_encoder_sql import array_alias_prefix, catalog_codec_sql
 from .type_identity import _DECLARATION, _catalog_name, canonical_builtin_type
 
 _MAX_ARRAY_RANK = 6
+_ARRAY_TEXT = {"TEXT", "VARCHAR", "CHARACTER", '"char"', "NAME"}
+_VECTOR_ARRAYS = {"INT2VECTOR[]", "OIDVECTOR[]"}
+_DRIVER_LIST_ARRAYS = {"TIME WITH TIME ZONE[]", "MACADDR[]"} | _VECTOR_ARRAYS
+_PYTHON_SPACE = "".join(chr(code) for code in range(0x3100) if chr(code).isspace())
 
 
 def source_carrier_type(source_type: str) -> str | None:
@@ -100,7 +105,7 @@ def _float_tag(value: str) -> str:
     """Build CPython float.hex from the promoted IEEE-754 binary representation."""
     sign = "CASE WHEN get_byte(_atk_bits, 0) >= 128 THEN '-' ELSE '' END"
     exponent = "((get_byte(_atk_bits, 0) % 128) * 16 + get_byte(_atk_bits, 1) / 16)"
-    fraction = "substring(_atk_hex FROM 4 FOR 13)"
+    fraction = "substring(_atk_hex, 4, 13)"
     power = "(_atk_exponent - 1023)"
     exponent_text = f"(CASE WHEN {power} >= 0 THEN '+' ELSE '' END || CAST({power} AS TEXT))"
     normal = _cat("_atk_sign", "'0x1.'", "_atk_fraction", "'p'", exponent_text)
@@ -144,7 +149,7 @@ def _float_tag(value: str) -> str:
 
 def _iso_wall(value: str) -> str:
     fraction = (
-        f"CASE WHEN EXTRACT(MICROSECONDS FROM {value}) % 1000000 = 0 THEN '' "
+        f"CASE WHEN CAST(EXTRACT(MICROSECONDS FROM {value}) AS BIGINT) % 1000000 = 0 THEN '' "
         f"ELSE '.' || to_char({value}, 'US') END"
     )
     return _cat(_calendar_prefix(value), fraction)
@@ -173,11 +178,16 @@ def _infinity(value: str, finite: str, minimum: str, maximum: str) -> str:
 
 
 def _date_text(value: str) -> str:
-    return _infinity(value, f"to_char({value}, 'YYYY-MM-DD')", "0001-01-01", "9999-12-31")
+    return _infinity(
+        value,
+        f"to_char(CAST({value} AS TIMESTAMP WITHOUT TIME ZONE), 'YYYY-MM-DD')",
+        "0001-01-01",
+        "9999-12-31",
+    )
 
 
-def _zone(value: str) -> tuple[str, str]:
-    offset = f"CAST(EXTRACT(TIMEZONE FROM {value}) AS INTEGER)"
+def _zone(value: str, *, offset_sql: str | None = None) -> tuple[str, str]:
+    offset = offset_sql or f"CAST(EXTRACT(TIMEZONE FROM {value}) AS INTEGER)"
     absolute = f"abs({offset})"
     signed = f"CASE WHEN {offset} < 0 THEN '-' ELSE '+' END"
     hour = f"lpad(CAST({absolute} / 3600 AS TEXT), 2, '0')"
@@ -194,9 +204,22 @@ def _zone(value: str) -> tuple[str, str]:
     return descriptor, suffix
 
 
-def _timestamp_tag(value: str, *, aware: bool) -> str:
-    descriptor = _zone(value)[0] if aware else "'null'"
-    finite = _array("'\"datetime\"'", _json(_iso_wall(value)), descriptor, "'0'")
+def _timestamp_tag(value: str, *, aware: bool, source_timezone: str | None = None) -> str:
+    retained = aware and source_timezone is not None
+    descriptor = (
+        _zone(value, offset_sql="_atk_source_offset" if retained else None)[0]
+        if aware
+        else "'null'"
+    )
+    wall = "_atk_source_wall" if retained else value
+    finite = _array("'\"datetime\"'", _json(_iso_wall(wall)), descriptor, "'0'")
+    if retained and source_timezone is not None:
+        local = f"({value} AT TIME ZONE {_literal(source_timezone)})"
+        offset = f"CAST(EXTRACT(EPOCH FROM ({local} - ({value} AT TIME ZONE 'UTC'))) AS INTEGER)"
+        finite = (
+            f"(SELECT {finite} FROM (SELECT {local} AS _atk_source_wall, "  # noqa: S608 -- bound native source expression only.
+            f"{offset} AS _atk_source_offset) AS _atk_source_clock)"
+        )
     infinity_zone = ["fixed", 0, 0, 0, "UTC"] if aware else None
     return _infinity(
         value,
@@ -216,7 +239,7 @@ def _clock_tag(value: str, *, aware: bool) -> str:
     clock = f"(DATE '2000-01-01' + CAST({value} AS TIME))"
     descriptor, suffix = _zone(value)
     fraction = (
-        f"CASE WHEN EXTRACT(MICROSECONDS FROM {clock}) % 1000000 = 0 THEN '' "
+        f"CASE WHEN CAST(EXTRACT(MICROSECONDS FROM {clock}) AS BIGINT) % 1000000 = 0 THEN '' "
         f"ELSE '.' || to_char({clock}, 'US') END"
     )
     wall = _cat(f"to_char({clock}, 'HH24:MI:SS')", fraction, suffix)
@@ -257,9 +280,9 @@ def _decimal_text(value: str) -> str:
     coefficient = "coalesce(nullif(_atk_digits, ''), '0')"
     count = f"length({coefficient})"
     scientific = _cat(
-        "CASE WHEN substring(_atk_numeric FROM 1 FOR 1) = '-' THEN '-' ELSE '' END",
-        f"substring({coefficient} FROM 1 FOR 1)",
-        f"CASE WHEN {count} > 1 THEN '.' || substring({coefficient} FROM 2) ELSE '' END",
+        "CASE WHEN substring(_atk_numeric, 1, 1) = '-' THEN '-' ELSE '' END",
+        f"substring({coefficient}, 1, 1)",
+        f"CASE WHEN {count} > 1 THEN '.' || substring({coefficient}, 2) ELSE '' END",
         "'E-'",
         f"CAST(_atk_scale - {count} + 1 AS TEXT)",
     )
@@ -292,7 +315,7 @@ def _numeric_tag(value: str, base: str) -> str | None:
     return encoded
 
 
-def _scalar_tag(value: str, native: str) -> str | None:
+def _scalar_tag(value: str, native: str, source_timezone: str | None = None) -> str | None:
     base = re.sub(r"\([^)]*\)", "", native).strip()
     encoded = _numeric_tag(value, base)
     if encoded is not None:
@@ -319,7 +342,9 @@ def _scalar_tag(value: str, native: str) -> str | None:
     elif base == "DATE":
         encoded = _array("'\"date\"'", _json(_date_text(value)))
     elif base in {"TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE"}:
-        encoded = _timestamp_tag(value, aware=base.endswith("WITH TIME ZONE"))
+        encoded = _timestamp_tag(
+            value, aware=base.endswith("WITH TIME ZONE"), source_timezone=source_timezone
+        )
     elif base in {"TIME", "TIME WITHOUT TIME ZONE", "TIME WITH TIME ZONE"}:
         encoded = _clock_tag(value, aware=base.endswith("WITH TIME ZONE"))
     elif base.startswith("INTERVAL"):
@@ -329,12 +354,28 @@ def _scalar_tag(value: str, native: str) -> str | None:
     return _nullable(value, encoded)
 
 
-def _native_array(value: str, element: str) -> str | None:
+def _array_text_parts(value: str, element: str) -> tuple[str, str]:
+    raw = _plain_text(value, element)
+    special = _literal('{}",\\ \t\r\n\v\f')
+    quoted = f"({raw} = '' OR upper({raw}) = 'NULL' OR translate({raw}, {special}, '') <> {raw})"
+    logical = f"CASE WHEN {quoted} THEN {raw} ELSE btrim({raw}, {_literal(_PYTHON_SPACE)}) END"
+    return quoted, logical
+
+
+def _native_array(value: str, element: str, source_timezone: str | None = None) -> str | None:
+    prefix = array_alias_prefix(value, "_atk")
     clauses = [f"WHEN coalesce(array_ndims({value}), 0) = 0 THEN '[\"native_array\",[],[],[]]' "]
     for rank in range(1, _MAX_ARRAY_RANK + 1):
-        indexes = [f"_atk_i{index}" for index in range(1, rank + 1)]
+        indexes = [f"{prefix}_i{index}" for index in range(1, rank + 1)]
         item = value + "".join(f"[{index}]" for index in indexes)
-        cell = _scalar_tag(item, element)
+        base = re.sub(r"\([^)]*\)", "", element).strip()
+        if base in _ARRAY_TEXT:
+            quoted, logical = _array_text_parts(item, base)
+            missing = f"({item} IS NULL OR (NOT {quoted} AND upper({logical}) = 'NULL'))"
+            encoded_text = _array("'\"str\"'", _json(logical))
+            cell: str | None = f"CASE WHEN {missing} THEN '[\"null\"]' ELSE {encoded_text} END"
+        else:
+            cell = _scalar_tag(item, element, source_timezone)
         if cell is None:
             return None
         dimensions = _array(
@@ -344,7 +385,7 @@ def _native_array(value: str, element: str) -> str | None:
             *(f"CAST(array_lower({value}, {index}) AS TEXT)" for index in range(1, rank + 1))
         )
         generators = ", ".join(
-            f"generate_subscripts({value}, {index}) AS _atk_s{index}(_atk_i{index})"
+            f"generate_subscripts({value}, {index}) AS {prefix}_s{index}({prefix}_i{index})"
             for index in range(1, rank + 1)
         )
         cells = (
@@ -359,7 +400,8 @@ def _native_array(value: str, element: str) -> str | None:
 
 
 def _ordinary_array_rank(value: str, rank: int, *, element: str) -> str:
-    indexes = [f"_atk_plain_i{level}" for level in range(1, rank + 1)]
+    prefix = array_alias_prefix(value, "_atk_plain")
+    indexes = [f"{prefix}_i{level}" for level in range(1, rank + 1)]
     item = value + "".join(f"[{index}]" for index in indexes)
     scalar = (
         _clock_tag(item, aware=True)
@@ -368,26 +410,26 @@ def _ordinary_array_rank(value: str, rank: int, *, element: str) -> str:
     )
     encoded = _nullable(item, scalar)
     generators = ", ".join(
-        f"generate_subscripts({value}, {level}) AS _atk_plain_s{level}({index})"
+        f"generate_subscripts({value}, {level}) AS {prefix}_s{level}({index})"
         for level, index in enumerate(indexes, 1)
     )
     levels = [
-        f"_atk_plain_l0 AS (SELECT {', '.join(indexes)}, {encoded} AS _atk_plain_encoded "  # noqa: S608 -- native generated subscripts.
+        f"{prefix}_l0 AS (SELECT {', '.join(indexes)}, {encoded} AS {prefix}_encoded "  # noqa: S608 -- native generated subscripts.
         f"FROM {generators})"
     ]
     for level in range(1, rank + 1):
         parent = indexes[: rank - level]
         contents = (
-            f"coalesce(string_agg(_atk_plain_encoded, ',' ORDER BY {indexes[rank - level]}), '')"
+            f"coalesce(string_agg({prefix}_encoded, ',' ORDER BY {indexes[rank - level]}), '')"
         )
         nested = _array("'\"array\"'", _cat("'['", contents, "']'"))
-        columns = [*parent, f"{nested} AS _atk_plain_encoded"]
+        columns = [*parent, f"{nested} AS {prefix}_encoded"]
         grouping = f" GROUP BY {', '.join(parent)}" if parent else ""
         levels.append(
-            f"_atk_plain_l{level} AS (SELECT {', '.join(columns)} "  # noqa: S608 -- generated CTE identifiers only.
-            f"FROM _atk_plain_l{level - 1}{grouping})"
+            f"{prefix}_l{level} AS (SELECT {', '.join(columns)} "  # noqa: S608 -- generated CTE identifiers only.
+            f"FROM {prefix}_l{level - 1}{grouping})"
         )
-    return "(WITH " + ", ".join(levels) + f" SELECT _atk_plain_encoded FROM _atk_plain_l{rank})"  # noqa: S608 -- generated CTE identifiers only.
+    return "(WITH " + ", ".join(levels) + f" SELECT {prefix}_encoded FROM {prefix}_l{rank})"  # noqa: S608 -- generated CTE identifiers only.
 
 
 def _ordinary_array(value: str, *, element: str) -> str:
@@ -404,6 +446,7 @@ def native_text_expression(
     *,
     resolved_type: str | None = None,
     raw_text: bool = False,
+    source_timezone: str | None = None,
 ) -> str | None:
     """Return exact source-codec text SQL, or None for an unresolved native type."""
     if raw_text:
@@ -412,7 +455,7 @@ def native_text_expression(
     if native is None:
         return None
     tagged: str | None
-    if native in {"TIME WITH TIME ZONE[]", "MACADDR[]", "INT2VECTOR[]", "OIDVECTOR[]"}:
+    if native in _DRIVER_LIST_ARRAYS:
         # These arrays use psycopg2's existing list decoder rather than the
         # source_codecs ExactArray registration; bounds are not retained.
         element = (
@@ -424,9 +467,9 @@ def native_text_expression(
         )
         tagged = _ordinary_array(column_sql, element=element)
     elif native.endswith("[]"):
-        tagged = _native_array(column_sql, native[:-2])
+        tagged = _native_array(column_sql, native[:-2], source_timezone)
     else:
-        tagged = _scalar_tag(column_sql, native)
+        tagged = _scalar_tag(column_sql, native, source_timezone)
     if tagged is None:
         return None
     base = re.sub(r"\([^)]*\)", "", native).strip()
@@ -460,7 +503,7 @@ def native_text_expression(
             f"({column_sql} AT TIME ZONE 'UTC')" if base.endswith("WITH TIME ZONE") else column_sql
         )
         scale = timestamp_scale(native)
-        fraction = f"'.' || substring(to_char({value}, 'US') FROM 1 FOR {scale})" if scale else "''"
+        fraction = f"'.' || substring(to_char({value}, 'US'), 1, {scale})" if scale else "''"
         zone = "+00:00" if base.endswith("WITH TIME ZONE") else ""
         content = _infinity(
             column_sql,
@@ -478,7 +521,7 @@ def native_text_expression(
             + ',"value":'
         )
         content = _cat(_literal(prefix), tagged, "'}'")
-    return f"CASE WHEN {column_sql} IS NULL THEN NULL ELSE {content} END"
+    return catalog_codec_sql(f"CASE WHEN {column_sql} IS NULL THEN NULL ELSE {content} END")
 
 
 def validation_condition(  # noqa: PLR0911 -- independent authoritative source-family policies.
@@ -487,6 +530,7 @@ def validation_condition(  # noqa: PLR0911 -- independent authoritative source-f
     *,
     resolved_type: str | None = None,
     raw_text: bool = False,
+    source_timezone: str | None = None,
 ) -> str | None:
     """Preserve authoritative GP text rejection of top-level binary values.
 
@@ -500,20 +544,38 @@ def validation_condition(  # noqa: PLR0911 -- independent authoritative source-f
         return "FALSE"
     if native is None:
         return None
-    if native in {"INT2VECTOR[]", "OIDVECTOR[]"}:
-        return (
-            f"NOT EXISTS (SELECT 1 FROM unnest({column_sql}) AS _atk_vectors(_atk_vector) "  # noqa: S608 -- metadata-only source expression.
-            "WHERE _atk_vector IS NOT NULL AND coalesce(array_length(_atk_vector, 1), 0) <> 1)"
+    if native in _DRIVER_LIST_ARRAYS:
+        # Psycopg accepts an explicit bound prefix for one dimension only.
+        default_bounds = " AND ".join(
+            f"coalesce(array_lower({column_sql}, {dimension}), 1) = 1"
+            for dimension in range(1, _MAX_ARRAY_RANK + 1)
         )
+        valid = f"(coalesce(array_ndims({column_sql}), 0) <= 1 OR ({default_bounds}))"
+        if native in _VECTOR_ARRAYS:
+            valid += (
+                f" AND NOT EXISTS (SELECT 1 FROM unnest({column_sql}) "  # noqa: S608 -- native column expression only.
+                "AS _atk_vectors(_atk_vector) WHERE _atk_vector IS NOT NULL "
+                "AND coalesce(array_length(_atk_vector, 1), 0) <> 1)"
+            )
+        return catalog_codec_sql(valid)
     scalar = native[:-2] if native.endswith("[]") else native
     base = re.sub(r"\([^)]*\)", "", scalar).strip()
+    if native.endswith("[]") and base in _ARRAY_TEXT:
+        value = "_atk_text_cell"
+        quoted, logical = _array_text_parts(value, base)
+        return catalog_codec_sql(
+            f"NOT EXISTS (SELECT 1 FROM unnest({column_sql}) AS _atk_text_cells({value}) "  # noqa: S608 -- native column expression only.
+            f"WHERE {value} IS NOT NULL AND NOT {quoted} AND {logical} = '')"
+        )
     if base not in {"DATE", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE"}:
         return None
     value = "_atk_calendar_cell" if native.endswith("[]") else column_sql
+    if source_timezone is not None and base.endswith("WITH TIME ZONE"):
+        value = f"({value} AT TIME ZONE {_literal(source_timezone)})"
     valid = f"(NOT isfinite({value}) OR EXTRACT(YEAR FROM {value}) BETWEEN 1 AND 9999)"
     if native.endswith("[]"):
-        return (
+        return catalog_codec_sql(
             f"NOT EXISTS (SELECT 1 FROM unnest({column_sql}) AS _atk_cells(_atk_calendar_cell) "  # noqa: S608 -- native column expression only.
             f"WHERE _atk_calendar_cell IS NOT NULL AND NOT {valid})"
         )
-    return valid
+    return catalog_codec_sql(valid)

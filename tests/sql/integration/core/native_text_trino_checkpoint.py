@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from analytics_toolkit.sql.backends.native_copy_precision import native_copy_expression
+from analytics_toolkit.sql.backends.native_text_context import resolved_native_text_context
 from analytics_toolkit.sql.backends.native_text_projection import (
     preproject_native_text,
     restore_native_wire_query,
@@ -54,6 +55,29 @@ SELECT TIMESTAMP '1969-12-31 23:59:59.999999999999' AS as_text,
 """.strip()
 
 
+def _restored_value(value, source_type, logical_type):
+    if logical_type == source_type:
+        return value
+    converted = ResolvedColumn(
+        target_type=logical_type,
+        target_backend="trino",
+        source_type=source_type,
+        source_backend="trino",
+    ).convert(value)
+    if logical_type == _TARGET_TYPES["bundle"]:
+        # The JSON string subclass belongs to reads of a JSON column. Both
+        # stored and replayed VARCHAR fields return an ordinary string.
+        stamp, raw, document = converted
+        return stamp, raw, str(document)
+    return converted
+
+
+def _checkpoint_context(plan):
+    return resolved_native_text_context(
+        {"native_preencoded_text": plan.encoded_columns, "native_decoded_replay": True}
+    )
+
+
 @pytest.mark.sql_scenario("audit.create.trino_native_text_checkpoint")
 def test_trino_persisted_varchar_checkpoint_preserves_picoseconds_and_nested_conversion(
     resource_registry: ResourceRegistry,
@@ -70,6 +94,7 @@ def test_trino_persisted_varchar_checkpoint_preserves_picoseconds_and_nested_con
     run_id = os.environ.get("SQL_INTEGRATION_RUN_ID", uuid.uuid4().hex[:8])
     test_id = os.environ.get("SQL_INTEGRATION_TEST_ID", "manual")
     plan = preproject_native_text(adapter, _SOURCE, _SOURCE_TYPES, _TARGET_TYPES)
+    logical_sources = {**_SOURCE_TYPES, **plan.converted_types}
     assert plan.encoded_columns == ("as_text",)
     assert set(plan.wire_columns) == set(_SOURCE_TYPES) - {"as_text"}
     with closing(get_sql_connection(alias)) as connection:
@@ -96,12 +121,15 @@ def test_trino_persisted_varchar_checkpoint_preserves_picoseconds_and_nested_con
             assert all(execute(f"SELECT {flags} FROM {raw}", "native-checkpoint-flags")[0])
 
         restored_query = restore_native_wire_query(
-            adapter, f"SELECT * FROM {raw}", _SOURCE_TYPES, plan.wire_columns
+            adapter, f"SELECT * FROM {raw}", logical_sources, plan.wire_columns
         )
         restored = execute(restored_query, "native-checkpoint-restore")[0]
         for index, name in enumerate(_SOURCE_TYPES):
             if name in plan.wire_columns:
-                assert encode_value(restored[index]) == encode_value(original[index]), name
+                expected_restored = _restored_value(
+                    original[index], _SOURCE_TYPES[name], logical_sources[name]
+                )
+                assert encode_value(restored[index]) == encode_value(expected_restored), name
 
         definitions = ", ".join(
             f"{adapter.quote_identifier(name)} {native}" for name, native in _TARGET_TYPES.items()
@@ -110,26 +138,27 @@ def test_trino_persisted_varchar_checkpoint_preserves_picoseconds_and_nested_con
             f"CREATE TABLE {target} ({definitions}) WITH (format='PARQUET')",
             "native-checkpoint-target",
         )
-        context = {"encoded_columns": plan.encoded_columns}
+        context = _checkpoint_context(plan)
         selected = ", ".join(
-            native_copy_expression(adapter, name, _SOURCE_TYPES[name], native, context=context)
+            native_copy_expression(adapter, name, logical_sources[name], native, context=context)
             + " AS "
             + adapter.quote_identifier(name)
             for name, native in _TARGET_TYPES.items()
         )
+        converted = f"SELECT {selected} FROM ({restored_query}) AS restored"
         execute(
-            f"INSERT INTO {target} SELECT {selected} FROM ({restored_query}) AS restored",
+            adapter._build_typed_insert_select_sql(
+                target, f"FROM ({converted}) AS converted", _TARGET_TYPES
+            ),
             "native-checkpoint-populate",
+        )
+        assert (
+            execute(f"SELECT timezone(zoned) FROM {target}", "native-checkpoint-zone")[0][0]
+            == "UTC"
         )
         actual = execute(f"SELECT * FROM {target}", "native-checkpoint-result")[0]
         for index, (name, native) in enumerate(_TARGET_TYPES.items()):
-            mapping = ResolvedColumn(
-                target_type=native,
-                target_backend="trino",
-                source_type=_SOURCE_TYPES[name],
-                source_backend="trino",
-            )
-            expected = mapping.convert(original[index])
+            expected = _restored_value(original[index], _SOURCE_TYPES[name], native)
             if name == "zoned":
                 assert typed_text(actual[index], fractional_scale=6) == typed_text(
                     expected, fractional_scale=6

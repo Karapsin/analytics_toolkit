@@ -11,7 +11,8 @@ from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from analytics_toolkit.sql.execution.labels import apply_query_label
 
-from .metadata_values import decode_metadata_rows
+from .native_legacy_json import legacy_object_fields
+from .native_metadata import metadata_depth_guard, metadata_path_selected, native_metadata_rows
 from .native_text_scope import text_conversion_uses, text_source_context
 from .storage_types import logical_storage_type
 
@@ -19,22 +20,78 @@ Path = Tuple[Any, ...]
 JsonPaths = Dict[Path, Dict[str, Tuple[str, ...]]]
 
 
+def shared_json_date_supported() -> bool:
+    """Inspect the installed standard HTTP decoder's Date discriminator table."""
+    from importlib import import_module  # noqa: PLC0415 -- optional SDK family.
+
+    try:
+        module = import_module("clickhouse_connect.datatypes.dynamic")
+    except ImportError:
+        return False
+    date_discriminator = 0x0F
+    return date_discriminator in getattr(module, "_BINARY_DECODER_DISCRIMINATORS", ())
+
+
+def typed_json_paths(native: str) -> dict[str, str]:
+    """Return explicit JSON path declarations, which use fixed typed streams."""
+    if parse_native_type(native).base.name != "json":
+        return {}
+    tree = parse_one(parse_native_type(native).base.original, read="clickhouse", into=exp.DataType)
+    return {
+        field.name: field.kind.sql(dialect="clickhouse")
+        for field in tree.expressions
+        if isinstance(field, exp.ColumnDef) and field.kind is not None
+    }
+
+
+@metadata_depth_guard
+def declared_json_paths(
+    source_types: dict[str, str], *, dynamic_types: dict[Path, tuple[str, ...]] | None = None
+) -> dict[Path, dict[str, str]]:
+    """Retain typed JSON provenance through schema containers without reading rows."""
+    result: dict[Path, dict[str, str]] = {}
+    pending: list[tuple[str, str, Path]] = [
+        (name, native, (name,)) for name, native in source_types.items()
+    ]
+    while pending:
+        expression, native, path = pending.pop()
+        logical = logical_storage_type(native)
+        if logical != native:
+            pending.append((expression, logical, path))
+        elif parse_native_type(native).name == "json":
+            result[path] = typed_json_paths(native)
+        elif parse_native_type(native).name == "dynamic":
+            pending.extend(
+                (expression, member, (*path, "dynamic", member))
+                for member in (dynamic_types or {}).get(path, ())
+            )
+        else:
+            pending.extend(_children(expression, native, path))
+    return result
+
+
 def _literal(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def contains_json(native: str) -> bool:
+def _contains_json(native: str) -> bool:
     """Declared JSON descendants require path metadata before text compilation."""
     logical = logical_storage_type(native)
     if logical != native:
-        return contains_json(logical)
+        return _contains_json(logical)
     parsed = parse_native_type(native)
     if parsed.name in {"json", "object"}:
         return True
     if parsed.name in {"nullable", "lowcardinality", "variant"}:
-        return any(contains_json(member) for member in parsed.arguments)
+        return any(_contains_json(member) for member in parsed.arguments)
     _kind, fields = nested_descriptor(native)
-    return any(contains_json(member) for _name, member in fields)
+    return any(_contains_json(member) for _name, member in fields)
+
+
+@metadata_depth_guard
+def contains_json(native: str) -> bool:
+    """Report declared JSON descendants within the supported compiler stack."""
+    return _contains_json(native)
 
 
 def pending_json_columns(
@@ -123,7 +180,8 @@ def _children(expression: str, native: str, path: Path) -> list[tuple[str, str, 
     return []
 
 
-def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has JSON and Dynamic discovery nodes.
+@metadata_depth_guard
+def collect_json_types(  # noqa: C901, PLR0912, PLR0913 -- metadata graph traversal has JSON and Dynamic discovery nodes.
     adapter: Any,
     connection: Any,
     table: str,
@@ -131,6 +189,8 @@ def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has J
     *,
     query_label: str | None = None,
     dynamic_types: dict[Path, tuple[str, ...]] | None = None,
+    driver: str | None = None,
+    paths: tuple[Path, ...] | None = None,
 ) -> JsonPaths:
     """Return path/type metadata; optionally merge discovered Dynamic declarations."""
     from .native_dynamic_metadata import (  # noqa: PLC0415 -- dispatch import cycle.
@@ -145,6 +205,8 @@ def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has J
     visited: set[Path] = set()
     while pending:
         expression, native, path = pending.pop()
+        if not metadata_path_selected(path, paths):
+            continue
         logical = logical_storage_type(native)
         if logical != native:
             pending.append((expression, logical, path))
@@ -152,10 +214,12 @@ def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has J
         parsed = parse_native_type(native)
         if parsed.name == "dynamic":
             if path not in dynamic_types:
-                rows = connection.query(
-                    apply_query_label(dynamic_inventory_sql(table, expression), query_label)
+                values = native_metadata_rows(
+                    connection,
+                    apply_query_label(dynamic_inventory_sql(table, expression), query_label),
+                    text_columns=(0,),
+                    driver=driver,
                 )
-                values = decode_metadata_rows(list(rows.result_rows), (0,))
                 if any(len(row) != 1 or not isinstance(row[0], str) for row in values):
                     message = "JSON Dynamic discovery returned invalid type metadata."
                     raise InvalidSqlInputError(message)
@@ -172,10 +236,17 @@ def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has J
             if path in visited:
                 continue
             visited.add(path)
-            rows = connection.query(
-                apply_query_label(json_inventory_sql(table, expression), query_label)
+            if parsed.name == "object":
+                result[path] = legacy_object_fields(
+                    connection, table, expression, driver=driver, query_label=query_label
+                )
+                continue
+            values = native_metadata_rows(
+                connection,
+                apply_query_label(json_inventory_sql(table, expression), query_label),
+                text_columns=(0, 1),
+                driver=driver,
             )
-            values = decode_metadata_rows(list(rows.result_rows), (0, 1))
             fields = (0, 1)
             if any(
                 len(row) != len(fields) or not all(isinstance(item, str) for item in row)
@@ -187,9 +258,13 @@ def collect_json_types(  # noqa: C901, PLR0913 -- metadata graph traversal has J
             for name, member in values:
                 if member != "None":
                     members.setdefault(name, set()).add(member)
+            declared = typed_json_paths(native)
+            members.update({name: {member} for name, member in declared.items()})
             result[path] = {name: tuple(sorted(types)) for name, types in sorted(members.items())}
             for name, types in result[path].items():
-                selected = f"toDynamic(getSubcolumn({expression}, {_literal(name)}))"
+                if name in declared:
+                    continue
+                selected = f"CAST(getSubcolumn({expression}, {_literal(name)}) AS Dynamic)"
                 pending.extend(
                     (
                         f"dynamicElement({selected}, {_literal(member)})",
@@ -214,8 +289,14 @@ def require_stable_json_carriers(context: dict[str, Any]) -> None:
     for path, paths in context.get("json_paths", {}).items():
         if scopes is not None and not any(path[: len(scope)] == scope for scope in scopes):
             continue
-        for members in paths.values():
-            if any(not json_leaf_carrier_stable(member, driver=driver) for member in members):
+        declared = context.get("json_declared_types", {}).get(path, {})
+        for name, members in paths.items():
+            if name in declared:
+                continue
+            if any(
+                not json_leaf_carrier_stable(member, driver=driver, context=context)
+                for member in members
+            ):
                 message = (
                     "JSON source values have a transport-dependent tagged representation; "
                     "use an explicit SQL conversion before writing."

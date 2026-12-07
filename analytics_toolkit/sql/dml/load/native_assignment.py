@@ -312,13 +312,14 @@ def local_validation_view(
     return ordered_column_view(df, known), known
 
 
-def validated_local_profiles(
+def validated_local_profiles(  # noqa: PLR0913 -- independent validation and owned-conversion policies remain explicit.
     df: pd.DataFrame,
     schema: Mapping[str, str],
     backend: str,
     *,
     allow_timestamp_precision_loss: bool = True,
     destination_timezone: str | None = None,
+    retain_conversion: bool = False,
 ) -> dict[str, ColumnProfile]:
     frame, known = local_validation_view(df, schema, backend)
     return _validated_dataframe_profiles(
@@ -327,6 +328,7 @@ def validated_local_profiles(
         backend,
         allow_timestamp_precision_loss=allow_timestamp_precision_loss,
         destination_timezone=destination_timezone,
+        retain_conversion=retain_conversion,
     )
 
 
@@ -569,7 +571,11 @@ def prepare_load_profiles(  # noqa: PLR0913 -- optional streaming hook preserves
     }
     requested_profiles = (
         validated_local_profiles(
-            df, options.table_schema, options.connection_backend, destination_timezone=zone
+            df,
+            options.table_schema,
+            options.connection_backend,
+            destination_timezone=zone,
+            retain_conversion=True,
         )
         if options.table_schema is not None
         else {}

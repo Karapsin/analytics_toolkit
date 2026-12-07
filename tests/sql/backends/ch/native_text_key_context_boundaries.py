@@ -24,6 +24,7 @@ from tests.sql.backends.ch._support.exact_transport import (
     http_dynamic_wire,
     http_query_context,
     http_source,
+    http_type_or_unsupported,
 )
 from tests.sql.backends.ch._support.native_text_engine import NativeTextEngine
 from tests.sql.backends.ch.native_text_key_identity import _fraction
@@ -79,8 +80,11 @@ def test_null_only_dynamic_inventory_has_exact_null_identity_and_no_nan(members)
 
 @pytest.mark.parametrize("negative_zero", [False, True])
 def test_point_alias_key_matches_actual_tuple_hashability_and_zero_equality(negative_zero):
+    datatype = http_type_or_unsupported("Point", "Point")
+    if datatype is None:
+        return
     left = -0.0 if negative_zero else 0.0
-    carrier = exact_http_type(get_from_name("Point"), exact_source_values=True).read_column(
+    carrier = exact_http_type(datatype, exact_source_values=True).read_column(
         http_source(struct.pack("<2d", left, 1.0)), 1, http_query_context()
     )[0]
     assert carrier == (0.0, 1.0)
@@ -161,8 +165,11 @@ def test_signed_nullable_uint_identity_preserves_null_before_integer_certificate
     ],
 )
 def test_numeric_key_identity_matches_actual_integer_read_format(native, wire, stored):
+    datatype = http_type_or_unsupported("Dynamic", "Dynamic")
+    if datatype is None:
+        return
     family = native.split("(")[0].lower()
-    carrier = exact_http_type(get_from_name("Dynamic"), exact_source_values=True).read_column(
+    carrier = exact_http_type(datatype, exact_source_values=True).read_column(
         http_source(http_dynamic_wire(native, wire)),
         1,
         http_query_context(query_formats={family + "*": "int"}),
@@ -196,8 +203,11 @@ def test_bfloat_key_ignores_unrelated_float32_string_format(numeric):
 
 @pytest.mark.parametrize("text", ["1", "\x00雪"])
 def test_mixed_numeric_key_dispatch_keeps_actual_dynamic_strings_distinct(text):
+    datatype = http_type_or_unsupported("Dynamic", "Dynamic")
+    if datatype is None:
+        return
     payload = text.encode()
-    carrier = exact_http_type(get_from_name("Dynamic"), exact_source_values=True).read_column(
+    carrier = exact_http_type(datatype, exact_source_values=True).read_column(
         http_source(http_dynamic_wire("String", bytes([len(payload)]) + payload)),
         1,
         http_query_context(),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal
@@ -106,7 +107,7 @@ def insert_rows(
     configured = page_size_getter() if page_size_getter is not None else gp_insert_chunk_size
     page = [
         cast("Sequence[Any]", first),
-        *islice(row_iterator, get_insert_chunk_size(configured) - 1),
+        *islice(row_iterator, min(get_insert_chunk_size(configured) - 1, sys.maxsize)),
     ]
     sql = adapter.build_dataframe_batch_insert_sql(
         table_name,
@@ -119,7 +120,14 @@ def insert_rows(
         try:
             while page:
                 # Preserve JSON array identity before native parameter rendering.
-                row_chunk = normalize_json_columns(columns, page, target_column_types)
+                normalized_page = [
+                    tuple(
+                        value if isinstance(value, ExactArray) else _normalize_nested_scalar(value)
+                        for value in row
+                    )
+                    for row in page
+                ]
+                row_chunk = normalize_json_columns(columns, normalized_page, target_column_types)
                 row_chunk = normalize_insert_rows(adapter, row_chunk)
                 row_chunk = normalize_float_parameters(columns, row_chunk, target_column_types)
                 started_at = time.perf_counter()
@@ -142,7 +150,7 @@ def insert_rows(
                 )
                 page = [
                     cast("Sequence[Any]", first),
-                    *islice(row_iterator, get_insert_chunk_size(configured) - 1),
+                    *islice(row_iterator, min(get_insert_chunk_size(configured) - 1, sys.maxsize)),
                 ]
             connection.commit()
         except Exception as exc:

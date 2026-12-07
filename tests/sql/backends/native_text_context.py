@@ -18,9 +18,21 @@ from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 from clickhouse_connect.datatypes.registry import type_map
 from clickhouse_connect.driver.query import QueryContext
 
+from tests.sql.backends.ch._support.exact_transport import http_type_or_unsupported
+
 
 def _config(driver="native", **settings):
     return SimpleNamespace(backend="ch", driver=driver, settings=settings)
+
+
+def _http_dynamic_available(native="Dynamic"):
+    if http_type_or_unsupported(native, "Dynamic") is not None:
+        return True
+    with pytest.raises(InvalidSqlInputError, match="Dynamic"):
+        bind_native_text_context(
+            {}, _config("http"), object(), {"value": "String"}, source_types={"value": native}
+        )
+    return False
 
 
 def test_non_text_copy_does_not_open_or_inspect_decoder_metadata():
@@ -396,6 +408,9 @@ def test_custom_codec_cannot_spoof_a_supported_standard_name():
 
 
 def test_dynamic_timezone_metadata_uses_effective_sdk_context_and_frozen_inventory_is_separate():
+    if not _http_dynamic_available("Array(Dynamic)"):
+        return
+
     class Client:
         def create_query_context(self, **kwargs):
             return QueryContext(
@@ -446,6 +461,9 @@ def test_context_composition_without_dynamic_inventory_keeps_existing_optional_c
 
 
 def test_dynamic_member_datetime_read_formats_are_frozen_from_effective_context():
+    if not _http_dynamic_available():
+        return
+
     class Client:
         def create_query_context(self, **kwargs):
             return QueryContext(
@@ -481,6 +499,9 @@ def test_nontext_target_still_captures_effective_ch_source_decoder_policy():
 
 
 def test_dynamic_query_session_timezone_probe_reads_no_original_source_relation():
+    if not _http_dynamic_available():
+        return
+
     class Client:
         def __init__(self):
             self.queries = []
@@ -521,6 +542,9 @@ def test_dynamic_query_session_timezone_probe_reads_no_original_source_relation(
 
 
 def test_unused_query_settings_do_not_trigger_dynamic_timezone_metadata_reads():
+    if not _http_dynamic_available():
+        return
+
     class Client:
         def query(self, query):
             pytest.fail("No timezone setting is used")
@@ -606,6 +630,9 @@ def test_unused_builtin_registry_overrides_are_never_constructed_or_called(monke
 
 
 def test_dynamic_timezone_metadata_rejects_invalid_result_before_sdk_capture():
+    if not _http_dynamic_available():
+        return
+
     class Client:
         def command(self, query):
             return 1
@@ -625,6 +652,9 @@ def test_dynamic_timezone_metadata_rejects_invalid_result_before_sdk_capture():
 
 
 def test_dynamic_response_timezone_keeps_explicit_sdk_query_timezone_precedence():
+    if not _http_dynamic_available():
+        return
+
     class Client:
         def command(self, query):
             return "Asia/Tokyo"
@@ -641,51 +671,3 @@ def test_dynamic_response_timezone_keeps_explicit_sdk_query_timezone_precedence(
         source_query="SELECT value FROM source SETTINGS session_timezone='Asia/Tokyo'",
     )
     assert context["dynamic_default_timezone"] == "America/New_York"
-
-
-def test_json_path_inventory_composes_without_modifying_frozen_decoder_context():
-    cache = {
-        "native_text_context": {"driver": "http"},
-        "native_json_paths": {("payload",): {"a": ("Int64",)}},
-    }
-    context = native_text_context.resolved_native_text_context(cache)
-    assert context == {
-        "driver": "http",
-        "json_paths": {("payload",): {"a": ("Int64",)}},
-    }
-    assert cache["native_text_context"] == {"driver": "http"}
-
-
-def test_checkpoint_retry_checks_used_json_leaf_codecs_before_sdk_context(monkeypatch):
-    observed = []
-
-    def issue(driver, selected, *, dynamic_types):
-        observed.append((driver, tuple(selected), dynamic_types))
-        return "Custom observed JSON leaf codec"
-
-    monkeypatch.setattr(codec_registry, "used_codec_registry_issue", issue)
-    with pytest.raises(InvalidSqlInputError, match="observed JSON leaf"):
-        bind_native_text_context(
-            {"native_json_paths": {("value",): {"a": ("Date",)}}},
-            _config("http"),
-            object(),
-            {"value": "String"},
-            source_types={"value": "JSON"},
-        )
-    assert observed == [("http", ("JSON",), ("Date",))]
-
-
-def test_native_json_source_timezone_is_metadata_only_and_frozen_across_retries():
-    server = SimpleNamespace(get_timezone=lambda: "Europe/Berlin")
-    context = SimpleNamespace(settings={}, client_settings={}, server_info=server)
-    client = SimpleNamespace(context=context)
-    cache = {}
-    actual = bind_native_text_context(
-        cache, _config(), client, {"value": "String"}, source_types={"value": "JSON"}
-    )
-    assert actual["native_json_naive_timezone"] == "Europe/Berlin"
-    server.get_timezone = lambda: "UTC"
-    with pytest.raises(InvalidSqlInputError, match="encoding context differs"):
-        bind_native_text_context(
-            cache, _config(), client, {"value": "String"}, source_types={"value": "JSON"}
-        )

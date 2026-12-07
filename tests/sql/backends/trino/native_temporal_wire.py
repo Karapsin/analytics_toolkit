@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from uuid import UUID
 
@@ -15,6 +15,7 @@ from analytics_toolkit.sql.backends.trino.native_temporal_wire import (
     contains_temporal,
     restore_expression,
     wire_expression,
+    wire_validation_condition,
 )
 from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 from analytics_toolkit.sql.core.exact_values import encode_value
@@ -91,7 +92,17 @@ class WireExpressionEngine(TemporalExpressionEngine):
                 return value.ljust(int(parse_native_type(native).base.arguments[0]))
         if isinstance(node, exp.ParseJSON):
             value = evaluate(node.this)
-            return None if value is None else NativeJSON(json.loads(value))
+            return (
+                None
+                if value is None
+                else NativeJSON(json.loads(json.dumps(json.loads(value), sort_keys=True)))
+            )
+        if isinstance(node, exp.JSONExtractScalar):
+            value = evaluate(node.this)
+            if value is None:
+                return None
+            index = node.expression.expressions[-1].this
+            return json.loads(value)[index]
         if isinstance(node, exp.JSONFormat):
             value = evaluate(node.this)
             return (
@@ -115,6 +126,12 @@ class WireExpressionEngine(TemporalExpressionEngine):
         if isinstance(node, exp.Anonymous) and node.name.lower() == "map_entries":
             value = evaluate(node.expressions[0])
             return None if value is None else list(value.items())
+        if (
+            isinstance(node, exp.Anonymous)
+            and node.name.lower() == "at_timezone"
+            and any(evaluate(item) is None for item in node.expressions)
+        ):
+            return None
         if isinstance(node, exp.Interval):
             value = Decimal(evaluate(node.this))
             return (
@@ -269,7 +286,6 @@ def test_native_wire_preserves_null_whole_values(native):
     "native",
     [
         "VARCHAR",
-        "JSON",
         "VARBINARY",
         "ARRAY(BIGINT)",
         "MAP(VARCHAR,ARRAY(DATE))",
@@ -294,3 +310,48 @@ def test_nested_mixed_row_preserves_json_document_null_and_sql_null_separately()
     )
     assert restored[1] == NativeJSON(None)
     assert restored[2] is None
+
+
+@pytest.mark.parametrize("precision", [3, 6, 12])
+def test_zoned_wire_preserves_both_instants_of_a_repeated_local_hour(precision):
+    native = f"TIMESTAMP({precision}) WITH TIME ZONE"
+    digits = "123456789012"[:precision]
+    originals = [
+        replace(
+            NativeTimestamp.from_wire(f"2024-11-03 {hour}:30:00.{digits} UTC"),
+            zone="America/New_York",
+        )
+        for hour in ("05", "06")
+    ]
+    engine = WireExpressionEngine()
+    carriers = [
+        engine.evaluate(parse_one(wire_expression("v", native), read="trino"), {"v": value})
+        for value in originals
+    ]
+    assert carriers[0] != carriers[1]
+    restored = [
+        engine.evaluate(parse_one(restore_expression("w", native), read="trino"), {"w": value})
+        for value in carriers
+    ]
+    assert restored == originals
+    assert restored[1].seconds - restored[0].seconds == 3600
+
+
+def test_raw_json_wire_rejects_changes_in_observable_object_order():
+    native = "ROW(stamp TIMESTAMP(12),document JSON)"
+    predicate = parse_one(wire_validation_condition("v", native), read="trino")
+    engine = WireExpressionEngine()
+    assert engine.evaluate(predicate, {"v": (_TS, NativeJSON({"a": 1, "z": 2}))}) is True
+    assert engine.evaluate(predicate, {"v": (_TS, NativeJSON({"z": 2, "a": 1}))}) is False
+    assert engine.evaluate(predicate, {"v": (_TS, None)}) is True
+
+
+def test_json_without_temporal_siblings_uses_connector_safe_wire_storage():
+    native = "ARRAY(JSON)"
+    value = [NativeJSON({"a": 1}), None]
+    engine = WireExpressionEngine()
+    encoded = engine.evaluate(parse_one(wire_expression("v", native), read="trino"), {"v": value})
+    restored = engine.evaluate(
+        parse_one(restore_expression("w", native), read="trino"), {"w": encoded}
+    )
+    assert restored == value

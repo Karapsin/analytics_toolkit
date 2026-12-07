@@ -53,7 +53,9 @@ def test_physical_acknowledgement_establishes_owned_scope_before_readiness(monke
     error = TimeoutError("not ready yet")
 
     def wait(*_args, **_kwargs):
-        assert owned == [("sandbox.candidate", "core")]
+        assert [(item.table, item.cluster) for item in owned] == [("sandbox.candidate", "core")]
+        assert owned[0].table_identities
+        assert all(identity.int for _position, identity in owned[0].table_identities)
         raise error
 
     monkeypatch.setattr(module, "_wait_for_ch_table_on_cluster", wait)

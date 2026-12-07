@@ -488,10 +488,12 @@ def _observe_target_commands(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             statements.append(statement)
             return command(statement, *command_args, **command_kwargs)
 
-        monkeypatch.setattr(connection, "command", observe_command)
+        # Assign on the wrapper itself. Its __setattr__ forwards to the wire
+        # client, which would make the wrapper call its own observer recursively.
+        monkeypatch.setitem(vars(connection), "command", observe_command)
         return connection
 
-    monkeypatch.setattr(adapter, "open_connection", observe_open)
+    monkeypatch.setitem(vars(adapter), "open_connection", observe_open)
     return statements
 
 

@@ -40,7 +40,7 @@ def test_bounded_http_runner_retains_ambiguous_same_host_native_instances(
             config = replace(config, host=state.host_endpoints[state.remote][1])
         return open_connection(config, **options)
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", fixed_http_port)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", fixed_http_port)
     before = state.snapshot()
     hosts = [RecoveryEndpoint(state.remote, 9000), RecoveryEndpoint(state.remote, 9001)]
 

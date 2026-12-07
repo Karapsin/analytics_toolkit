@@ -16,6 +16,7 @@ from tests.sql._support.create_from_sql_protocol import (
     empty_clickhouse_catalog,
 )
 from tests.sql._support.execute_create_retry import RetryCreateConnection
+from tests.sql._support.query_snapshot_sql import from_clause
 
 
 class ScriptCursor(CatalogCursor):
@@ -41,7 +42,7 @@ class ScriptCursor(CatalogCursor):
             else:
                 rows, schema = self._selected(tree.expression)
             self.connection.tables[self.connection.identity(target)] = SimpleNamespace(
-                schema=schema, rows=deepcopy(rows)
+                schema=schema, rows=deepcopy(rows), ddl=tree.sql(dialect="trino")
             )
             self.rows, self.description = [], None
             return None
@@ -59,7 +60,7 @@ class ScriptCursor(CatalogCursor):
         if isinstance(tree, exp.Subquery):
             return self._selected(tree.this)
         assert isinstance(tree, exp.Select), tree
-        inputs, records = self._selected_source(tree.args.get("from_"))
+        inputs, records = self._selected_source(from_clause(tree))
         if tree.find(exp.Count) is not None:
             return [(len(records),)], {"count": "BIGINT"}
         projections = [

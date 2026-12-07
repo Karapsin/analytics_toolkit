@@ -354,11 +354,14 @@ def evaluate_drift(
             )
     report.expected = {
         "newest": newest,
-        "minimum": expected_minimum(newest, lagging),
+        "minimum": expected_minimum(newest, lagging, support_floor=policy["support_floor"]),
         "lagging_extras": lagging,
         "window": window_size(lagging),
         "requires_python": requires_python(
-            {"minimum": expected_minimum(newest, lagging), "newest": newest}
+            {
+                "minimum": expected_minimum(newest, lagging, support_floor=policy["support_floor"]),
+                "newest": newest,
+            }
         ),
     }
     return report

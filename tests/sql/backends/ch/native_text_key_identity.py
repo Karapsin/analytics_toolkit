@@ -19,6 +19,7 @@ from tests.sql.backends.ch._support.exact_transport import (
     http_dynamic_wire,
     http_query_context,
     http_source,
+    http_type_or_unsupported,
 )
 from tests.sql.backends.ch._support.native_text_engine import NativeTextEngine
 
@@ -168,6 +169,8 @@ def _dynamic_carrier(native, payload):
     ],
 )
 def test_dynamic_numeric_identity_matches_actual_http_python_carrier(native, wire):
+    if http_type_or_unsupported("Dynamic", "Dynamic") is None:
+        return
     carrier = _dynamic_carrier(native, wire)
     token = NumericKeyEngine(carrier).run(key_identity("payload", native))
     assert _fraction(token) == Fraction(carrier)

@@ -118,10 +118,7 @@ def test_unknown_dataframe_columns_are_rejected_before_truncating_existing_rows(
         # A rollback or later cleanup cannot erase evidence of an early clear.
         target_operations.setattr(adapter, "execute_command", record_command)
         target_operations.setattr(adapter, "insert_dataframe_batch", record_insert)
-        with pytest.raises(
-            ValueError,
-            match=r"^Incoming column\(s\) have no authoritative SQL type: extra$",
-        ):
+        with pytest.raises(ValueError) as failure:  # noqa: PT011 -- exact message checked below.
             sql.load_df(
                 alias,
                 table,
@@ -131,6 +128,7 @@ def test_unknown_dataframe_columns_are_rejected_before_truncating_existing_rows(
                 query_label=_label("load-column-reject"),
                 **options,
             )
+        assert str(failure.value) == "Incoming column(s) have no authoritative SQL type: extra"
     assert command_submissions == []
     assert insert_submissions == []
     assert _rows(alias, table) == seeded_rows
@@ -157,4 +155,8 @@ def test_unknown_dataframe_columns_are_rejected_before_truncating_existing_rows(
             )
     assert command_submissions
     assert insert_submissions
-    assert _rows(alias, table) == [*seeded_rows, (3, "third"), (4, None)]
+    appended = _rows(alias, table)
+    assert appended[:-1] == [*seeded_rows, (3, "third")]
+    row_id, payload = appended[-1]
+    assert row_id == 4
+    assert pd.isna(payload)

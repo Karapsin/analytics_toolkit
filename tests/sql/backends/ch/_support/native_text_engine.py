@@ -102,6 +102,39 @@ def _array_slice(value, start, length=None):
     return value[start:] if length is None else value[start : start + length]
 
 
+def _array_sort(*values):
+    return sorted(values[0]) if len(values) == 1 else sorted(values[1], key=values[0])
+
+
+def _ast_array_sort(node, evaluate):
+    # ClickHouse's one-array forms normalize to ArraySort in newer SQLGlot.
+    # Its lambda/key forms remain Anonymous, handled by _array_sort above.
+    assert node.args.get("expression") is None
+    values = evaluate(node.this)
+    missing = [value for value in values if value is None]
+    nan = [value for value in values if isinstance(value, float) and math.isnan(value)]
+    ordered = [
+        value
+        for value in values
+        if value is not None and not (isinstance(value, float) and math.isnan(value))
+    ]
+    ascending = node.args.get("asc")
+    reverse = ascending is not None and not evaluate(ascending)
+    nulls_first = node.args.get("nulls_first")
+    assert nulls_first is None or not evaluate(nulls_first)
+    return [*sorted(ordered, reverse=reverse), *nan, *missing]
+
+
+def _array_split(callback, values, previous):
+    assert len(values) == len(previous)
+    result = []
+    for value, old in zip(values, previous):
+        if not result or callback(value, old):
+            result.append([])
+        result[-1].append(value)
+    return result
+
+
 def _array_element(values, index):
     if index and -len(values) <= index <= len(values):
         return values[index - 1 if index > 0 else index]
@@ -167,6 +200,7 @@ _BINARY = {
 # Each AST handler receives the node, its recursive evaluator, the engine and
 # lexical environment. Lazy If/Coalesce/Lambda semantics remain explicit.
 _AST = {
+    exp.ArraySum: lambda n, ev, engine, env: sum(ev(n.this)),
     exp.Paren: lambda n, ev, engine, env: ev(n.this),
     exp.Alias: lambda n, ev, engine, env: ev(n.this),
     exp.Column: lambda n, ev, engine, env: env[n.name],
@@ -189,12 +223,12 @@ _AST = {
     exp.Split: lambda n, ev, engine, env: _text(ev(n.this)).split(_text(ev(n.expression))),
     exp.Right: lambda n, ev, engine, env: _text(ev(n.this))[-ev(n.expression) :],
     exp.Unhex: lambda n, ev, engine, env: bytes.fromhex(ev(n.this)),
+    exp.Hex: lambda n, ev, engine, env: engine.function("hex", [ev(n.this)]),
     exp.StrPosition: lambda n, ev, engine, env: (
         _bytes(ev(n.this)).find(_bytes(ev(n.args["substr"]))) + 1
     ),
     exp.LowerHex: lambda n, ev, engine, env: engine.function("hex", [ev(n.this)]).lower(),
     exp.ArrayFilter: lambda n, ev, engine, env: list(filter(ev(n.expression), ev(n.this))),
-    exp.ArrayMax: lambda n, ev, engine, env: max(ev(n.this)),
     exp.ArraySlice: lambda n, ev, engine, env: _ast_array_slice(n, ev),
     exp.Lower: lambda n, ev, engine, env: _text(ev(n.this)).lower(),
     exp.Abs: lambda n, ev, engine, env: abs(ev(n.this)),
@@ -206,6 +240,14 @@ _AST = {
     exp.Repeat: lambda n, ev, engine, env: ev(n.this) * ev(n.args["times"]),
     exp.Anonymous: lambda n, ev, engine, env: engine.anonymous(n, ev),
 }
+
+_ARRAY_MAX = getattr(exp, "ArrayMax", None)
+if _ARRAY_MAX is not None:
+    _AST[_ARRAY_MAX] = lambda node, evaluate, _engine, _env: max(evaluate(node.this))
+
+_ARRAY_SORT = getattr(exp, "ArraySort", None)
+if _ARRAY_SORT is not None:
+    _AST[_ARRAY_SORT] = lambda node, evaluate, _engine, _env: _ast_array_sort(node, evaluate)
 
 _FUNCTIONS = {
     "convertcharset": _charset,
@@ -238,7 +280,15 @@ _FUNCTIONS = {
     "arrayelement": _array_element,
     "tupleelement": lambda values, index: values[index - 1],
     "arraystringconcat": lambda values, separator: separator.join(map(_text, values)),
+    "touint64": int,
+    "touint8": int,
     "arraymap": lambda callback, *values: list(map(callback, *values)),
+    "arraylast": lambda callback, values: next(item for item in reversed(values) if callback(item)),
+    "arraysort": _array_sort,
+    "arraysplit": _array_split,
+    "arrayzip": lambda *values: list(zip(*values)),
+    "arraypopback": lambda values: values[:-1],
+    "arraypushfront": lambda values, first: [first, *values],
     "arrayfilter": lambda callback, values: list(filter(callback, values)),
     "arraycount": lambda callback, values: sum(bool(callback(value)) for value in values),
     "arrayall": lambda callback, values: all(callback(value) for value in values),

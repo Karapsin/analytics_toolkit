@@ -1,8 +1,8 @@
 {
   "overall": {
-    "branches": 98.74,
-    "combined": 99.29,
-    "statements": 99.49
+    "branches": 98.78,
+    "combined": 99.32,
+    "statements": 99.51
   },
   "prefixes": {
     "ab_utils": {

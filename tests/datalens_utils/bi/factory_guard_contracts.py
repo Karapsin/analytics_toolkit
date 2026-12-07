@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from analytics_toolkit.datalens_utils import bi_connections, bi_containers
@@ -52,25 +53,43 @@ def test_explicit_authentication_reference_uses_the_selected_sdk_provider(
         client_factory=None,
     )
     monkeypatch.setattr(auth, "session", lambda: state)
-    factories = []
-
-    def factory(**kwargs):
-        factories.append(kwargs)
-        return nullcontext("offline-client")
-
-    monkeypatch.setattr(auth, "DataLensClientYC", factory)
-    monkeypatch.setattr(auth, "DataLensClientEnterprise", factory)
+    oauth = Mock(return_value=object())
+    static_iam = Mock(return_value=object())
+    yc = Mock(return_value=nullcontext("yc-client"))
+    enterprise = Mock(return_value=nullcontext("enterprise-client"))
+    credentials = Mock(side_effect=AssertionError("The explicit token must take precedence."))
+    monkeypatch.setattr(auth, "OAuthAuthProvider", oauth)
+    monkeypatch.setattr(auth, "StaticYCIAMAuthProvider", static_iam)
+    monkeypatch.setattr(auth, "DataLensClientYC", yc)
+    monkeypatch.setattr(auth, "DataLensClientEnterprise", enterprise)
+    monkeypatch.setattr(auth, "extract_credentials", credentials)
     with auth.datalens_client() as client:
-        assert client == "offline-client"
-    assert len(factories) == 1
-    assert "auth" in factories[0]
-    assert ("base_url" in factories[0]) is (installation == "enterprise")
+        assert client == f"{installation}-client"
+    if installation == "yc":
+        static_iam.assert_called_once_with(org_id="synthetic-org", token="synthetic-token")
+        oauth.assert_not_called()
+        yc.assert_called_once()
+        assert yc.call_args.kwargs["auth"] is static_iam.return_value
+        assert "base_url" not in yc.call_args.kwargs
+        enterprise.assert_not_called()
+    else:
+        oauth.assert_called_once_with(token="synthetic-token")
+        static_iam.assert_not_called()
+        enterprise.assert_called_once()
+        assert enterprise.call_args.kwargs["auth"] is oauth.return_value
+        assert enterprise.call_args.kwargs["base_url"] == deployment.base_url
+        yc.assert_not_called()
+    credentials.assert_not_called()
+    for spy in (yc, enterprise, oauth, static_iam):
+        spy.reset_mock()
     monkeypatch.delenv("ATK_TEST_DATALENS_TOKEN")
     missing_auth = pytest.raises(
         DataLensUtilsError, match="Missing authentication environment reference"
     )
     with missing_auth, auth.datalens_client():
         pytest.fail("A missing environment reference must not yield a client")
+    for spy in (yc, enterprise, oauth, static_iam, credentials):
+        spy.assert_not_called()
 
 
 def test_connector_metadata_allowlist_and_embedded_url_credentials_are_rejected():

@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import Any
 from unicodedata import decimal
 
+from .native_copy_types import copy_type
 from .type_resolution import NativeType, integer_domain, parse_native_type
 
 _TEXT = {"text", "varchar", "char", "character", "character varying", "string", "fixedstring"}
@@ -108,7 +109,7 @@ def _concat(parts: list[str]) -> str:
     return "concat(" + ", ".join(parts) + ")"
 
 
-def _canonical_decimal(token: str, backend: str) -> str:
+def _canonical_decimal(token: str, backend: str, *, signed_zero: bool = False) -> str:
     """Canonicalize coefficient/exponent text, without bounded decimal rounding."""
     token = f"lower({token})"
     mantissa = _regex(token, "e.*$", "", backend)
@@ -128,7 +129,8 @@ def _canonical_decimal(token: str, backend: str) -> str:
     sign = f"CASE WHEN {_matches(mantissa, '^[-]', backend)} THEN '-' ELSE '' END"
     finite = _concat([sign, significant, "'e'", _as_text(scale, backend)])
     # The zero branch avoids parsing a huge exponent for an all-zero coefficient.
-    canonical = f"CASE WHEN {significant} = '' THEN '0' ELSE {finite} END"
+    zero = f"concat({sign}, '0')" if signed_zero else "'0'"
+    canonical = f"CASE WHEN {significant} = '' THEN {zero} ELSE {finite} END"
     return (
         f"CASE WHEN {token} IN ('inf', '+inf', 'infinity', '+infinity') THEN 'infinity' "
         f"WHEN {token} IN ('-inf', '-infinity') THEN '-infinity' "
@@ -167,6 +169,8 @@ def copy_value(
 ) -> str | None:
     """Return an allowed normalization before the final native target CAST."""
     source = adapter.quote_identifier(column) if source_sql is None else source_sql
+    source_type = copy_type(adapter.backend, source_type)
+    target_type = copy_type(adapter.backend, target_type)
     source_name = parse_native_type(source_type).base.name
     target_name = parse_native_type(target_type).base.name
     integer = integer_domain(target_type, backend=adapter.backend)
@@ -184,7 +188,9 @@ def copy_value(
     if target_name in _DECIMAL and source_name in _TEXT:
         return _numeric_token(source, adapter.backend)
     if target_name in _FLOAT and source_name in _TEXT and adapter.backend == "ch":
-        return _canonical_decimal(_numeric_token(source, adapter.backend), adapter.backend)
+        return _canonical_decimal(
+            _numeric_token(source, adapter.backend), adapter.backend, signed_zero=True
+        )
     if target_name == "uuid" and source_name in _TEXT:
         return _uuid_value(source, adapter.backend)
     return None
@@ -200,7 +206,7 @@ def _integer_copy_value(
             python_numeric=adapter.backend == "trino" and target_name == "bigint",
         )[0]
     if source_name in _BOOLEAN:
-        return f"CASE WHEN {source} THEN 1 ELSE 0 END"
+        return f"CASE WHEN {source} IS NULL THEN NULL WHEN {source} THEN 1 ELSE 0 END"
     if source_name in _DECIMAL | _FLOAT and (
         adapter.backend == "ch" or (adapter.backend == "trino" and target_name == "bigint")
     ):
@@ -230,6 +236,8 @@ def copy_condition(
 ) -> str | None:
     """Prove semantic conversions without requiring original text spelling."""
     source = adapter.quote_identifier(column) if source_sql is None else source_sql
+    source_type = copy_type(adapter.backend, source_type)
+    target_type = copy_type(adapter.backend, target_type)
     condition = _Condition(
         backend=adapter.backend,
         source=source,
@@ -281,6 +289,9 @@ def _integer_condition(policy: _Condition) -> str | None:
             lower = f"CAST('{integer[0]}' AS Int256)"
         if 2**64 < integer[1] + 1 < 2**256:
             upper = f"CAST('{integer[1] + 1}' AS UInt256)"
+    elif backend == "trino" and integer[1] + 1 > 2**63 - 1:
+        # Trino rejects this as a bare BIGINT literal before coercion.
+        upper = f"DECIMAL '{integer[1] + 1}'"
     result = f"({value} >= {lower} AND {value} < {upper})"
     if source_name in _DECIMAL and value == source:
         result += f" AND {source} = floor({source})"
@@ -367,7 +378,13 @@ def _float_text_condition(policy: _Condition) -> str:
             r"^[+-]?(?:[0-9](?:_?[0-9])*(?:[.](?:[0-9](?:_?[0-9])*)?)?|[.][0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?$",
             backend,
         )
-        return f"({grammar} AND isFinite({converted}))"
+        magnitude = "TRUE"
+        if policy.target.name in {"float32", "float4", "real"}:
+            magnitude = (
+                f"abs(CAST({policy.value} AS Float64)) "
+                "<= 3.4028234663852885981170418348451692544e38"
+            )
+        return f"({grammar} AND isFinite({converted}) AND {magnitude})"
     if backend == "gp":
         token = _text_token(source, backend)
         grammar = _matches(
@@ -377,7 +394,8 @@ def _float_text_condition(policy: _Condition) -> str:
             f"(({grammar} OR lower({token}) IN ('nan', 'inf', '+inf', '-inf', "
             f"'infinity', '+infinity', '-infinity')) AND {converted} IS NOT NULL)"
         )
-    return f"{converted} IS NOT NULL"
+    explicit = f"trim({source}) IN ('NaN', '+NaN', '-NaN', 'Infinity', '+Infinity', '-Infinity')"
+    return f"(is_finite({converted}) OR {explicit})"
 
 
 def _bounded_text_condition(policy: _Condition) -> str | None:
@@ -392,7 +410,7 @@ def _bounded_text_condition(policy: _Condition) -> str | None:
     return None
 
 
-def _other_condition(policy: _Condition) -> str | None:
+def _network_condition(policy: _Condition) -> str | None:
     backend = policy.backend
     source = policy.source
     source_name = policy.source_name
@@ -406,10 +424,24 @@ def _other_condition(policy: _Condition) -> str | None:
             return f"CAST({source} AS {target_type}) IS NOT NULL"
         if backend == "ch" and integer_domain(source_type, backend=backend) is not None:
             return f"({source} >= 0 AND {source} < {2 ** (32 if target.name == 'ipv4' else 128)})"
+    return None
+
+
+def _other_condition(policy: _Condition) -> str | None:
+    network = _network_condition(policy)
+    if network is not None:
+        return network
+    backend, source = policy.backend, policy.source
+    source_name, target = policy.source_name, policy.target
+    target_type = policy.target_type
     if target.name == "date" and (
         source_name in _TEXT or source_name.startswith(("timestamp", "datetime"))
     ):
-        return f"CAST({source} AS {target_type}) IS NOT NULL"
+        return "FALSE" if backend == "ch" else f"CAST({source} AS {target_type}) IS NOT NULL"
+    if target.name in {"bytea", "varbinary", "binary"}:
+        return "TRUE" if source_name in {"bytea", "varbinary", "binary"} else "FALSE"
+    if backend == "gp" and source_name in {"json", "jsonb"} and target.name in {"json", "jsonb"}:
+        return "TRUE"
     if backend == "ch" and target.name == "fixedstring" and source_name in _TEXT:
         return f"(isValidUTF8({source}) AND length({source}) <= {int(target.arguments[0])})"
     return None

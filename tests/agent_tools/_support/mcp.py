@@ -157,7 +157,7 @@ def _write_minimal_repo_files(root: Path, version: str = "1.3.9.13") -> Path:
                 "[project]",
                 'name = "analytics-toolkit"',
                 f'version = "{version}"',
-                'requires-python = ">=3.8,<3.15"',
+                'requires-python = ">=3.10,<3.15"',
                 "dependencies = [",
                 '  "requests>=2.28.2,<3",',
                 "]",
@@ -174,7 +174,7 @@ def _write_minimal_repo_files(root: Path, version: str = "1.3.9.13") -> Path:
                 "# analytics_toolkit",
                 "",
                 f"**Version:** `{version}`<br>",
-                "**Depends:** Python (`>=3.8,<3.15`)<br>",
+                "**Depends:** Python (`>=3.10,<3.15`)<br>",
                 "**Imports:** [requests](https://pypi.org/project/requests/) (`>=2.28.2,<3`)<br>",
                 "**Suggests:** [apache-airflow](https://pypi.org/project/apache-airflow/) (`>=2.4,<3`; optional extra `airflow`)<br>",
             ]

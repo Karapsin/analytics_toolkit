@@ -28,8 +28,8 @@ def test_public_cross_alias_self_replacement_freezes_before_destroying_shared_st
     database, _aliases, connect = install_query_native(
         monkeypatch, [(1,), (2,)], native_type="BIGINT"
     )
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )
@@ -61,8 +61,8 @@ def test_public_query_from_independent_database_does_not_execute_against_target_
 ):
     _connections(write_sql_connections, same_database=False)
     source, aliases, connect = install_query_native(monkeypatch, [(1,), (2,)], native_type="BIGINT")
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )

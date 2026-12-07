@@ -15,7 +15,7 @@ def execute_and_discard(connection: Any, cursor: Any, statement: str) -> int | N
     if not is_pure_result_query(statement, "postgres"):
         cursor.execute(statement)
         return None
-    stream = open_source_cursor(connection, statement, exact=False)
+    stream = open_source_cursor(connection, statement, exact=False, discard_values=True)
     error: BaseException | None = None
     total = 0
     try:

@@ -131,7 +131,9 @@ def test_alias_dot_waits_for_completion_key_and_preserves_qualifier(backend, key
 @pytest.mark.parametrize("selection", ["recent", "reporting.", "records"])
 def test_ctes_tables_and_namespaces_merge_with_correct_insertion(selection) -> None:
     async def exercise() -> None:
-        app = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
             stub.schemas = {None: ("reporting",)}
@@ -152,7 +154,9 @@ def test_ctes_tables_and_namespaces_merge_with_correct_insertion(selection) -> N
 
 def test_ctes_survive_pending_failed_and_stale_metadata() -> None:
     async def exercise() -> None:
-        app = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             stub = _install_stub(app)
             workspace = app.active_workspace

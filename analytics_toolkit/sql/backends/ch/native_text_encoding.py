@@ -19,6 +19,7 @@ from sqlglot import exp, parse_one
 from analytics_toolkit.sql.backends.nested_types import nested_descriptor
 from analytics_toolkit.sql.backends.type_resolution import NativeType, parse_native_type
 
+from .native_source_carrier import stored_string_sql
 from .native_text_key_context import (
     key_hashable_condition,
     key_identity_expression,
@@ -174,6 +175,7 @@ class _Encoder:
         return f"if(isNaN({expression}), {native_nan}, {ordinary})"
 
     def string(self, expression: str, *, node: bool, fixed: bool = False) -> str:
+        expression = stored_string_sql(expression, fixed=fixed)
         driver = self.context.get("driver", "native")
         settings = self.context.get("client_settings", {})
         bytes_mode = self.context.get("strings_as_bytes", settings.get("strings_as_bytes", False))
@@ -193,7 +195,7 @@ class _Encoder:
         if encoding == "cp1251":
             valid = f"position({text}, unhex('98')) = 0"
             decoded = f"convertCharset(if({valid}, {text}, ''), 'Windows-1251', 'UTF-8')"
-            if not node and driver == "native":
+            if not node and driver == "native" and "target_driver" not in self.context:
                 # Same alias uses the same source/target codec. The valid
                 # CP1251 decode+encode is a byte identity; invalid input keeps
                 # its raw bytes through ResolvedColumn's native_bytes path.
@@ -205,21 +207,35 @@ class _Encoder:
         text = f"if({valid}, {text}, '')"
         if driver == "http":
             decoded = f"if({valid}, {text}, lower(hex({expression})))"
-            return self.tag("str", self.quote(decoded)) if node else decoded
+            return (
+                self.tag("str", self.quote(decoded))
+                if node
+                else self._encode_unicode_output(decoded)
+            )
         if node:
             ordinary = self.tag("str", self.quote(text))
             binary = self.tag("bytes", self.quote(f"base64Encode({expression})"))
             return f"if({valid}, {ordinary}, {binary})"
-        return f"if({valid}, {text}, {expression})"
+        return f"if({valid}, {self._encode_unicode_output(text)}, {expression})"
 
     def encode_output(self, expression: str, source_type: str) -> str:
-        encoding = self.context.get(
-            "strings_encoding",
-            self.context.get("client_settings", {}).get("strings_encoding", "utf-8"),
-        ).lower()
-        if self.context.get("driver", "native") != "native" or encoding in {"utf-8", "utf8"}:
+        if parse_native_type(logical_storage_type(source_type)).base.name in {
+            "string",
+            "fixedstring",
+        }:
             return expression
-        if parse_native_type(source_type).base.name in {"string", "fixedstring"}:
+        return self._encode_unicode_output(expression)
+
+    def _encode_unicode_output(self, expression: str) -> str:
+        encoding = self.context.get(
+            "target_strings_encoding",
+            self.context.get(
+                "strings_encoding",
+                self.context.get("client_settings", {}).get("strings_encoding", "utf-8"),
+            ),
+        ).lower()
+        driver = self.context.get("target_driver", self.context.get("driver", "native"))
+        if driver != "native" or encoding in {"utf-8", "utf8"}:
             return expression
         if encoding == "cp1251":
             return self.bind(expression, self._encode_cp1251)
@@ -385,7 +401,7 @@ class _Encoder:
                 "decimal", self.quote(self.decimal(expression, parsed, scientific=True))
             )
         if name in {"string", "fixedstring"}:
-            return self.string(f"toString({expression})", node=True, fixed=name == "fixedstring")
+            return self.string(expression, node=True, fixed=name == "fixedstring")
         scalar = self.metadata_scalar_node(expression, parsed)
         if scalar is not None:
             return scalar
@@ -588,7 +604,7 @@ class _Encoder:
         if name == "nothing":
             return "NULL"
         if name in {"string", "fixedstring"}:
-            return self.string(f"toString({expression})", node=False, fixed=name == "fixedstring")
+            return self.string(expression, node=False, fixed=name == "fixedstring")
         if name in {"enum8", "enum16"}:
             return (
                 f"toString(toInt64({expression}))"
@@ -767,5 +783,5 @@ def native_text_expression(
         )
         expression = encoder.encode_output(expression, source_type)
         return encoder.finish(expression)
-    except (_UnsupportedTextTypeError, ValueError, IndexError):
+    except (_UnsupportedTextTypeError, ValueError, IndexError, RecursionError):
         return None

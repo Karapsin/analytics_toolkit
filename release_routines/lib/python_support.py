@@ -4,7 +4,8 @@ The committed ``release_routines/python_support.json`` policy is the single sour
 of the supported CPython window. The window contains the seven newest stable
 minors; while any optional extra cannot install on the newest minor it is
 temporarily extended to eight. ``python_support_drift`` compares this policy with
-actual CPython releases and extra support after merges.
+actual CPython releases and extra support after merges. A permanent support floor
+caps the rolling window so retired Python versions are never reintroduced.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ DOC_PATH = Path("docs/PYTHON_SUPPORT.md")
 EXTRAS = ("airflow", "clickhouse-native", "tui", "datalens")
 NORMAL_WINDOW = 7
 EXTENDED_WINDOW = 8
+RUFF_TARGET = "py38"
 MATRIX_EXTRAS = ("tui", "datalens", "clickhouse-native")
 POLICY_FIELDS = {
     "schema_version",
@@ -31,6 +33,7 @@ POLICY_FIELDS = {
     "newest",
     "minimum",
     "runtime_floor",
+    "support_floor",
     "lagging_extras",
     "extras",
     "extra_floors",
@@ -63,8 +66,13 @@ def window_size(lagging_extras: list[str] | tuple[str, ...] | set[str]) -> int:
     return EXTENDED_WINDOW if lagging_extras else NORMAL_WINDOW
 
 
-def expected_minimum(newest: str, lagging_extras: list[str] | tuple[str, ...] | set[str]) -> str:
-    return version(minor(newest) - window_size(lagging_extras) + 1)
+def expected_minimum(
+    newest: str,
+    lagging_extras: list[str] | tuple[str, ...] | set[str],
+    *,
+    support_floor: str,
+) -> str:
+    return version(max(minor(support_floor), minor(newest) - window_size(lagging_extras) + 1))
 
 
 def _validate_lagging(lagging: Any) -> None:
@@ -92,11 +100,15 @@ def validate_policy(policy: dict[str, Any]) -> None:
         raise PolicyError(message)
     lagging = policy["lagging_extras"]
     _validate_lagging(lagging)
-    expected = expected_minimum(policy["newest"], lagging)
+    if minor(policy["support_floor"]) > minor(policy["newest"]):
+        message = "support_floor must not exceed the newest supported minor"
+        raise PolicyError(message)
+    expected = expected_minimum(policy["newest"], lagging, support_floor=policy["support_floor"])
     if policy["minimum"] != expected:
         message = (
             f"Policy minimum {policy['minimum']} does not match a {window_size(lagging)}-minor "
-            f"window ending at {policy['newest']}; expected {expected}"
+            f"window ending at {policy['newest']} capped at {policy['support_floor']}; "
+            f"expected {expected}"
         )
         raise PolicyError(message)
     floor = minor(policy["runtime_floor"])
@@ -104,7 +116,7 @@ def validate_policy(policy: dict[str, Any]) -> None:
         message = "runtime_floor must lie inside the supported window"
         raise PolicyError(message)
     for extra, extra_floor in policy["extra_floors"].items():
-        if extra not in EXTRAS or not minor(policy["minimum"]) <= minor(extra_floor) <= minor(
+        if extra not in EXTRAS or not minor(policy["support_floor"]) <= minor(extra_floor) <= minor(
             policy["newest"]
         ):
             message = f"Invalid Python floor {extra_floor!r} for extra {extra!r}"
@@ -182,7 +194,8 @@ def compatibility_matrix(policy: dict[str, Any]) -> dict[str, list[dict[str, str
 
 
 def extra_range(policy: dict[str, Any], extra: str) -> str:
-    first = policy["extra_floors"].get(extra, policy["minimum"])
+    extra_floor = policy["extra_floors"].get(extra, policy["minimum"])
+    first = version(max(minor(policy["minimum"]), minor(extra_floor)))
     last = minor(policy["newest"]) - (1 if extra in policy["lagging_extras"] else 0)
     return f"{first}-{version(last)}"
 
@@ -200,7 +213,8 @@ def render_support_table(policy: dict[str, Any]) -> str:
     rows.extend(
         [
             "",
-            f"Current window: {window} minors ending at {policy['newest']}; "
+            f"Rolling window: up to {window} minors ending at {policy['newest']}, "
+            f"capped at permanent support floor {policy['support_floor']}; "
             f"extras lagging the newest minor: {lagging}. Post-merge runtime "
             f"validation covers {policy['runtime_floor']}-{policy['newest']}.",
         ]
@@ -211,6 +225,15 @@ def render_support_table(policy: dict[str, Any]) -> str:
 def _table_block(text: str) -> str | None:
     match = re.search(re.escape(TABLE_START) + r"\n(.*?)\n" + re.escape(TABLE_END), text, re.DOTALL)
     return match.group(1) if match else None
+
+
+def _static_target_failures(pyproject: str, minimum: str) -> list[str]:
+    failures = []
+    if f'target-version = "{RUFF_TARGET}"' not in pyproject:
+        failures.append(f"pyproject.toml Ruff target must match the lint baseline ({RUFF_TARGET})")
+    if f'python_version = "{minimum}"' not in pyproject:
+        failures.append("pyproject.toml mypy target must match the supported Python minimum")
+    return failures
 
 
 def consistency_failures(root: Path, policy: dict[str, Any]) -> list[str]:
@@ -226,6 +249,7 @@ def consistency_failures(root: Path, policy: dict[str, Any]) -> list[str]:
             "pyproject.toml Python classifiers must list exactly "
             + ", ".join(supported_minors(policy))
         )
+    failures.extend(_static_target_failures(pyproject, policy["minimum"]))
     readme = README_DEPENDS.search((root / "README.md").read_text(encoding="utf-8"))
     if readme is None or readme.group(1) != expected:
         failures.append(f"README.md Depends line must declare Python (`{expected}`)")
@@ -246,6 +270,13 @@ def consistency_failures(root: Path, policy: dict[str, Any]) -> list[str]:
     ]
     if missing:
         failures.append(f"tox.ini env_list is missing {', '.join(missing)}")
+    retired = [
+        name
+        for name, digits in re.findall(r"^\s+(py(3[0-9]+)-(?:latest|min))$", tox, re.MULTILINE)
+        if int(digits[1:]) < minor(policy["minimum"])
+    ]
+    if retired:
+        failures.append(f"tox.ini env_list contains retired profiles: {', '.join(retired)}")
     if not (root / minimum_constraints(policy)).exists():
         failures.append(f"Missing minimum dependency constraints {minimum_constraints(policy)}")
     return failures
@@ -256,6 +287,18 @@ def sync(root: Path, policy: dict[str, Any]) -> list[Path]:
     expected = requires_python(policy)
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
     pyproject = REQUIRES_PYTHON.sub(f'requires-python = "{expected}"', pyproject)
+    pyproject = re.sub(
+        r'^target-version = "py[0-9]+"$',
+        f'target-version = "{RUFF_TARGET}"',
+        pyproject,
+        flags=re.MULTILINE,
+    )
+    pyproject = re.sub(
+        r'^python_version = "3\.[0-9]+"$',
+        f'python_version = "{policy["minimum"]}"',
+        pyproject,
+        flags=re.MULTILINE,
+    )
     pyproject = re.sub(
         r'^  "Programming Language :: Python :: 3\.[0-9]+",\n', "", pyproject, flags=re.MULTILINE
     )

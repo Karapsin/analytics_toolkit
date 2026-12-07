@@ -12,7 +12,7 @@ from analytics_toolkit.sql.dml.io.dataframes import (
     column_result_from_rows,
     dataframe_from_column_result,
 )
-from trino.types import NamedRowTuple
+from trino.client import TrinoRequest
 
 from tests.sql._support.fakes import FakeDbapiConnection
 from tests.sql._support.read_columns import column_stream
@@ -22,11 +22,43 @@ read_sql_module = importlib.import_module("analytics_toolkit.sql.dml.io.read_sql
 sql_module = importlib.import_module("analytics_toolkit.sql")
 
 
+def _trino_row() -> Any:
+    try:
+        types = importlib.import_module("trino.types")
+    except ModuleNotFoundError as error:
+        if error.name != "trino.types":
+            raise
+        # The supported minimum client exposes the JSON list directly.
+        raw = [1, "example"]
+        response = SimpleNamespace(
+            ok=True,
+            status_code=200,
+            headers={},
+            json=lambda: {
+                "id": "offline",
+                "stats": {},
+                "infoUri": "https://example.test/query",
+                "data": [[raw]],
+            },
+        )
+        [(row,)] = TrinoRequest.process(SimpleNamespace(), response).rows
+        assert row is raw
+        return row
+    return types.NamedRowTuple([1, "example"], ["id", "label"], ["bigint", "varchar"])
+
+
+def _assert_trino_row_fields(row: Any) -> None:
+    assert tuple(row) == (1, "example")
+    if not isinstance(row, list):
+        assert row.id == 1
+        assert row.label == "example"
+
+
 @pytest.mark.parametrize(
     "shape", ["row", "array_row", "ragged", "map", "mixed", "nulls", "array_int"]
 )
 def test_dataframe_preserves_nested_backend_objects(shape: str) -> None:
-    row = NamedRowTuple([1, "example"], ["id", "label"], ["bigint", "varchar"])
+    row = _trino_row()
     cases: dict[str, list[Any]] = {
         "row": [row, None],
         "array_row": [[row], [], None],
@@ -46,8 +78,7 @@ def test_dataframe_preserves_nested_backend_objects(shape: str) -> None:
     assert str(dataframe.dtypes.iloc[0]) == "object"
     for index, value in enumerate(values):
         assert dataframe.iloc[index, 0] is value
-    assert row.id == 1
-    assert row.label == "example"
+    _assert_trino_row_fields(row)
 
 
 @pytest.mark.parametrize(
@@ -56,7 +87,7 @@ def test_dataframe_preserves_nested_backend_objects(shape: str) -> None:
 def test_public_reads_preserve_trino_rows_without_retry(
     monkeypatch: pytest.MonkeyPatch, operation: str, output_type: str
 ) -> None:
-    row = NamedRowTuple([1, "example"], ["id", "label"], ["bigint", "varchar"])
+    row = _trino_row()
     nested = [row]
     connection = FakeDbapiConnection(
         rows=[(row, nested), (None, [])],
@@ -83,8 +114,7 @@ def test_public_reads_preserve_trino_rows_without_retry(
         assert result["records"][0] is nested
         assert result["record"][1] is None
         assert result["records"][1] == []
-    assert row.id == 1
-    assert row.label == "example"
+    _assert_trino_row_fields(row)
     assert connection.executed == ["select record, records"]
     assert connection.close_calls == 1
 
@@ -140,6 +170,9 @@ def test_dataframe_preserves_duplicate_empty_and_columnless_results() -> None:
 
     assert duplicate.columns.tolist() == ["value", "value"]
     assert duplicate.dtypes.astype(str).tolist() == ["Int64", "string"]
+    assert duplicate.iloc[0, 0] == 1
+    assert duplicate.iloc[0, 1] == "one"
+    assert duplicate.iloc[1].isna().all()
     assert empty.shape == (0, 1)
     assert str(empty.dtypes.iloc[0]) == "object"
     assert columnless.shape == (2, 0)

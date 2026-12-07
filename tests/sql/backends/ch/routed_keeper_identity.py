@@ -10,6 +10,7 @@ import pytest
 from analytics_toolkit import sql
 from analytics_toolkit.sql.backends.ch import replication_identity as probe
 from analytics_toolkit.sql.backends.ch.outage_topology import Host
+from analytics_toolkit.sql.execution.backend_options import backend_operation
 
 from tests._support.paths import REPO_ROOT
 from tests.sql._support.outage import Client, ProgrammingError, Result
@@ -156,6 +157,20 @@ def test_missing_observer_requires_direct_proof(capture: Any, monkeypatch: Any) 
     )
 
 
+def test_routed_proof_recovery_probe_does_not_mark_live_operation_for_retention(
+    capture, monkeypatch
+):
+    def denied(*_args, **_kwargs):
+        message = "Code: 497. DB::Exception: SELECT denied for routed view (ACCESS_DENIED)"
+        raise ProgrammingError(message)
+
+    monkeypatch.setattr(probe, "query_rows", denied)
+    with backend_operation() as state:
+        state.live_submitted = True
+        assert probe._routed_rows(_scope(capture), "SELECT 1", text_columns=()) is None
+        assert state.preserve_recovery is False
+
+
 def test_query_ordinals_do_not_define_observer_uniqueness(capture: Any, monkeypatch: Any) -> None:
     scope = _scope(capture)
     rows = [(1, *row[1:]) for row in capture["raw_rows"]]
@@ -293,7 +308,7 @@ def test_replica_metadata_identity_faults_block_before_data(
     assert not cluster.selected_reads
 
 
-@pytest.mark.parametrize("fault", ["missing", "denied"])
+@pytest.mark.parametrize("fault", ["missing", "denied", "metadata-denied"])
 def test_incomplete_routed_proof_still_requires_complete_direct_proof(
     outage: Any, monkeypatch: Any, fault: str
 ) -> None:
@@ -304,8 +319,12 @@ def test_incomplete_routed_proof_still_requires_complete_direct_proof(
     original = Client.query
 
     def query(client: Any, statement: str, **kwargs: Any) -> Any:
-        if "observer_uuid" in statement:
-            if fault == "denied":
+        routed = "clusterAllReplicas" in statement
+        if routed and "replica_server_uuid" in statement and fault == "metadata-denied":
+            message = "SELECT denied for routed replica metadata"
+            raise ProgrammingError(message)
+        if routed and "observer_uuid" in statement:
+            if fault != "missing":
                 message = "SELECT denied for routed view"
                 raise ProgrammingError(message)
             return Result([])
@@ -313,4 +332,62 @@ def test_incomplete_routed_proof_still_requires_complete_direct_proof(
 
     monkeypatch.setattr(Client, "query", query)
     assert sql.read("ch", "SELECT id FROM db.events", retry_cnt=1).id.tolist() == [1]
-    assert any("SELECT value, ephemeralOwner FROM system.zookeeper" in q for q in cluster.queries)
+    assert any("observer_uuid" in q and "clusterAllReplicas" not in q for q in cluster.queries)
+    if fault == "metadata-denied":
+        assert any(
+            "replica_server_uuid" in q and "clusterAllReplicas" not in q for q in cluster.queries
+        )
+
+
+def test_misrouted_direct_keeper_observer_never_counts_as_another_peer(outage, monkeypatch):
+    cluster, _configure = outage
+    cluster.members = [(1, 1, "h1", 9000), (1, 2, "h2", 9000)]
+    cluster.tables.clear()
+    cluster.seed(replicated=True)
+    original = Client.query
+    first_identity = None
+
+    def query(client, statement, **kwargs):
+        nonlocal first_identity
+        if "observer_uuid" not in statement:
+            return original(client, statement, **kwargs)
+        if "clusterAllReplicas" in statement:
+            return Result([])
+        result = original(client, statement, **kwargs)
+        actual = result.result_rows[0]
+        if client.host == "h2":
+            # Keep the lease owner's proof, but return h1 as the responding server.
+            assert first_identity is not None
+            return Result([(*first_identity, *actual[2:])])
+        first_identity = actual[:2]
+        return result
+
+    monkeypatch.setattr(Client, "query", query)
+    with pytest.raises(sql.ClickHouseClusterTopologyError, match="unexpected observer identity"):
+        sql.read("ch", "SELECT id FROM db.events", retry_cnt=1)
+    assert not cluster.selected_reads
+
+
+@pytest.mark.parametrize("fault", ["invalid-utf8", "cancelled"])
+def test_invalid_routed_replication_evidence_never_falls_back(outage, monkeypatch, fault):
+    cluster, _configure = outage
+    cluster.members = [(1, 1, "h1", 9000), (1, 2, "h2", 9000)]
+    cluster.tables.clear()
+    cluster.seed(replicated=True)
+    original = Client.query
+
+    def query(client, statement, **kwargs):
+        if "observer_uuid" not in statement:
+            return original(client, statement, **kwargs)
+        assert "clusterAllReplicas" in statement
+        if fault == "cancelled":
+            message = "Code: 394. DB::Exception: Query was cancelled (QUERY_WAS_CANCELLED)"
+            raise ProgrammingError(message)
+        result = original(client, statement, **kwargs)
+        row = result.result_rows[0]
+        return Result([(row[0], b"\xff", *row[2:])])
+
+    monkeypatch.setattr(Client, "query", query)
+    with pytest.raises((sql.ClickHouseClusterTopologyError, ProgrammingError)):
+        sql.read("ch", "SELECT id FROM db.events", retry_cnt=1)
+    assert not cluster.selected_reads

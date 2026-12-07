@@ -395,7 +395,7 @@ def test_headless_capture_exports_real_application_frame(
     png = tmp_path / "scene.png"
     asyncio.run(
         sql_explorer_visual_capture.capture_scene(
-            "editor-ready", evidence, mcp_server.REPO_ROOT / sql_explorer_visual.MANIFEST, png
+            "query-running", evidence, mcp_server.REPO_ROOT / sql_explorer_visual.MANIFEST, png
         )
     )
     assert json.loads(evidence.read_text())["ok"] is True

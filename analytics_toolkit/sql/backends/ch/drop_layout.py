@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from numbers import Integral
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -181,6 +182,8 @@ def require_drop_resource(
     )
     if (
         current is None
+        or current.scope != resource.scope
+        or current.local_identity != resource.local_identity
         or current.table_identities != resource.table_identities
         or _physical_signature(current.ddl, resource.table)
         != _physical_signature(resource.ddl, resource.table)
@@ -341,7 +344,7 @@ def _table_identities(
     if any(len(row) != fields for row in rows):
         raise InvalidSqlInputError(message)
     try:
-        identities = {int(row[0]) if scope is not None else 1: UUID(str(row[-1])) for row in rows}
+        identities = {_resource_position(row, scope): UUID(str(row[-1])) for row in rows}
     except (TypeError, ValueError, IndexError) as exc:
         raise InvalidSqlInputError(message) from exc
     if len(identities) != len(rows):
@@ -356,6 +359,18 @@ def _table_identities(
         if any(engines.get(position, "").lower() != "ordinary" for position in zero_positions):
             raise InvalidSqlInputError(message)
     return tuple(sorted(identities.items()))
+
+
+def _resource_position(row: Any, scope: FacadeScope | None) -> int:
+    if scope is None:
+        return 1
+    value = row[0]
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    message = "Invalid ClickHouse resource position."
+    raise ValueError(message)
 
 
 def _database_engines(connection: Any, database: str, scope: FacadeScope | None) -> dict[int, str]:
@@ -375,7 +390,7 @@ def _database_engines(connection: Any, database: str, scope: FacadeScope | None)
     if any(len(row) != fields or not isinstance(row[-1], str) for row in rows):
         raise InvalidSqlInputError(message)
     try:
-        engines = {int(row[0]) if scope is not None else 1: row[-1] for row in rows}
+        engines = {_resource_position(row, scope): row[-1] for row in rows}
     except (TypeError, ValueError, IndexError) as exc:
         raise InvalidSqlInputError(message) from exc
     if len(engines) != len(rows) or not set(engines) <= expected:
@@ -406,27 +421,24 @@ def inspect_resource(
     )
     if cluster is None:
         table_ids = _table_identities(connection, table, None)
-        if not table_ids:
-            return None
         ddl = _local_definition(connection, table)
-        if ddl is None:
+        if bool(table_ids) != (ddl is not None):
             message = "The selected local ClickHouse table changed during drop certification."
             raise InvalidSqlInputError(message)
+        if ddl is None:
+            return None
         return VerifiedDropResource(
             table, role, ddl, None, None, coordinator_identity(connection), table_ids
         )
     scope = inspect_facade_scope(connection, cluster, coordinator_required=False)
     table_ids = _table_identities(connection, table, scope)
-    if not table_ids:
-        return None
     definitions = occupied_definitions(connection, table, scope)
-    if not definitions:
-        message = "The selected ClickHouse table changed during drop certification."
-        raise InvalidSqlInputError(message)
     expected = {position for position, _identity in table_ids}
     if set(definitions) != expected:
         message = "The selected ClickHouse table changed during drop certification."
         raise InvalidSqlInputError(message)
+    if not definitions:
+        return None
     if not inspection.allow_absence and expected != set(scope.identities):
         preflight_sql_statements(
             connection, inspection.sqls or [f"{operation} TABLE {table}{cluster_clause(cluster)}"]

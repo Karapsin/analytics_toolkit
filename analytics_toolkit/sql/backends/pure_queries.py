@@ -21,7 +21,7 @@ def is_pure_result_query(statement: str, dialect: str) -> bool:
         trees = [
             tree for tree in sqlglot.parse(classification_sql, read=dialect) if tree is not None
         ]
-    except sqlglot.errors.SqlglotError:
+    except (sqlglot.errors.SqlglotError, RecursionError):
         return False
     tree = trees[0] if len(trees) == 1 else None
     root = tree
@@ -30,6 +30,8 @@ def is_pure_result_query(statement: str, dialect: str) -> bool:
     return (
         tree is not None
         and isinstance(root, (exp.Select, exp.SetOperation, exp.Values))
+        and not tree.args.get("format")
+        and not root.args.get("format")
         and not any(
             tree.find(kind) is not None
             for kind in (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Into)

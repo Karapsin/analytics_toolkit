@@ -4,7 +4,9 @@ from decimal import Decimal
 
 import pandas as pd
 import pytest
+from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.core.exact_values import ExactTemporal
+from sqlglot import exp, parse_one
 
 from tests.sql.backends.ch._support.routed_dataframe_transport import (
     decoded_columns,
@@ -62,6 +64,9 @@ def test_routed_dataframe_transport_uses_real_sdk_metadata_operation_boundary(ro
     endpoint = publish_dataframe(schema, frame, routed=routed, resolve_types=True)
 
     assert decoded_columns(endpoint) == [[2**64 - 1, None]]
-    assert [sql for sql in endpoint.queries if sql.startswith("DESCRIBE TABLE ")] == [
-        "DESCRIBE TABLE db.events"
-    ]
+    descriptions = [sql for sql in endpoint.queries if sql.startswith("DESCRIBE TABLE ")]
+    assert len(descriptions) == 1
+    target = parse_one(descriptions[0], read=ClickHouseDialect).this
+    assert isinstance(target, exp.Table)
+    assert target.db == "db"
+    assert target.name == "events"

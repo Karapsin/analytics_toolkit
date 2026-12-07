@@ -289,5 +289,5 @@ class ReplicaLifecycleConnection(LifecycleConnection):
 def install_replica_lifecycle(monkeypatch, write_sql_connections, *, driver):
     install_lifecycle(monkeypatch, write_sql_connections, driver=driver)
     state = ReplicaLifecycleState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return state

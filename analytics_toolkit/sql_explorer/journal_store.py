@@ -8,6 +8,8 @@ from contextlib import closing, contextmanager
 from threading import Lock, local
 from typing import TYPE_CHECKING, Any
 
+from .form_metadata import form_mutation_statements
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
@@ -265,7 +267,7 @@ class JournalStore:
                 event["context"] = json.loads(event.pop("context_json"))
                 event["statements"] = json.loads(event.pop("statements_json"))
                 if event["origin"] == "create_table":
-                    event["statements"] = [
+                    mutations = (
                         statement
                         for submission in connection.execute(
                             "SELECT statements_json FROM submissions WHERE action_id=? "
@@ -273,8 +275,8 @@ class JournalStore:
                             (event["action_id"],),
                         )
                         for statement in json.loads(submission[0])
-                        if statement["action"] in {"create", "alter", "drop", "rename", "insert"}
-                    ]
+                    )
+                    event["statements"] = form_mutation_statements(event, mutations)
                 result.append(event)
             return result
 
@@ -286,6 +288,19 @@ class JournalStore:
             return int(
                 connection.execute(
                     "SELECT COALESCE(MAX(sequence),0) FROM completion_events"
+                ).fetchone()[0]
+            )
+
+    def completion_sequence_before(self, cutoff: str) -> int:
+        """Recover a cold subscriber's activation boundary after a tail-read failure."""
+        if not self.path.exists():
+            return 0
+        with self.connect() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(e.sequence),0) FROM completion_events e "
+                    "JOIN actions a USING(action_id) WHERE a.finished_at<=?",
+                    (cutoff,),
                 ).fetchone()[0]
             )
 

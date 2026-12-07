@@ -7,7 +7,9 @@ from typing import Any
 
 from analytics_toolkit.sql.backends.nested_types import nested_descriptor
 from analytics_toolkit.sql.backends.type_resolution import integer_domain, parse_native_type
+from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 
+from .storage_types import logical_storage_type
 from .value_validation import _permits_null
 
 
@@ -22,6 +24,7 @@ def requires_native_carrier_checkpoint(
     source_type: str, target_type: str, context: dict[str, Any] | None = None
 ) -> bool:
     """Detect decoder changes needing value checks beyond native domain inclusion."""
+    source_type, target_type = map(logical_storage_type, (source_type, target_type))
     source, target = parse_native_type(source_type).base, parse_native_type(target_type).base
     if _requires_numeric_format_checkpoint(source_type, target_type, context or {}):
         return True
@@ -86,22 +89,30 @@ def _requires_numeric_format_checkpoint(
     return source in {"float32", "float64"} or _permits_null(source_type)
 
 
+def stored_string_sql(expression: str, *, fixed: bool) -> str:
+    # A regular conversion to String discards a FixedString's trailing zeros.
+    return f"unhex(hex({expression}))" if fixed else f"toString({expression})"
+
+
 def string_carrier(
     source_sql: str, source_type: str, context: dict[str, Any] | None = None
 ) -> StringCarrier | None:
-    source = parse_native_type(source_type).base.name
+    source = parse_native_type(logical_storage_type(source_type)).base.name
     if source not in {"string", "fixedstring"}:
         return None
     options = context or {}
     driver = options.get("driver", "native")
     settings = options.get("client_settings", {})
     encoding = options.get("strings_encoding", settings.get("strings_encoding", "utf-8")).lower()
-    binary = f"toString({source_sql})"
+    binary = stored_string_sql(source_sql, fixed=source == "fixedstring")
     bytes_mode = options.get("strings_as_bytes", settings.get("strings_as_bytes", False))
     if source == "fixedstring":
         bytes_mode = options.get("fixed_strings_as_bytes", driver == "http" or bytes_mode)
     if bytes_mode:
         return StringCarrier("''", binary, "TRUE")
+    if encoding not in {"utf-8", "utf8", "ascii", "us-ascii", "cp1251"}:
+        message = "The native source string codec requires explicit SQL conversion before writing."
+        raise InvalidSqlInputError(message)
     text = binary
     if source == "fixedstring":
         text = f"replaceRegexpOne({text}, '\\0+$', '')"
@@ -127,7 +138,7 @@ def nontext_carrier(
     carrier = string_carrier(source_sql, source_type, context)
     if carrier is None:
         return None
-    target = parse_native_type(target_type).base.name
+    target = parse_native_type(logical_storage_type(target_type)).base.name
     if target in {
         "string",
         "fixedstring",
@@ -144,6 +155,9 @@ def nontext_carrier(
         value = f"if({carrier.is_binary}, {packed}, {carrier.text})"
         proof = f"if({carrier.is_binary}, {packed_valid}, {textual_valid})"
         return value, proof
+    if integer_domain(target_type, backend="ch") is not None:
+        value = f"if({carrier.is_binary}, {carrier.binary}, {carrier.text})"
+        return value, f"(NOT ({carrier.is_binary}) OR isASCII({carrier.binary}))"
     return carrier.text, f"NOT ({carrier.is_binary})"
 
 
@@ -160,6 +174,7 @@ def _packed_ip(binary: str, *, ipv6: bool) -> tuple[str, str]:
 
 
 def _textual_ip(text: str, *, ipv6: bool) -> str:
+    text = f"ifNull({text}, '')"
     octet = "(0|[1-9][0-9]{0,2})"
     pattern = "^" + "[.]".join([octet] * 4) + "$"
     v4 = f"(match({text}, '{pattern}') AND IPv4StringToNumOrNull({text}) IS NOT NULL)"

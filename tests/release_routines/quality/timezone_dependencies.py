@@ -38,7 +38,7 @@ def test_zoneinfo_backport_only_installs_before_python39_and_iana_data_is_portab
 
 def test_timezone_runtime_markers_and_floors_match_all_constraint_and_readme_branches() -> None:
     project = load_project(REPO_ROOT / "pyproject.toml")
-    constraints = (REPO_ROOT / "constraints/py39-min.txt").read_text(encoding="utf-8")
+    constraints = (REPO_ROOT / "constraints/py310-min.txt").read_text(encoding="utf-8")
     assert validate_minimum_constraints(project["dependencies"], constraints) == []
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert validate_readme_dependencies(project, readme) == []

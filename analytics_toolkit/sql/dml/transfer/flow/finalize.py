@@ -57,6 +57,7 @@ from analytics_toolkit.sql.execution.backend_options import (
     preserve_recovery_artifacts,
 )
 
+from .empty_existing import truncate_empty_existing_target
 from .native_assignment import assignment_replacement_schema, native_cleanup_arguments
 from .parquet_cleanup import cleanup_transfer_parquet_files
 from .parquet_stage import cleanup_parquet_stage_location
@@ -133,7 +134,7 @@ def finalize_loaded_stage(  # noqa: PLR0913
         stage_state.insert_column_types = None
         target_column_types = None
     elif stage_state.insert_column_types is not None:
-        target_column_types = None
+        target_column_types = _cached_target_creation_types(options, stage_state)
     elif stage_state.target_exists and (
         not options.replace_target_table or options.write_mode == "upsert"
     ):
@@ -210,6 +211,21 @@ def finalize_loaded_stage(  # noqa: PLR0913
     else:
         finalize_operation(1)
     clear_data_replay_retention()
+
+
+def _cached_target_creation_types(
+    options: TransferOptions,
+    stage_state: TransferStageState,
+) -> dict[str, str] | None:
+    # Metadata-only samples cannot infer replacement DDL. A replacement adopts
+    # the resolved input schema; truncate-insert must retain the live schema.
+    if not stage_state.target_exists or (
+        options.replace_target_table and options.write_mode == "replace"
+    ):
+        return stage_state.stage_column_types
+    if options.replace_target_table and options.write_mode == "truncate_insert":
+        return stage_state.insert_column_types
+    return None
 
 
 def _creates_fresh_clickhouse_target(
@@ -590,6 +606,13 @@ def finalize_empty_transfer(
             )
         return
 
+    if truncate_empty_existing_target(
+        options,
+        stage_state,
+        _run_target_operation,
+        target_connection_runner=target_connection_runner,
+    ):
+        return
     sample_batch = stage_state.first_non_empty_batch
     if sample_batch is None:
         sample_batch = pd.DataFrame(columns=stage_state.source_columns)

@@ -27,6 +27,7 @@ _ICEBERG_NANO_VERSION = 3
 class TrinoTimestampCapabilityError(ValueError):
     analytics_toolkit_sql_retry_safe = False
     native_ddl_invalid = False
+    native_connector: str | None = None
 
 
 class _StorageReceipt(TypedDict):
@@ -232,7 +233,9 @@ def _read_storage_receipt(
             "Cannot certify wide Trino timestamp storage for this connector; "
             "use a verified native representation or typed text."
         )
-        raise TrinoTimestampCapabilityError(message)
+        error = TrinoTimestampCapabilityError(message)
+        error.native_connector = connector
+        raise error
     return {
         "connector": connector,
         "format_version": version,

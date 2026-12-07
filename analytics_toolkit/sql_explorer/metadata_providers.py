@@ -58,11 +58,18 @@ class GreenplumCompletionProvider:
         candidates: list[tuple[str, str]] | None = None,
     ) -> tuple[str, str] | None:
         if not name:
-            frame = _metadata_frame(connection_key, GP_CURRENT_SCHEMA_QUERY)
+            frame = _metadata_frame(
+                connection_key,
+                build_gp_search_path_query(search_path) if search_path else GP_CURRENT_SCHEMA_QUERY,
+            )
             if frame.empty or frame.iloc[0].isna().any():
                 return None
-            values = _first_column_values(frame)
-            return ("", values[0]) if values and getattr(values, "complete", True) else None
+            values = tuple(str(row[0]) for row in frame.itertuples(index=False, name=None))
+            return (
+                ("", values[0])
+                if values and getattr(_first_column_values(frame), "complete", True)
+                else None
+            )
         if candidates:
             frame = _metadata_frame(connection_key, build_gp_search_path_query(search_path))
             # Search-path order is semantic; completion normalization sorts names.

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import inspect
+import warnings
 from typing import Any
 
 import pandas as pd
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.general.logging import _private_time_print
 from analytics_toolkit.sql.backends.ch.outage_client import OutageClient
 from analytics_toolkit.sql.backends.ch.routing import _RoutingClickHouse
 from analytics_toolkit.sql.connection.config import get_connection_config
@@ -57,6 +59,26 @@ def test_connection_default_and_per_call_override(outage: Any) -> None:
         assert sql.read("ch", "SELECT id FROM db.events").id.tolist() == [1]
     with pytest.raises(sql.ClickHouseClusterUnavailableError):
         sql.read("ch", "SELECT id FROM db.events", ch_unavailable_shards="stop")
+
+
+def test_private_metadata_read_retains_coverage_without_emitting_outage_banners(outage, capsys):
+    cluster, _ = outage
+    cluster.alive.remove("h2")
+
+    with warnings.catch_warnings(), _private_time_print():
+        warnings.simplefilter("error", sql.ClickHouseDegradedClusterWarning)
+        result = sql.read(
+            "ch",
+            "SELECT id FROM db.events",
+            ch_unavailable_shards="healthy_shards",
+            return_metadata=True,
+            retry_cnt=1,
+        )
+
+    assert result.metadata.data_complete is False
+    output = capsys.readouterr()
+    assert "DEGRADED MODE" not in output.err
+    assert "AD HOC OPERATION" not in output.err
 
 
 @pytest.mark.parametrize("driver", ["http", "native"])
@@ -277,6 +299,24 @@ def test_partial_insert_select_relays_source_before_acknowledged_delivery(outage
     assert cluster.tables[("h1", "db.copied_shard")].rows == [(1,)]
     assert all("SELECT" not in query.upper() for _, query, _ in cluster.commands)
     assert cluster.commands[-1][2]["skip_unavailable_shards"] == 0
+
+
+def test_same_alias_create_does_not_relay_partial_sql_source_through_python(outage: Any) -> None:
+    cluster, _ = outage
+    cluster.alive.remove("h2")
+    original = set(cluster.tables)
+    expected = (sql.ClickHouseClusterUnavailableError, sql.ClickHouseClusterTopologyError)
+    with pytest.warns(sql.ClickHouseDegradedClusterWarning), pytest.raises(expected):
+        sql.create_table(
+            "ch",
+            "db.copied",
+            sql="SELECT id FROM db.events",
+            insert_data=True,
+            ch_unavailable_shards="healthy_shards",
+            retry_cnt=1,
+        )
+    assert set(cluster.tables) == original
+    assert not cluster.commands
 
 
 def test_dataframe_append_uses_policy_through_creation_and_delivery(outage: Any) -> None:

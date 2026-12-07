@@ -2,8 +2,8 @@ from __future__ import annotations
 
 # ruff: noqa: BLE001, I001
 
-import importlib
 import datetime as dt
+import importlib
 import json
 import os
 import threading
@@ -52,11 +52,13 @@ def _lazy_attempt_stage_tables(alias: str, backend: str, transfer_id: str) -> pd
 
 def _lazy_ddl_transfer_options(backend: str) -> dict[str, Any]:
     options = table_options(backend)
+    if "partition_by" in options:
+        options["partition_by"] = ["partition_key"]
     if backend == "ch":
         options["table_schema"] = {
             "row_id": "Int64",
             "slice_key": "Int64",
-            "event_date": "Date",
+            "partition_key": "Int64",
             "value": "String",
         }
     return options
@@ -91,10 +93,8 @@ def test_lazy_keyed_source_staging_handles_64_key_ddl_churn(
         {
             "row_id": list(range(1, LAZY_DDL_CHURN_KEY_COUNT + 1)),
             "slice_key": list(range(LAZY_DDL_CHURN_KEY_COUNT)),
-            "event_date": [
-                dt.date(2026, 8, 1) + dt.timedelta(days=index % 7)
-                for index in range(LAZY_DDL_CHURN_KEY_COUNT)
-            ],
+            # Trino DATE would require value certification before lazy staging.
+            "partition_key": [index % 7 for index in range(LAZY_DDL_CHURN_KEY_COUNT)],
             "value": [f"key-{index:02d}" for index in range(LAZY_DDL_CHURN_KEY_COUNT)],
         }
     )
@@ -103,7 +103,7 @@ def test_lazy_keyed_source_staging_handles_64_key_ddl_churn(
         source_table,
         expected,
         write_mode="replace",
-        **table_options(backend),
+        **_lazy_ddl_transfer_options(backend),
     )
 
     result = sql.transfer(
@@ -141,9 +141,9 @@ def test_lazy_keyed_source_staging_handles_64_key_ddl_churn(
     assert all((item["expected_rows"], item["streamed_rows"]) == (1, 1) for item in slice_counts)
     actual = sql.read(
         target_alias,
-        (f"SELECT row_id, slice_key, event_date, value FROM {target_table} ORDER BY row_id"),
+        f"SELECT row_id, slice_key, partition_key, value FROM {target_table} ORDER BY row_id",
     )
-    assert_exact_frame(actual, expected, date_columns=("event_date",))
+    assert_exact_frame(actual, expected)
 
     transfer_id = result.metadata.transfer_id
     assert transfer_id
@@ -170,7 +170,7 @@ def test_concurrent_writers_preserve_exact_disjoint_rows(
         pd.DataFrame(
             {
                 "row_id": list(range(offset, offset + 20)),
-                "event_date": [pd.Timestamp("2026-08-01") + pd.Timedelta(days=worker)] * 20,
+                "event_date": [dt.date(2026, 8, 1) + dt.timedelta(days=worker)] * 20,
                 "value": [f"writer-{worker}"] * 20,
             }
         )
@@ -284,7 +284,7 @@ def test_greenplum_lock_contention_recovers_with_fresh_connection(
 
     def record_connection(db_key: str) -> Any:
         connection = real_open(db_key)
-        identities.append(id(connection))
+        identities.append(connection.get_backend_pid())
         return connection
 
     monkeypatch.setattr(load_module, "get_sql_connection", record_connection)
@@ -370,6 +370,7 @@ def test_million_row_transfer_has_bounded_batches_and_memory(
     }
     if mode == "values":
         options.update(table_options("ch", only_shard=True))
+        options["table_schema"] = {"row_id": "Int64", "event_date": "Date", "value": "String"}
     else:
         options["partition_by"] = ["event_date"]
     artifact = ARTIFACT_DIR / f"memory-profile-{mode}.json"

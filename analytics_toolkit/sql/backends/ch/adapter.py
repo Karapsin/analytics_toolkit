@@ -35,6 +35,7 @@ from . import transfer_cleanup as _cleanup
 from . import upsert as _upsert
 from . import write_preflight as _write_preflight
 from .config import AIRFLOW_EXTRA_FIELDS, validate_connection
+from .dialect import ClickHouseDialect
 from .native_insert_rows import insert_rows_payload as _insert_rows_payload
 
 StageTargetTableRequest = _StageTargetTableRequest
@@ -48,6 +49,7 @@ class ClickHouseAdapter(BackendAdapter):
     normalize_source_temporal_batch = _source_temporals.normalize_source_temporal_batch
     validate_connection = validate_connection
     get_table_column_names = _column_names.get_table_column_names
+    get_table_column_names_metadata = _column_names.get_table_column_names_metadata
     get_writable_table_column_types = _column_names.get_writable_table_column_types
     validate_existing_dataframe_insert_columns = (
         _column_names.validate_existing_dataframe_insert_columns
@@ -59,6 +61,7 @@ class ClickHouseAdapter(BackendAdapter):
     backend: BackendName = "ch"
     display_name = "ClickHouse"
     sqlglot_dialect = "clickhouse"
+    create_ddl_dialect = ClickHouseDialect
     identifier_quote = "`"
     quote_identifier = staticmethod(_identifiers.quote_identifier)
     supports_transactions = False
@@ -87,6 +90,7 @@ class ClickHouseAdapter(BackendAdapter):
     uses_create_table_from_sql_fast_path = _create_from_sql.uses_create_table_from_sql_fast_path
     read_columns = _operations.read_columns
     iter_read_columns = _column_stream.iter_read_columns
+    requires_eager_read = _column_stream.requires_eager_read
     _read_columns_impl = _operations.read_columns_impl
 
     def build_connection_config(self, connection_key: str, raw_config: dict[str, Any]) -> Any:

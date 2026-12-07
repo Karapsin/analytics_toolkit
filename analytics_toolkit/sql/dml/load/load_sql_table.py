@@ -162,10 +162,11 @@ def insert_rows_batch(
 ) -> int:
     backend = resolve_connection_backend(connection_type)
     adapter = get_backend_adapter(backend)
-    row_tuples = [tuple(row) for row in rows]
-    if not row_tuples:
+    if not rows:
         return 0
-    normalized_rows = adapter.normalize_insert_rows(row_tuples)
+    # Transfer batches are already replayable. Each backend owns normalization
+    # within its existing page/block, rather than copying the source batch here.
+    normalized_rows = rows
 
     def operation(attempt: int) -> int:
         if attempt > 1:

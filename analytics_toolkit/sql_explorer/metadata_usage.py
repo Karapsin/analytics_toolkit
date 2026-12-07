@@ -23,6 +23,7 @@ class ReferenceContext:
     resolve: Callable[[str, dict[str, Any]], tuple[str, str] | None]
     legacy: bool
     ddl: bool = False
+    action: str = ""
 
 
 def _canonical_trino(obj: ObjectKey, snapshots: Snapshots) -> ObjectKey:
@@ -65,6 +66,13 @@ def _resolve_object(obj: dict[str, Any], reference: ReferenceContext) -> ObjectK
 
 def _unqualified(name: str, catalog: str, reference: ReferenceContext) -> tuple[str, str] | None:
     backend, context, snapshots = reference.backend, reference.defaults, reference.snapshots
+    if backend == "gp" and not reference.legacy:
+        if reference.ddl and reference.action == "create":
+            return reference.resolve("", context)
+        if not (reference.ddl and reference.action == "drop"):
+            resolved = reference.resolve(name, context)
+            if resolved is not None:
+                return resolved
     if reference.legacy or reference.ddl:
         matches = [
             (c, s)
@@ -137,7 +145,13 @@ def event_usage(
             targets = statement["objects"]
         for obj in statement["objects"]:
             reference = ReferenceContext(
-                event["backend"], context, snapshots, resolve, not saved_context, obj in targets
+                event["backend"],
+                context,
+                snapshots,
+                resolve,
+                not saved_context,
+                obj in targets,
+                statement["action"],
             )
             resolved = _resolve_object(obj, reference)
             if resolved is None:

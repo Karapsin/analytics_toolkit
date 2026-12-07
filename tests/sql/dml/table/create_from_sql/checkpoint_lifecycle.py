@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.models import SourceColumn
 from analytics_toolkit.sql.backends.trino import native_timestamp_storage
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
@@ -14,7 +15,7 @@ from analytics_toolkit.sql.execution.plans import SqlOperationMetadata
 
 @pytest.fixture
 def native_checkpoint(monkeypatch):
-    state = SimpleNamespace(count=2, events=[], failure=None, scoped=False)
+    state = SimpleNamespace(count=2, events=[], failure=None, scoped=False, fingerprint="initial")
     options = SimpleNamespace(
         transfer_staging_schema="sandbox",
         to_db_backend="gp",
@@ -27,6 +28,7 @@ def native_checkpoint(monkeypatch):
         source_sql="SELECT id FROM sandbox.source",
         input_resolution={
             "source_schema": [SourceColumn("id", "BIGINT")],
+            "native_decoded_replay": False,
         },
     )
     prepared = SimpleNamespace(options=options, columns=["id"], schema={"id": "BIGINT"})
@@ -44,6 +46,7 @@ def native_checkpoint(monkeypatch):
         count_table_rows=lambda *_args, **_kwargs: state.count,
         column_list_sql=", ".join,
         quote_identifier=lambda name: name,
+        build_insert_from_query_sql=get_backend_adapter("ch").build_insert_from_query_sql,
     )
 
     def create_stage(_backend, _connection, _target, _frame, **kwargs):
@@ -60,6 +63,11 @@ def native_checkpoint(monkeypatch):
         checkpoint, "supports_created_resource_identity", lambda _adapter: state.scoped
     )
     monkeypatch.setattr(checkpoint, "preserve_recovery_artifacts", lambda: False)
+    monkeypatch.setattr(
+        checkpoint,
+        "capture_native_snapshot",
+        lambda *_args, **_kwargs: checkpoint.NativeSnapshot(state.count, (state.fingerprint,)),
+    )
     return prepared, {"connection": connection}, state
 
 
@@ -72,6 +80,90 @@ def test_checkpoint_counts_complete_population_and_replays_owned_values(native_c
     assert checkpoint.describe_native_checkpoint(prepared, metadata)
     assert metadata.input_count == metadata.source_rows == 2
     assert metadata.type_resolutions[0]["reason"] == "native_query_checkpoint"
+
+
+@pytest.mark.parametrize("changed_at", ["before-population", "after-population"])
+def test_raw_stage_generation_is_verified_before_population_or_conversion(
+    native_checkpoint, monkeypatch, changed_at
+):
+    prepared, ref, state = native_checkpoint
+    state.scoped = True
+    prepared.options.input_resolution["native_decoded_replay"] = True
+    resource = SimpleNamespace(name="sandbox.checkpoint")
+
+    def create_stage(_backend, _connection, _target, _frame, **kwargs):
+        kwargs["on_stage_candidate"](resource.name)
+        kwargs["on_resource_created"](resource.name)
+        kwargs["on_scoped_resource_created"](resource)
+        return resource.name
+
+    def verify(*_args):
+        if changed_at == "before-population" or state.events:
+            message = "Source stage generation changed"
+            raise InvalidSqlInputError(message)
+
+    monkeypatch.setattr(checkpoint, "create_stage_table", create_stage)
+    monkeypatch.setattr(checkpoint, "require_created_resource", verify)
+    with pytest.raises(InvalidSqlInputError, match="generation changed"):
+        checkpoint.prepare_native_checkpoint(prepared, ref)
+    assert len(state.events) == int(changed_at == "after-population")
+    assert prepared.options.input_resolution["native_checkpoint"].table is None
+
+
+def test_full_insert_budget_rejects_before_checkpoint_create_or_live_mutation(native_checkpoint):
+    prepared, ref, state = native_checkpoint
+    checkpoint.get_backend_adapter("gp").backend = prepared.options.to_db_backend = "ch"
+    prepared.schema = {"id": "String"}
+    prepared.options.input_resolution.update(
+        source_schema=[SourceColumn("id", "String")],
+        native_text_context={"driver": "native", "max_query_size": 64},
+    )
+    assert len(prepared.options.source_sql.encode()) < 64
+    with pytest.raises(InvalidSqlInputError, match="query-size budget"):
+        checkpoint.prepare_native_checkpoint(prepared, ref)
+    owned = prepared.options.input_resolution["native_checkpoint"]
+    assert owned.state.stage_table_candidates == owned.state.owned_stage_resources == []
+    assert state.events == []
+
+
+def test_native_replay_rechecks_actual_trino_target_storage_after_creation(
+    native_checkpoint, monkeypatch
+):
+    prepared, ref, state = native_checkpoint
+    adapter = checkpoint.get_backend_adapter("gp")
+    adapter.backend = prepared.options.to_db_backend = "trino"
+    prepared.schema = prepared.options.table_schema = {"id": "TIMESTAMP(9)"}
+    prepared.options.regular_ddl_properties = {"format_version": 3}
+    prepared.options.input_resolution["source_schema"] = [SourceColumn("id", "TIMESTAMP(9)")]
+    monkeypatch.setattr(checkpoint, "freeze_destination_timezone", lambda *_args: None)
+    monkeypatch.setattr(
+        checkpoint,
+        "_checkpoint_input",
+        lambda *_args: checkpoint.NativeTextProjection(
+            "SELECT wire FROM original", {"id": "VARCHAR"}, (), {}, ("id",)
+        ),
+    )
+    monkeypatch.setattr(
+        checkpoint, "restore_native_wire_query", lambda *_args: "SELECT restored FROM frozen"
+    )
+    monkeypatch.setattr(
+        checkpoint, "native_copy_query", lambda *_args, **_kwargs: "SELECT restored FROM frozen"
+    )
+    observed = []
+
+    def storage(_adapter, _connection, _query, _schema, **kwargs):
+        observed.append((kwargs["table"], kwargs["creating"]))
+        if kwargs["table"] == "sandbox.events" and not kwargs["creating"]:
+            message = "Actual target storage changed after CREATE"
+            raise InvalidSqlInputError(message)
+
+    monkeypatch.setattr(native_timestamp_storage, "require_native_timestamp_storage", storage)
+    checkpoint.prepare_native_checkpoint(prepared, ref)
+    with pytest.raises(InvalidSqlInputError, match="Actual target storage changed"):
+        checkpoint.replay_native_checkpoint(prepared, ref)
+    assert observed[-1] == ("sandbox.events", False)
+    assert len(state.events) == 2
+    assert all(event[1] != "sandbox.events" for event in state.events)
 
 
 def test_unacknowledged_population_cannot_be_replayed(native_checkpoint):
@@ -101,6 +193,33 @@ def test_changed_checkpoint_count_blocks_publication(native_checkpoint):
     with pytest.raises(InvalidSqlInputError, match="row count changed"):
         checkpoint.replay_native_checkpoint(prepared, ref)
     assert len(state.events) == 1
+
+
+def test_same_count_checkpoint_update_blocks_publication(native_checkpoint):
+    prepared, ref, state = native_checkpoint
+    checkpoint.prepare_native_checkpoint(prepared, ref)
+    state.fingerprint = "different row values"
+    with pytest.raises(InvalidSqlInputError, match="content changed"):
+        checkpoint.replay_native_checkpoint(prepared, ref)
+    assert state.count == 2
+    assert len(state.events) == 1
+
+
+def test_changed_raw_stage_content_cannot_feed_an_owned_normalized_stage(
+    native_checkpoint, monkeypatch
+):
+    prepared, ref, state = native_checkpoint
+    prepared.options.input_resolution["native_decoded_replay"] = True
+
+    def changed(*_args, **_kwargs):
+        state.fingerprint = "same-count source update during validation"
+
+    monkeypatch.setattr(checkpoint, "validate_native_copy", changed)
+    with pytest.raises(InvalidSqlInputError, match="content changed"):
+        checkpoint.prepare_native_checkpoint(prepared, ref)
+    assert state.count == 2
+    assert len(state.events) == 1
+    assert prepared.options.input_resolution["native_checkpoint"].table is None
 
 
 def test_checkpoint_without_ownership_blocks_publication(native_checkpoint):
@@ -239,6 +358,7 @@ def test_same_declared_text_type_still_replays_exact_decoder_projection(
     prepared, ref, state = native_checkpoint
     prepared.schema = {"id": "TEXT"}
     prepared.options.input_resolution["source_schema"] = [SourceColumn("id", "TEXT")]
+    prepared.options.input_resolution["native_decoded_replay"] = True
     monkeypatch.setattr(
         checkpoint, "native_text_copy_expression", lambda *args, **kwargs: "encoded_text"
     )
@@ -280,6 +400,7 @@ def test_dynamic_metadata_reads_only_frozen_stage_and_rechecks_guard_before_conv
     prepared.schema = {"id": "String"}
     cache = prepared.options.input_resolution
     cache.update(
+        native_decoded_replay=True,
         source_schema=[SourceColumn("id", "Dynamic")],
         native_dynamic_columns={"id"},
         native_text_context={"driver": "http"},
@@ -324,6 +445,8 @@ def test_trino_wire_checkpoint_checks_storage_before_typed_insert_or_publication
     prepared.schema = {"id": "TIMESTAMP(9)"}
     prepared.options.regular_ddl_properties = {"format_version": 3}
     prepared.options.input_resolution["source_schema"] = [SourceColumn("id", "TIMESTAMP(12)")]
+    prepared.options.table_schema = prepared.schema
+    prepared.options.input_resolution["native_decoded_replay"] = True
     events = []
     projection = checkpoint.NativeTextProjection(
         "SELECT wire FROM original_once", {"id": "VARCHAR"}, (), {}, ("id",)
@@ -418,6 +541,7 @@ def test_json_type_metadata_is_collected_after_freeze_and_preserved_for_encoding
     cache = prepared.options.input_resolution
     cache.update(
         source_schema=[SourceColumn("id", "JSON")],
+        native_decoded_replay=True,
         native_json_columns={"id"},
         native_text_context={"driver": "http"},
     )
@@ -464,6 +588,7 @@ def test_owner_chosen_transport_dependent_json_leaf_fails_before_target_mutation
     cache = prepared.options.input_resolution
     cache.update(
         source_schema=[SourceColumn("id", "JSON")],
+        native_decoded_replay=True,
         native_json_columns={"id"},
         native_text_context={"driver": "http"},
     )

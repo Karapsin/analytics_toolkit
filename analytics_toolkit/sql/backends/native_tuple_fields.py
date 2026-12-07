@@ -12,6 +12,17 @@ from .nested_types import nested_descriptor
 from .type_resolution import parse_native_type
 
 
+def tuple_binary_source(source_type: str, context: dict[str, Any] | None) -> bool:
+    """HTTP JSON-formatted named tuples are bytes, not positional containers."""
+    options = context or {}
+    if options.get("driver") != "http" or options.get("tuple_format") != "json":
+        return False
+    parsed = parse_one(
+        parse_native_type(source_type).base.original, read="clickhouse", into=exp.DataType
+    )
+    return any(isinstance(field, exp.ColumnDef) for field in parsed.expressions)
+
+
 def tuple_mapping_source(context: dict[str, Any] | None) -> bool:
     """Whether the frozen ClickHouse source decoder returns named tuple dictionaries."""
     options = context or {}

@@ -71,10 +71,12 @@ def _install_two_facades(monkeypatch, write_sql_connections, shape, desired_faca
     state = ReplacementScopeState()
     state.clusters["core_alias"] = state.clusters["core"]
     state._create(state.remote, state.host_tables[state.coordinator][_TARGET].create.copy())
-    monkeypatch.setattr(
-        get_backend_adapter("gp"), "open_connection", lambda *_args, **_kwargs: Connection(source)
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
+        "open_connection",
+        lambda *_args, **_kwargs: Connection(source),
     )
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return source, state, rows, schema
 
 

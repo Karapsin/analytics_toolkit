@@ -27,7 +27,10 @@ from analytics_toolkit.sql.execution.backend_options import BackendOperationStat
 from sqlglot import exp, parse_one
 
 
-@pytest.mark.parametrize("identity", ["42", "'db.('"])
+@pytest.mark.parametrize(
+    "identity",
+    ["42", "'db.('", "'db.events WHERE 1'", "'db.events AS e'", "'db.events -- note'"],
+)
 def test_invalid_two_argument_identity_never_becomes_a_routed_source(identity: str) -> None:
     with pytest.raises(sql.ClickHouseClusterTopologyError, match="static"):
         route_sql(
@@ -49,6 +52,16 @@ def test_preflight_cluster_inventory_supports_qualified_identity_and_rejects_dyn
                 "SELECT * FROM cluster(concat('co','re'), 'db.events')", read=ClickHouseDialect
             )
         )
+
+
+def test_routed_cluster_accepts_system_tables_as_qualified_names() -> None:
+    routed = route_sql(
+        "SELECT dummy FROM cluster('core', 'system.one')",
+        routing=ChClusterRouting("core"),
+        database="db",
+    )
+    table_function = parse_one(routed, read=ClickHouseDialect).find(exp.Anonymous)
+    assert [argument.this for argument in table_function.expressions] == ["core", "system", "one"]
 
 
 @pytest.mark.parametrize("definition", ["CREATE TABLE (", "", "RENAME TABLE db.first TO db.second"])

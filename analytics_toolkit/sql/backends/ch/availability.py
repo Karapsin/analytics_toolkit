@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from typing import Any
 
+from analytics_toolkit.general.logging import _diagnostics_are_private
 from analytics_toolkit.sql.connection.errors import ClickHouseDegradedClusterWarning
 from analytics_toolkit.sql.execution.backend_options import current_backend_operation
 
@@ -69,6 +70,8 @@ def optional_cluster(scope: Any) -> bool:
 
 
 def warn_optional_availability(scope: Any, reason: str) -> None:
+    if _diagnostics_are_private():
+        return
     missing = [host.identity for host in scope.hosts if host not in scope.reachable]
     if not missing:
         return

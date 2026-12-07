@@ -141,6 +141,15 @@ class ClickHouseReplacementConnection:
         selected = (
             self.members if isinstance(source_table.this, exp.Anonymous) else self.members[:1]
         )
+        if system_table == "databases":
+            if _filters(sql).get("name") != "sandbox":
+                return []
+            return [
+                tuple(
+                    index if item.name == "_shard_num" else "Atomic" for item in parsed.expressions
+                )
+                for index, _host in enumerate(selected, 1)
+            ]
         if system_table == "server_settings":
             return [
                 (_position(item, index), "/clickhouse/{database}/{table}/{shard}")

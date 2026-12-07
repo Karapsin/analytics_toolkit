@@ -38,7 +38,7 @@ def _opened_connections(monkeypatch, cluster):
         opened.append(raw)
         return connection
 
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", open_connection)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", open_connection)
     return opened
 
 

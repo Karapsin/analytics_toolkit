@@ -80,9 +80,15 @@ def test_complete_parent_prunes_only_removed_columns_and_refresh_markers(tmp_pat
         store.save_columns(key, ("id",))
     store.mark_columns_stale((removed, kept, marker))
     store.update(parent, names)
-    assert store.column_names(removed) is None
-    assert not store.columns_stale(removed)
-    assert not store.columns_stale(marker)
+    if parent[0] == "table":
+        # Table suggestion lists hide valid partitions and are not deletion proof.
+        assert store.column_names(removed) == ("id",)
+        assert store.columns_stale(removed)
+        assert store.columns_stale(marker)
+    else:
+        assert store.column_names(removed) is None
+        assert not store.columns_stale(removed)
+        assert not store.columns_stale(marker)
     assert store.column_names(kept) == ("id",)
     assert store.columns_stale(kept)
 

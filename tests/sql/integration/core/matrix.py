@@ -257,7 +257,7 @@ def test_transfer_pair_and_write_mode_matrix(
 
 
 @pytest.mark.sql_scenario("transfer.trino.gp.replace.numeric_stage_cleanup")
-def test_trino_to_gp_replace_cleans_numeric_prefix_source_stage(
+def test_trino_to_gp_replace_preserves_unowned_numeric_prefix_stage(
     resource_registry: ResourceRegistry,
 ) -> None:
     if not _enabled("gp"):
@@ -285,6 +285,7 @@ def test_trino_to_gp_replace_cleans_numeric_prefix_source_stage(
         partition_by=["id"],
         retry_cnt=1,
     )
+    sql.execute(source_alias, f"INSERT INTO {stale_stage} VALUES (101)", retry_cnt=1)
     sql.load_df(
         source_alias,
         source_table,
@@ -313,7 +314,9 @@ def test_trino_to_gp_replace_cleans_numeric_prefix_source_stage(
         f"SELECT id, dt, value FROM {target_table} ORDER BY id",
     )
     assert_exact_frame(actual, source, date_columns=("dt",))
-    assert not sql.table_info(source_alias, stale_stage).exists
+    assert sql.table_info(source_alias, stale_stage).exists
+    unowned = sql.read(source_alias, f"SELECT id FROM {stale_stage}")
+    assert unowned["id"].tolist() == [101]
 
 
 @pytest.mark.sql_scenario("transfer.trino.ch.fresh_target_retry")

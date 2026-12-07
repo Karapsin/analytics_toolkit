@@ -229,7 +229,8 @@ def test_same_alias_query_dry_plan_marks_validation_without_scanning(monkeypatch
     assert client.commands == []
 
 
-def test_certified_query_retry_does_not_reopen_or_requery_mutable_source(monkeypatch):
+@pytest.mark.parametrize("cluster", [None, "storage"], ids=["local", "cluster-with-coordinator"])
+def test_certified_query_retry_does_not_reopen_or_requery_mutable_source(monkeypatch, cluster):
     client = install(
         monkeypatch,
         rows=((1,), (127,)),
@@ -267,13 +268,25 @@ def test_certified_query_retry_does_not_reopen_or_requery_mutable_source(monkeyp
         return original_preflight(*args)
 
     monkeypatch.setattr(get_backend_adapter("ch"), "preflight_create_table_replacement", preflight)
-    result = run(schema={"id": "Int8"}, ch_replace_table=True, source_key="ch")
+    result = run(
+        schema={"id": "Int8"},
+        ch_replace_table=True,
+        ch_shard_on_cluster=cluster,
+        source_key="ch",
+    )
     assert len(attempts) == 2
     assert calls == ["source"]
     assert client.events.count("scan") == 0
     assert client.inserts == []
     assert state.rows(state.coordinator, "analytics.events") == [(1,), (127,)]
     assert result.metadata.input_count == 2
+    replacements = [
+        parse_one(strip_query_label(statement), read=ClickHouseDialect)
+        for statement in client.commands
+        if strip_query_label(statement).startswith("CREATE OR REPLACE TABLE")
+    ]
+    assert len(replacements) == 1
+    assert replacements[0].find(exp.UuidProperty) is not None
 
 
 def test_ambiguous_query_creation_retains_certified_input_and_releases_guards(monkeypatch):

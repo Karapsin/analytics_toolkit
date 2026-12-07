@@ -71,3 +71,30 @@ def test_native_json_timezone_uses_rounded_instant_and_exact_installed_pytz_carr
     assert NativeJsonTemporalEngine(stored).run(expression) == mapping.convert(
         dict(sorted(carrier.items()))
     )
+
+
+@pytest.mark.parametrize("ticks", [-1001, 999999999, 981173106123456789])
+def test_native_json_datetime64_preserves_stock_sdk_binary_rounding(ticks):
+    member = "DateTime64(9)"
+    wire = _native_json_wire(
+        ("z", 0), ("marker", 0), dynamic_type=member, dynamic_payload=struct.pack("<q", ticks)
+    )
+    carrier = read_column(native_context(), "JSON", 1, NativeJSONBuffer(wire))[0]
+    profile = ColumnProfile(native_type="JSON", source_backend="ch")
+    profile.add(carrier)
+    mapping = resolve_profile(
+        profile, "ch", source_type="JSON", source_backend="ch", authoritative_type="String"
+    )
+    context = {
+        "driver": "native",
+        "native_json_naive_timezone": "UTC",
+        "json_paths": {("payload",): {"z": (member,), "marker": ("Int64",)}},
+    }
+    expression = native_text_expression("payload", "JSON", context=context)
+    stored = {
+        "z": StoredVariant(member, ExactTemporal(ticks, 9, "UTC")),
+        "marker": StoredVariant("Int64", 0),
+    }
+    assert OpaqueExpressionEngine(stored).run(expression) == mapping.convert(
+        dict(sorted(carrier.items()))
+    )

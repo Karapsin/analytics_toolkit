@@ -31,6 +31,7 @@ def prepare_json_dataframe(
             sorted(
                 (str(name), adapter.canonical_native_type(native))
                 for name, native in (schema or {}).items()
+                if name in df.columns
             )
         ),
     )

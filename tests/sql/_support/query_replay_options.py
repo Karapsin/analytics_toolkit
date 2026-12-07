@@ -11,7 +11,7 @@ from sqlglot import exp, parse_one
 
 from tests.conftest import DEFAULT_SQL_CONNECTIONS
 from tests.sql._support.assertions import strip_query_label
-from tests.sql._support.created_gp_relations import locked_relation
+from tests.sql._support.created_gp_relations import is_relation_catalog_query, locked_relation
 from tests.sql._support.query_native_assignment import (
     QueryNativeConnection,
     QueryNativeCursor,
@@ -150,7 +150,7 @@ def trino_replay_target(monkeypatch, write_sql_connections, tmp_path, *, rows, n
         database.opened.append(client)
         return client
 
-    monkeypatch.setattr(get_backend_adapter("trino"), "open_connection", connect)
+    monkeypatch.setitem(vars(get_backend_adapter("trino")), "open_connection", connect)
     return database
 
 
@@ -180,7 +180,7 @@ class ReplayGpConnection(QueryNativeConnection):
 class ReplayGpCursor(QueryNativeCursor):
     def execute(self, statement, params=None):
         text = statement.decode("utf-8") if isinstance(statement, bytes) else statement
-        if locked_relation(text) is not None:
+        if locked_relation(text) is not None or is_relation_catalog_query(text):
             return super().execute(statement, params)
         database = self.connection.database
         tree = parse_one(database._ddl_schema_prefix(text), read="postgres")
@@ -216,5 +216,5 @@ def gp_replay_target(monkeypatch, write_sql_connections, tmp_path):
         return client
 
     monkeypatch.setattr(extensions, "register_type", register_type)
-    monkeypatch.setattr(get_backend_adapter("gp"), "open_connection", connect)
+    monkeypatch.setitem(vars(get_backend_adapter("gp")), "open_connection", connect)
     return database

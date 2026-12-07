@@ -31,6 +31,8 @@ from .outage_context import (
     INTERNAL_IO,
     LOGICAL_STATISTICS,
     PRESERVE_SOURCE_SCOPE,
+    PUBLISHED_ROW_COUNT,
+    SERVER_SIDE_COPY,
     WRITING,
     internal_io,
 )
@@ -509,6 +511,9 @@ class OutageClient:
                     and session.policy == "healthy_shards"
                     and state.partial
                 ):
+                    if SERVER_SIDE_COPY.get():
+                        msg = "Same-alias ClickHouse SQL copies require complete coverage."
+                        raise ClickHouseClusterTopologyError(msg)  # noqa: TRY301
                     return self._relay_insert(cast("exp.Insert", statement), state)
             else:
                 partial = any(
@@ -518,7 +523,11 @@ class OutageClient:
                 )
                 settings = {
                     "skip_unavailable_shards": int(
-                        LOGICAL_STATISTICS.get() or (session.policy == "healthy_shards" and partial)
+                        not PUBLISHED_ROW_COUNT.get()
+                        and (
+                            LOGICAL_STATISTICS.get()
+                            or (session.policy == "healthy_shards" and partial)
+                        )
                     )
                 }
             if (destructive or isinstance(statement, exp.Create)) and clusters:
@@ -672,7 +681,8 @@ class OutageClient:
                     if len(frame.columns) != len(columns):
                         msg = "INSERT SELECT column counts do not match."
                         raise ClickHouseClusterTopologyError(msg)  # noqa: TRY301 - preserve relay artifacts
-                    insert_frame = frame.copy()
+                    # Renaming owns the axes only; both SDKs consume values without mutating them.
+                    insert_frame = frame.copy(deep=False)
                     insert_frame.columns = columns
                     writer.insert_df(table_sql, insert_frame, column_names=columns)
         except BaseException as exc:

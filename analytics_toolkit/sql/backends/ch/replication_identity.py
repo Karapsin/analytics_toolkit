@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 from numbers import Integral
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
 from analytics_toolkit.sql.connection.errors import ClickHouseClusterTopologyError
-from analytics_toolkit.sql.dml.transfer.runtime.retry import is_non_retryable_sql_error
-from analytics_toolkit.sql.execution.backend_options import current_backend_query_label
-from analytics_toolkit.sql.execution.labels import apply_query_label
 
 from .dialect import sql_string_literal
 from .metadata_values import metadata_text
 from .outage_hosts import host_connection
 from .outage_topology import query_rows
+from .retry import classify_error
 
 if TYPE_CHECKING:
     from .outage_topology import ClusterScope, Host
@@ -24,7 +22,21 @@ _MIN_PEERS = 2
 _REPLICA_FIELDS = 6
 _IDENTIFIED_REPLICA_FIELDS = 8
 _ROUTED_LEASE_FIELDS = 5
+_DIRECT_LEASE_FIELDS = 4
 _MAX_TCP_PORT = 65535
+_ROUTED_PROOF_UNAVAILABLE = {
+    46,
+    47,
+    48,
+    60,
+    62,
+    80,
+    291,
+    497,
+    "FEATURE_NOT_SUPPORTED",
+    "INSUFFICIENT_PRIVILEGE",
+    "FUNCTION_NOT_FOUND",
+}
 
 
 def _server_identity(server: Any, port: Any) -> tuple[str, int]:
@@ -52,7 +64,9 @@ def _known_instances(scope: ClusterScope) -> dict[tuple[str, int], int]:
     return instances
 
 
-def replica_metadata(scope: ClusterScope, database: str, relation: str) -> dict[int, Any]:
+def replica_metadata(
+    scope: ClusterScope, database: str, relation: str, *, selected: list[Host] | None = None
+) -> dict[int, Any]:
     """Associate replica metadata with the initial instance snapshot, not query ordinals."""
     inner = (
         "SELECT zookeeper_path, replica_name, is_readonly, is_session_expired, "  # noqa: S608 - metadata identifiers rendered as escaped literals.
@@ -61,14 +75,14 @@ def replica_metadata(scope: ClusterScope, database: str, relation: str) -> dict[
         f"WHERE database = {sql_string_literal(database)} "
         f"AND table = {sql_string_literal(relation)}"
     )
-    rows = query_rows(
-        scope.client,
+    statement = (
         "SELECT _shard_num, zookeeper_path, replica_name, is_readonly, is_session_expired, "  # noqa: S608 - escaped cluster name and metadata literals.
         "zookeeper_name, replica_server_uuid, replica_server_port "
-        f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, view({inner}))",
-        settings=scope.probe_settings,
-        text_columns=(1, 2, 5, 6),
+        f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, view({inner}))"
     )
+    rows = _routed_rows(scope, statement, text_columns=(1, 2, 5, 6))
+    if rows is None:
+        return _direct_replica_metadata(scope, inner, selected)
     known = _known_instances(scope)
     result: dict[int, Any] = {}
     for row in rows:
@@ -80,8 +94,63 @@ def replica_metadata(scope: ClusterScope, database: str, relation: str) -> dict[
         if position is None or position in result:
             message = "Unknown or duplicate replica server instance identity."
             raise ClickHouseClusterTopologyError(message)
-        result[position] = row
+        result[position] = (position, *row[1:])
     return result
+
+
+def _routed_rows(
+    scope: ClusterScope, statement: str, *, text_columns: tuple[int, ...]
+) -> list[Any] | None:
+    try:
+        return query_rows(
+            scope.client, statement, settings=scope.probe_settings, text_columns=text_columns
+        )
+    except ClickHouseClusterTopologyError:
+        # Malformed evidence is not a capability failure.
+        raise
+    except Exception as exc:
+        decision = classify_error(exc)
+        if decision is not None:
+            if decision[1] == "clickhouse_access" or decision[2] in _ROUTED_PROOF_UNAVAILABLE:
+                return None
+        elif isinstance(exc, PermissionError) or (
+            type(exc).__name__ == "ProgrammingError" and "denied" in str(exc).lower()
+        ):
+            return None
+        raise
+
+
+def _require_observer(scope: ClusterScope, observer: Host, server: Any, port: Any) -> None:
+    expected = _server_identity(*scope.observed_instances[observer.position])
+    if _server_identity(server, port) != expected:
+        message = "Direct Keeper probe reached an unexpected observer identity."
+        raise ClickHouseClusterTopologyError(message)
+
+
+def _direct_replica_metadata(
+    scope: ClusterScope, statement: str, selected: list[Host] | None
+) -> dict[int, Any]:
+    observers = scope.reachable if selected is None else selected
+    return {
+        observer.position: _direct_replica_row(scope, statement, observer) for observer in observers
+    }
+
+
+def _direct_replica_row(scope: ClusterScope, statement: str, observer: Host) -> Any:
+    try:
+        with host_connection(scope, observer) as connection:
+            rows = query_rows(
+                connection, statement, settings=scope.probe_settings, text_columns=(0, 1, 4, 5)
+            )
+    except ClickHouseClusterTopologyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - classify only errors from the direct probe.
+        _raise_probe_error(exc)
+    if len(rows) != 1 or len(rows[0]) != _IDENTIFIED_REPLICA_FIELDS - 1:
+        message = "Incomplete direct replica metadata."
+        raise ClickHouseClusterTopologyError(message)
+    _require_observer(scope, observer, *rows[0][-2:])
+    return (observer.position, *rows[0])
 
 
 def require_replica_layout(selected: list[Host], replica_rows: dict[int, Any], table: str) -> None:
@@ -131,7 +200,11 @@ def _lease(rows: list[Any], expected_server: str) -> tuple[str, int]:
     return server, session
 
 
-def _raise_probe_error(exc: Exception) -> None:
+def _raise_probe_error(exc: Exception) -> NoReturn:
+    from analytics_toolkit.sql.dml.transfer.runtime.retry import (  # noqa: PLC0415 - backend initialization cycle.
+        is_non_retryable_sql_error,
+    )
+
     permission_failure = isinstance(exc, PermissionError) or "denied" in str(exc).lower()
     if not permission_failure and not is_non_retryable_sql_error(exc):
         # A transport failure remains eligible for the operation's ordinary
@@ -171,19 +244,13 @@ def _certify_direct(
                 with host_connection(scope, observer) as connection:
                     for member in peers:
                         replica = replica_rows[member.position]
-                        path = f"{str(replica[1]).rstrip('/')}/replicas/{replica[2]}"
-                        query = (
-                            "SELECT value, ephemeralOwner FROM system.zookeeper "  # noqa: S608 - metadata paths rendered as escaped literals.
-                            f"WHERE path = {sql_string_literal(path)} AND name = 'is_active' "
-                            f"AND zookeeperName = {sql_string_literal(keeper)}"
-                        )
-                        result = connection.query(
-                            apply_query_label(query, current_backend_query_label()),
+                        rows = query_rows(
+                            connection,
+                            _keeper_lease_query(replica, keeper),
                             settings=scope.probe_settings,
+                            text_columns=(0, 2),
                         )
-                        observed[member.position] = _lease(
-                            list(result.result_rows), scope.observed_instances[member.position][0]
-                        )
+                        observed[member.position] = _direct_lease(scope, observer, member, rows)
             except ClickHouseClusterTopologyError:
                 raise
             except Exception as exc:  # noqa: BLE001 - classify backend errors while retaining transient replay.
@@ -192,6 +259,17 @@ def _certify_direct(
                 message = "Selected replicas do not share the same live Keeper replication leases."
                 raise ClickHouseClusterTopologyError(message)
             reference = observed
+
+
+def _direct_lease(
+    scope: ClusterScope, observer: Host, member: Host, rows: list[Any]
+) -> tuple[str, int]:
+    if len(rows) != 1 or len(rows[0]) != _DIRECT_LEASE_FIELDS:
+        message = "Incomplete Keeper replication lease metadata."
+        raise ClickHouseClusterTopologyError(message)
+    server, port, value, owner = rows[0]
+    _require_observer(scope, observer, server, port)
+    return _lease([(value, owner)], scope.observed_instances[member.position][0])
 
 
 def _keeper_lease_query(replica: Any, keeper: str) -> str:
@@ -218,18 +296,9 @@ def _routed_leases(
         "SELECT _shard_num, observer_uuid, observer_port, value, ephemeralOwner "  # noqa: S608 - escaped cluster name and metadata literals.
         f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, view({inner}))"
     )
-    try:
-        rows = query_rows(
-            scope.client, statement, settings=scope.probe_settings, text_columns=(1, 3)
-        )
-    except Exception as exc:
-        if (
-            isinstance(exc, PermissionError)
-            or "denied" in str(exc).lower()
-            or is_non_retryable_sql_error(exc, backend="ch")
-        ):
-            return None
-        raise
+    rows = _routed_rows(scope, statement, text_columns=(1, 3))
+    if rows is None:
+        return None
     known = _known_instances(scope)
     if not observers <= known.keys():
         message = "Unknown expected Keeper observer identity."

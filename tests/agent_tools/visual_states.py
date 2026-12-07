@@ -139,7 +139,7 @@ def test_tab_database_ruler_evidence_observes_separate_widget_and_compositor_row
         monkeypatch.setattr(app, "_finish_visual_database_scene", observe_initialized)
         async with app.run_test(size=(208, 47)) as pilot:
             await asyncio.wait_for(initialized.wait(), timeout=5)
-            await pilot.pause()
+            await wait_for_scene(app, pilot)
             original = _ruler_state(app)
             scenes._write_evidence(app, "tab-database-change", evidence_path, manifest)
             geometry = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -187,7 +187,7 @@ def test_tab_database_scene_waits_for_controlled_workspace_mount(
             finally:
                 gate.release.set()
             await asyncio.wait_for(gate.initialized.wait(), timeout=5)
-            await pilot.pause()
+            await wait_for_scene(app, pilot)
             gate.owner.assert_called_once_with()
             command_focus.assert_called_once_with()
             assert gate.completed == ["2"]

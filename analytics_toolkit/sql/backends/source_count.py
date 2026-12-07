@@ -4,6 +4,8 @@ from typing import Any
 
 from analytics_toolkit.sql.execution.cursor_cleanup import cursor_scope
 
+from .native_copy_counts import native_proof_counts_active, require_native_count_row
+
 
 def build_source_count_sql(
     self: Any,
@@ -28,6 +30,8 @@ def count_source_rows(
     with cursor_scope(connection) as cursor:
         cursor.execute(self.build_source_count_sql(source_sql, query_label=query_label))
         row = fetch_first_row(cursor)
+        if native_proof_counts_active():
+            return require_native_count_row(row)
         return int(row[0]) if row else 0
 
 

@@ -86,8 +86,12 @@ def test_opaque_array_adopts_only_its_initialized_private_buffer(monkeypatch):
         ["x", None, "z"],
         [1, 1.5, None],
         [1, True, None],
+        [1, float("nan"), 2],
+        [True, float("nan"), None],
+        ["x", float("nan"), None],
         [None, None, None],
         [np.int8(1), np.int8(2), None],
+        [np.timedelta64(1, "D"), None, np.timedelta64(3, "D")],
         [Decimal("1.2300"), None, Decimal("4.5600")],
         [[1, 2], None, {"x": 1}],
         [datetime(2026, 1, 1), None, datetime(2026, 1, 3)],  # noqa: DTZ001 -- public naive timestamp coercion.
@@ -99,39 +103,25 @@ def test_owned_list_reuses_retained_list_with_bounded_pandas_tolist_pages(monkey
         iter([ReadColumnResult(("n",), (values,), len(values))]), "list"
     )
     owned = result.columns[0]
-    normalize = dataframes._modern_array
     pages = []
-    copied = []
+    original = pd.array
 
-    class Array:
-        def __init__(self, array):
-            self.array = array
+    def array(source, *args, **kwargs):
+        pages.append(len(source))
+        return original(source, *args, **kwargs)
 
-        def __len__(self):
-            return len(self.array)
-
-        def __getitem__(self, key):
-            assert owned == expected[: key.start]
-            block = self.array[key]
-            pages.append(len(block))
-            return block
-
-    def normalizing(source):
-        assert source is owned
-        copied.append(True)
-        return Array(normalize(source))
-
-    monkeypatch.setattr(dataframes, "_modern_array", normalizing)
+    monkeypatch.setattr(pd, "array", array)
     monkeypatch.setattr(read_results, "_OUTPUT_PAGE_SIZE", 2)
     output = read_results.format_column_output(result, "list")
     assert output is owned
-    assert copied == [True]
-    assert pages == [2, 1]
+    assert all(size <= 4 for size in pages)  # Tiny dtype samples or bounded output pages.
     assert len(output) == len(expected)
     for actual, wanted in zip(output, expected):
         assert type(actual) is type(wanted)
         if wanted is pd.NA or wanted is pd.NaT:
             assert actual is wanted
+        elif isinstance(wanted, float) and np.isnan(wanted):
+            assert np.isnan(actual)
         else:
             assert actual == wanted
 

@@ -13,10 +13,11 @@ from .native_copy_context import (
 from .native_copy_families import copy_value
 from .native_copy_replay import native_copy_json_replay
 from .native_copy_source import native_copy_source
+from .native_copy_temporal import timestamp_copy
+from .native_copy_types import copy_sql
 from .native_nested_copy import native_nested_copy
 from .native_text_dispatch import native_text_copy_expression
 from .native_tuple_fields import tuple_mapping_source
-from .type_resolution import is_timestamp_type, parse_native_type, timestamp_scale
 
 
 def native_copy_expression(  # noqa: PLR0913 -- explicit SQL leaves bind recursive native policies.
@@ -50,6 +51,7 @@ def native_copy_expression(  # noqa: PLR0913 -- explicit SQL leaves bind recursi
         prove=lambda _value, _source, _target: "TRUE",
         bind=children.bind,
         mapping_source=adapter.backend == "ch" and tuple_mapping_source(context),
+        context=context,
     )
     if nested is not None:
         return nested[0]
@@ -66,56 +68,6 @@ def native_copy_expression(  # noqa: PLR0913 -- explicit SQL leaves bind recursi
     if carrier is not None:
         value = f"if(isNull({original}), NULL, {value if value is not None else source})"
     if value is not None:
-        return value
-    if not (
-        is_timestamp_type(source_type)
-        and is_timestamp_type(target_type)
-        and parse_native_type(source_type).base.name == parse_native_type(target_type).base.name
-    ):
-        return source
-    scale = timestamp_scale(target_type)
-    if scale >= timestamp_scale(source_type):
-        return source
-    return _TRUNCATORS[adapter.backend](source, source_type, target_type, scale)
-
-
-def _gp(source: str, source_type: str, _target_type: str, scale: int) -> str:
-    pattern = f"([.][0-9]{{{scale}}})[0-9]+" if scale else "[.][0-9]+"
-    replacement = "E'\\\\1'" if scale else "''"
-    return (
-        f"CAST(regexp_replace(CAST({source} AS VARCHAR), '{pattern}', {replacement}) "
-        f"AS {source_type})"
-    )
-
-
-def _trino(source: str, source_type: str, _target_type: str, scale: int) -> str:
-    pattern = f"([.][0-9]{{{scale}}})[0-9]+" if scale else "[.][0-9]+"
-    replacement = "'$1'" if scale else "''"
-    aware = parse_native_type(source_type).base.name == "timestamp with time zone"
-    clock = f"at_timezone({source}, 'UTC')" if aware else source
-    truncated = (
-        f"CAST(regexp_replace(CAST({clock} AS VARCHAR), '{pattern}', {replacement}) "
-        f"AS {source_type})"
-    )
-    # Trino VARCHAR includes the zone name without its offset. UTC avoids an
-    # ambiguous local fold; restoring the zone retains the value's zone key.
-    return f"at_timezone({truncated}, timezone({source}))" if aware else truncated
-
-
-def _ch(source: str, source_type: str, _target_type: str, scale: int) -> str:
-    # CH rescaling uses signed C++ division (towards zero), whereas the public
-    # temporal policy floors negative ticks. UTC calendar truncation also avoids
-    # reparsing an ambiguous local clock value on a daylight-saving fold.
-    pattern = f"([.][0-9]{{{scale}}})[0-9]+" if scale else "[.][0-9]+"
-    replacement = "'\\\\1'" if scale else "''"
-    base = parse_native_type(source_type).base
-    utc_type = source_type.replace(
-        base.original, f"DateTime64({timestamp_scale(source_type)}, 'UTC')"
-    )
-    return (
-        f"CAST(replaceRegexpAll(toString({source}, 'UTC'), '{pattern}', {replacement}) "
-        f"AS {utc_type})"
-    )
-
-
-_TRUNCATORS = {"gp": _gp, "trino": _trino, "ch": _ch}
+        return copy_sql(adapter.backend, value)
+    temporal = timestamp_copy(adapter, source, source_type, target_type)
+    return copy_sql(adapter.backend, source if temporal is None else temporal)

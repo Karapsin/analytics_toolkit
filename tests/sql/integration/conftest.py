@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import analytics_toolkit.general as general_module
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.backends.ch import config as ch_config
 from tests._support.paths import REPO_ROOT
 from tests.sql.integration._support.faults import FaultController
 from tests.sql.integration._support.identity import safe_identifier
@@ -19,8 +21,30 @@ from tests.sql.integration._support.resources import ResourceRegistry
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from analytics_toolkit.sql.connection.config import ChConfig
+
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+CLICKHOUSE_PORTS = {
+    ("clickhouse", "http"): ("SQL_INTEGRATION_CLICKHOUSE_PORT", 18123),
+    ("clickhouse", "native"): ("SQL_INTEGRATION_CLICKHOUSE_NATIVE_PORT", 19000),
+    ("clickhouse-replica", "http"): ("SQL_INTEGRATION_CLICKHOUSE_REPLICA_PORT", 18124),
+    ("clickhouse-replica", "native"): ("SQL_INTEGRATION_CLICKHOUSE_REPLICA_NATIVE_PORT", 19002),
+}
+
+
+def _clickhouse_port(service: str, driver: str) -> int:
+    variable, default = CLICKHOUSE_PORTS[service, driver]
+    return int(os.environ.get(variable, str(default)))
+
+
+def _clickhouse_loopback(config: ChConfig) -> ChConfig:
+    if config.host in LOOPBACK_HOSTS:
+        return config
+    if config.secure or (config.host, config.driver) not in CLICKHOUSE_PORTS:
+        message = f"ClickHouse endpoint is outside the disposable stack: {config.host!r}"
+        raise RuntimeError(message)
+    return replace(config, host="127.0.0.1", port=_clickhouse_port(config.host, config.driver))
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -104,7 +128,7 @@ def _integration_connections() -> dict[str, dict[str, object]]:
         "type": "ch",
         "driver": "http",
         "host": "127.0.0.1",
-        "port": int(os.environ.get("SQL_INTEGRATION_CLICKHOUSE_PORT", "18123")),
+        "port": _clickhouse_port("clickhouse", "http"),
         "user": "integration",
         "password": "integration",
         "database": "integration",
@@ -135,7 +159,7 @@ def _integration_connections() -> dict[str, dict[str, object]]:
     clickhouse_native = {
         **clickhouse_http,
         "driver": "native",
-        "port": int(os.environ.get("SQL_INTEGRATION_CLICKHOUSE_NATIVE_PORT", "19000")),
+        "port": _clickhouse_port("clickhouse", "native"),
         "compression": False,
     }
     selected_clickhouse = clickhouse_native if clickhouse_driver == "native" else clickhouse_http
@@ -154,8 +178,7 @@ def _integration_connections() -> dict[str, dict[str, object]]:
             "s3_transfer_staging_schema": "hive.default",
             "s3_transfer_staging_location": "s3a://warehouse/staging",
             "upsert_partition_drop_sql_template": (
-                "DELETE FROM {table} WHERE {partition_column} = "
-                "CAST(from_iso8601_timestamp({partition_value}) AS TIMESTAMP)"
+                "DELETE FROM {table} WHERE {partition_column} = {partition_value}"
             ),
         },
         "ch": {**selected_clickhouse},
@@ -401,6 +424,12 @@ def default_sql_connections(
         pytest.skip("integration tests require the repository integration workflow")
     monkeypatch.chdir(tmp_path)
     _activate_integration_connections(write_sql_connections)
+    open_clickhouse = ch_config.open_connection
+
+    def open_loopback_clickhouse(config: ChConfig, **kwargs):
+        return open_clickhouse(_clickhouse_loopback(config), **kwargs)
+
+    monkeypatch.setattr(ch_config, "open_connection", open_loopback_clickhouse)
     try:
         yield
     finally:

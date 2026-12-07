@@ -8,7 +8,7 @@ from tests._support.paths import REPO_ROOT
 
 
 @pytest.mark.parametrize("python_version", ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"])
-def test_clickhouse_driver_range_preserves_legacy_python_and_fixed_modern_accelerator(
+def test_clickhouse_driver_range_selects_verified_sdk_floors(
     python_version: str,
 ) -> None:
     project = load_project(REPO_ROOT / "pyproject.toml")
@@ -26,6 +26,8 @@ def test_clickhouse_driver_range_preserves_legacy_python_and_fixed_modern_accele
     specifier = selected[0].specifier
     modern = tuple(int(part) for part in python_version.split(".")) >= (3, 13)
     assert specifier.contains("1.4.0") is modern
-    assert specifier.contains("0.5.14") is not modern
+    assert specifier.contains("0.14.1") is not modern
+    assert specifier.contains("0.14.0") is False
+    assert specifier.contains("0.5.14") is False
     assert specifier.contains("1.3.0") is False
     assert specifier.contains("2.0.0") is False

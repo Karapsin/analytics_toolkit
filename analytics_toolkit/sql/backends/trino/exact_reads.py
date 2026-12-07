@@ -370,6 +370,11 @@ class _ExactCursor:
     def fetchmany(self, *args: Any, **kwargs: Any) -> list[list[Any]]:
         return self._map(self._cursor.fetchmany(*args, **kwargs))
 
+    def discard_result(self) -> None:
+        """Drain the native protocol without invoking returned-value decoders."""
+        while self._cursor.fetchmany(1000):
+            pass
+
     def fetchall(self) -> list[list[Any]]:
         return self._map(self._cursor.fetchall())
 

@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
+import csv
+import json
 import math
+import os
 import sys
 import tempfile
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
+from numpy import datetime64, timedelta64
+from pandas.api.types import is_bool, is_float, is_integer, is_scalar
 
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.core.exact_values import is_native_float_nan
 from analytics_toolkit.sql.execution.cancellation import raise_if_cancelled
 from analytics_toolkit.sql.execution.query_timing import run_timed_query
 from analytics_toolkit.sql.execution.retry_cleanup import cleanup_preserving_error
 
-from .dataframes import dataframe_from_column_result
-from .read_results import read_batches_scope
+from .read_results import read_batches_scope, validate_read_batch
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -32,11 +38,17 @@ if TYPE_CHECKING:
 
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_COLUMNS = 16_384
+_MAX_FLOAT_AS_INTEGER = int(sys.float_info.max)
+_BEYOND_UINT64 = 2**64
 
 
 @dataclass(frozen=True)
 class ExportedRows:
     count: int
+
+
+class _ExcelWorksheetLimitError(ValueError):
+    analytics_toolkit_sql_retry_safe = False
 
 
 def validate_export_path(value: str, *, excel: bool) -> None:
@@ -83,7 +95,7 @@ def _export_attempt(options: ReadSqlOptions, connection: Any) -> ExportedRows:
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            prefix=f".{target.name}.", suffix=target.suffix, dir=target.parent, delete=False
+            prefix=".atk-export-", dir=target.parent, delete=False
         ) as temporary:
             temp_path = Path(temporary.name)
         batches = get_backend_adapter(options.backend).iter_read_columns(connection, options.sql)
@@ -99,7 +111,11 @@ def _export_attempt(options: ReadSqlOptions, connection: Any) -> ExportedRows:
         return ExportedRows(count)
     finally:
         if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+            cleanup_preserving_error(
+                lambda: temp_path.unlink(missing_ok=True),
+                error=sys.exc_info()[1],
+                phase="remove_export_temporary_file",
+            )
 
 
 def _csv(batches: Iterator[ReadColumnResult], path: Path, target: Path) -> int:
@@ -126,21 +142,164 @@ def _csv(batches: Iterator[ReadColumnResult], path: Path, target: Path) -> int:
         return _csv_batches(batches, handles.handle)
 
 
+@dataclass
+class _CsvColumn:
+    """Summarize whole-column formatting without retaining any row values."""
+
+    kinds: set[str] = field(default_factory=set)
+    timestamp_digits: int = -1
+    nullable: bool = False
+    nan: bool = False
+    integer_min: int = 0
+    integer_max: int = 0
+    floatable_integer: bool = True
+    numeric_kind: str | None = None
+
+    def collect(self, value: Any) -> str | list[str]:
+        if is_scalar(value) and pd.isna(value):
+            if isinstance(value, Decimal) or is_native_float_nan(value):
+                self.kinds.add("object")
+            elif is_float(value):
+                self.nan = True
+            else:
+                self.nullable = True
+            return ""
+        if isinstance(value, datetime64) or (isinstance(value, datetime) and value.tzinfo is None):
+            return self._collect_timestamp(value)
+        if is_bool(value):
+            self.kinds.add("bool")
+        elif is_integer(value) and not isinstance(value, timedelta64):
+            self.kinds.add("integer")
+            integer = int(value)
+            self.integer_min = min(self.integer_min, max(integer, -_BEYOND_UINT64))
+            self.integer_max = max(self.integer_max, min(integer, _BEYOND_UINT64))
+            self.floatable_integer &= abs(integer) <= _MAX_FLOAT_AS_INTEGER
+        elif is_float(value):
+            self.kinds.add("float")
+            raw = str(value)
+            widened = str(float(value))
+            return raw if raw == widened else [raw, widened]
+        elif isinstance(value, (timedelta, timedelta64)):
+            self.kinds.add("timedelta")
+            raw = str(value)
+            try:
+                formatted = str(pd.Timedelta(value))
+            except (OverflowError, ValueError):
+                self.kinds.add("object")
+                return raw
+            return raw if raw == formatted else [raw, formatted]
+        else:
+            self.kinds.add("object")
+        return str(value)
+
+    def _collect_timestamp(self, value: Any) -> str | list[str]:
+        raw = str(value)
+        try:
+            timestamp = pd.Timestamp(value)
+            # pandas' default CSV timestamp inference relies on ns bounds.
+            _nanoseconds = timestamp.value
+        except (OverflowError, ValueError):
+            self.kinds.add("object")
+            return raw
+        self.kinds.add("timestamp")
+        fraction = timestamp.microsecond * 1000 + timestamp.nanosecond
+        if fraction:
+            digits = 9 if fraction % 1000 else 6 if fraction % 1000000 else 3
+        else:
+            digits = 0 if (timestamp.hour or timestamp.minute or timestamp.second) else -1
+        self.timestamp_digits = max(self.timestamp_digits, digits)
+        formatted = str(timestamp)
+        return raw if raw == formatted else [raw, formatted]
+
+    def finalize(self) -> None:
+        if self.kinds == {"float"} or (
+            self.kinds == {"integer", "float"} and self.floatable_integer
+        ):
+            self.numeric_kind = "f"
+        elif "bool" in self.kinds and self.kinds <= {"bool", "integer", "float"}:
+            if len(self.kinds) == 1:
+                return
+            # Pandas' mixed bool/numeric inference is version dependent. Use
+            # fixed-size representatives of the observed types and bounds.
+            sample: list[Any] = [True]
+            if "integer" in self.kinds:
+                sample.extend([self.integer_min, self.integer_max])
+            if "float" in self.kinds:
+                sample.append(0.5)
+            if self.nan:
+                sample.append(float("nan"))
+            if self.nullable:
+                sample.append(None)
+            self.numeric_kind = pd.array(sample).dtype.kind
+
+    def render(self, cell: str | list[str]) -> str:
+        raw = cell if isinstance(cell, str) else cell[0]
+        if not raw:
+            return raw
+        if self.kinds == {"timestamp"}:
+            return self._render_timestamp(raw if isinstance(cell, str) else cell[1])
+        if self.numeric_kind == "f":
+            return (
+                str(float({"True": "1", "False": "0"}.get(raw, raw)))
+                if isinstance(cell, str)
+                else cell[1]
+            )
+        if self.numeric_kind in {"i", "u"}:
+            return {"True": "1", "False": "0"}.get(raw, raw)
+        if self.kinds == {"timedelta"} and isinstance(cell, list):
+            return cell[1]
+        return raw
+
+    def _render_timestamp(self, value: str) -> str:
+        if self.timestamp_digits < 0:
+            return value[:10]
+        seconds, _dot, fraction = value.partition(".")
+        if self.timestamp_digits:
+            fraction = fraction.ljust(9, "0")[: self.timestamp_digits]
+            return f"{seconds}.{fraction}"
+        return seconds
+
+
 def _csv_batches(batches: Iterator[ReadColumnResult], handle: Any) -> int:
+    # Future pages determine timestamp precision and numeric representation.
+    # Spool formatted strings, not driver objects, then write one row at a time.
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", newline="") as spool:
+        count, names, columns = _collect_csv_spool(batches, spool)
+        if names is not None:
+            for column in columns:
+                column.finalize()
+            writer = csv.writer(handle, lineterminator=os.linesep)
+            writer.writerow(names)
+            spool.seek(0)
+            for line in spool:
+                raise_if_cancelled()
+                writer.writerow(
+                    column.render(cell) for column, cell in zip(columns, json.loads(line))
+                )
+        return count
+
+
+def _collect_csv_spool(
+    batches: Iterator[ReadColumnResult], spool: Any
+) -> tuple[int, tuple[str, ...] | None, list[_CsvColumn]]:
     count = 0
-    header = True
     names: tuple[str, ...] | None = None
+    columns: list[_CsvColumn] = []
     for batch in batches:
         raise_if_cancelled()
+        validate_read_batch(batch)
         if names is None:
             names = batch.column_names
+            columns = [_CsvColumn() for _ in names]
         elif names != batch.column_names:
             message = "Column metadata changed while exporting SQL results."
             raise ValueError(message)
-        dataframe_from_column_result(batch).to_csv(handle, index=False, header=header)
-        header = False
+        rows = zip(*batch.columns) if columns else (() for _ in range(batch.row_count))
+        for row in rows:
+            spool.write(json.dumps([column.collect(value) for column, value in zip(columns, row)]))
+            spool.write("\n")
         count += batch.row_count
-    return count
+    return count, names, columns
 
 
 def _tar_csv(batches: Iterator[ReadColumnResult], path: Path, target: Path) -> int:
@@ -186,18 +345,19 @@ def _excel(batches: Iterator[ReadColumnResult], path: Path) -> int:
     try:
         for batch in batches:
             raise_if_cancelled()
+            validate_read_batch(batch)
             if names is None:
                 names = batch.column_names
                 if len(names) > EXCEL_MAX_COLUMNS:
                     message = "Excel export exceeds the worksheet column limit."
-                    raise ValueError(message)
+                    raise _ExcelWorksheetLimitError(message)
                 sheet.append(list(names))
             elif names != batch.column_names:
                 message = "Column metadata changed while exporting SQL results."
                 raise ValueError(message)
             if count + batch.row_count >= EXCEL_MAX_ROWS:
                 message = "Excel export exceeds the worksheet row limit (including header)."
-                raise ValueError(message)
+                raise _ExcelWorksheetLimitError(message)
             for row in zip(*batch.columns):
                 sheet.append(_excel_row(sheet, row, WriteOnlyCell))
             count += batch.row_count
@@ -230,8 +390,6 @@ def _excel_row(sheet: Any, row: tuple[Any, ...], cell_type: Any) -> list[Any]:
 
 
 def _excel_value(value: Any) -> Any:
-    from pandas.api.types import is_bool, is_float, is_integer, is_scalar  # noqa: PLC0415
-
     if is_scalar(value) and pd.isna(value):
         return ""
     if is_float(value):

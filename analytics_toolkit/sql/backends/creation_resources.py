@@ -40,12 +40,29 @@ def supports_created_resource_identity(adapter: Any) -> bool:
     return adapter.backend in {"gp", "ch"}
 
 
+def supports_stage_resource_identity(adapter: Any) -> bool:
+    return adapter.backend in {"gp", "ch", "trino"}
+
+
 def prepare_coordinator_mirror(adapter: Any, connection: Any, sql: str) -> tuple[str, bool]:
     if adapter.backend != "ch":
         return sql, False
     from .ch.created_resources import prepare_coordinator_mirror as prepare_mirror  # noqa: PLC0415
 
     return prepare_mirror(connection, sql)
+
+
+def cluster_creation_covers_coordinator(ownership: CreationOwnership | None, name: str) -> bool:
+    if ownership is None:
+        return False
+    from .ch.created_resources import (  # noqa: PLC0415 -- ClickHouse coordinator mirrors.
+        cluster_creation_covers_coordinator as covers_coordinator,
+    )
+
+    return any(
+        resource.name == name and covers_coordinator(resource)
+        for resource in ownership.scoped_resources
+    )
 
 
 def require_created_resource(adapter: Any, connection: Any, resource: CreatedTableResource) -> None:
@@ -59,13 +76,22 @@ def require_created_resource(adapter: Any, connection: Any, resource: CreatedTab
         from .ch.created_resources import (  # noqa: PLC0415 -- registry-safe backend dispatch.
             require_created_resource as require_native,
         )
+    elif resource.backend == "trino":
+        from .trino.created_resources import (  # noqa: PLC0415 -- selected backend generation proof.
+            require_created_resource as require_native,
+        )
     else:
         raise CreatedResourceChangedError(resource_retention_message(resource))
     require_native(connection, resource)
 
 
 def execute_scoped_create(
-    adapter: Any, connection: Any, sql: str, resource: CreatedTableResource
+    adapter: Any,
+    connection: Any,
+    sql: str,
+    resource: CreatedTableResource,
+    *,
+    capture_replace: bool = False,
 ) -> None:
     if adapter.backend == "gp":
         from .gp.creation_identity import execute_created_table  # noqa: PLC0415
@@ -74,11 +100,17 @@ def execute_scoped_create(
         return
     if adapter.backend == "ch":
         from .ch.created_resources import (  # noqa: PLC0415
+            SubmittedGeneration,
             capture_created_resource,
             prepare_created_table,
         )
 
-        sql, resource = prepare_created_table(connection, sql, resource)
+        sql, resource = prepare_created_table(
+            connection, sql, resource, capture_replace=capture_replace
+        )
+        if capture_replace and not isinstance(resource.certificate, SubmittedGeneration):
+            message = "Native replacement requires a verified ClickHouse CREATE UUID."
+            raise CreatedResourceChangedError(message)
         before = scoped_creation_count()
         skipped_before = skipped_creation_count()
         with submitted_creation_resource(resource):
@@ -86,5 +118,14 @@ def execute_scoped_create(
         if scoped_creation_count() == before and skipped_creation_count() == skipped_before:
             record_created_table(capture_created_resource(connection, resource))
         return
+    if adapter.backend == "trino":
+        from .trino.created_resources import (  # noqa: PLC0415 -- only private stages are marked.
+            execute_created_stage,
+            stage_creation_active,
+        )
+
+        if stage_creation_active():
+            record_created_table(execute_created_stage(adapter, connection, sql, resource))
+            return
     adapter.execute_command(connection, sql)
     record_created_table(resource)

@@ -20,6 +20,8 @@ PayloadKey = Tuple[str, Tuple[Tuple[str, str], ...]]
 class _PreparedFrame:
     frame: ReferenceType[Any]
     payloads: set[PayloadKey] = field(default_factory=set)
+    owned: bool = False
+    conversions: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = field(default_factory=dict)
 
 
 _frames: ContextVar[dict[int, _PreparedFrame] | None] = ContextVar(
@@ -59,7 +61,39 @@ def _record(frame: pd.DataFrame) -> _PreparedFrame | None:
 def payload_is_prepared(frame: pd.DataFrame, key: PayloadKey) -> bool:
     frames = _frames.get()
     record = frames.get(id(frame)) if frames is not None else None
-    return bool(record is not None and record.frame() is frame and key in record.payloads)
+    return bool(
+        record is not None
+        and record.frame() is frame
+        and any(
+            existing == key
+            or (key[1] and existing[0] == key[0] and set(key[1]).issubset(existing[1]))
+            for existing in record.payloads
+        )
+    )
+
+
+def remember_owned_frame(frame: pd.DataFrame) -> None:
+    record = _record(frame)
+    if record is not None:
+        record.owned = True
+
+
+def frame_is_owned(frame: pd.DataFrame) -> bool:
+    record = _record(frame)
+    return record is not None and record.owned
+
+
+def converted_column(frame: pd.DataFrame, key: tuple[Any, ...]) -> Any:
+    record = _record(frame)
+    return record.conversions.get(key) if record is not None and record.owned else None
+
+
+def remember_converted_column(
+    frame: pd.DataFrame, key: tuple[Any, ...], values: Any, metadata: dict[str, Any]
+) -> None:
+    record = _record(frame)
+    if record is not None and record.owned:
+        record.conversions[key] = (values, metadata)
 
 
 def remember_prepared_payload(frame: pd.DataFrame, key: PayloadKey) -> None:
@@ -68,10 +102,24 @@ def remember_prepared_payload(frame: pd.DataFrame, key: PayloadKey) -> None:
         record.payloads.add(key)
 
 
-def inherit_prepared_payload(source: pd.DataFrame, target: pd.DataFrame) -> None:
-    """Only exact private snapshot producers may transfer preparation proof."""
+def inherit_prepared_payload(
+    source: pd.DataFrame, target: pd.DataFrame, *, projection: bool = False
+) -> None:
+    """Transfer proof only for exact private snapshots or read-only projections."""
     frames = _frames.get()
     record = frames.get(id(source)) if frames is not None else None
     if record is not None and record.frame() is source:
+        names = {str(name) for name in target.columns}
         for key in record.payloads:
-            remember_prepared_payload(target, key)
+            remember_prepared_payload(
+                target, (key[0], tuple(item for item in key[1] if item[0] in names))
+            )
+        target_record = _record(target)
+        if target_record is not None:
+            target_record.owned |= record.owned
+            if projection:
+                target_record.conversions = record.conversions
+            else:
+                target_record.conversions.update(
+                    (key, value) for key, value in record.conversions.items() if key[0] in names
+                )

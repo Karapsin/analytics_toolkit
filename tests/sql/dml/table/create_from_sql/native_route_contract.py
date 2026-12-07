@@ -19,7 +19,7 @@ def test_metadata_fit_json_route_follows_old_overlap_not_request_default(
 ):
     context = {"driver": "http", "registered_formats": {"int64": "string"}}
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend="ch", input_resolution={}),
+        options=SimpleNamespace(to_db_backend="ch", to_db_key="ch", input_resolution={}),
         schema={"payload": "JSON"},
         state=SimpleNamespace(),
         frozen=False,
@@ -85,7 +85,7 @@ def test_metadata_fit_json_route_follows_old_overlap_not_request_default(
 
 def test_new_script_checkpoint_does_not_turn_raw_lane_into_decoded_replay(monkeypatch):
     prepared = SimpleNamespace(
-        options=SimpleNamespace(to_db_backend="ch", input_resolution={}),
+        options=SimpleNamespace(to_db_backend="ch", to_db_key="ch", input_resolution={}),
         schema={"payload": "JSON"},
         state=SimpleNamespace(),
         frozen=False,

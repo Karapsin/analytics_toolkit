@@ -32,6 +32,10 @@ class NestedOpaqueEngine(OpaqueExpressionEngine):
     def evaluate(self, node, environment):
         if isinstance(node, exp.Cast):
             target = parse_native_type(node.to.sql(dialect="clickhouse")).base
+            if target.name == "dynamic":
+                # The shared oracle models the JSON leaf's Dynamic carrier.
+                # This helper only strips the final converted container cast.
+                return super().evaluate(node, environment)
             assert target.name in {"array", "map", "tuple"}
             assert all(
                 parse_native_type(native).base.name == "string"
@@ -48,6 +52,17 @@ class NestedOpaqueEngine(OpaqueExpressionEngine):
 
 def _adapter():
     return SimpleNamespace(backend="ch", quote_identifier=lambda name: f'"{name}"')
+
+
+def test_nested_oracle_preserves_dynamic_leaf_carriers():
+    stored = StoredVariant("Int64", 7)
+    assert NestedOpaqueEngine(stored).run("CAST(payload AS Dynamic)") is stored
+
+
+@pytest.mark.parametrize("target", ["Array(Int64)", "Map(String, Int64)", "Tuple(Int64)"])
+def test_nested_oracle_still_rejects_nontext_container_targets(target):
+    with pytest.raises(AssertionError):
+        NestedOpaqueEngine(None).run(f"CAST(payload AS {target})")
 
 
 def _old_conversion(source, wire, *, target="Array(String)", formats=None):

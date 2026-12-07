@@ -10,10 +10,14 @@ from analytics_toolkit.sql.backends.ch.native_json_metadata import require_stabl
 from analytics_toolkit.sql.backends.type_resolution import resolve_profile
 from analytics_toolkit.sql.backends.value_profiles import ColumnProfile
 from clickhouse_connect.datatypes.base import ch_read_formats
-from clickhouse_connect.datatypes.dynamic import decode_shared_data_value
 from clickhouse_connect.datatypes.registry import get_from_name
 
-from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
+from tests.sql.backends.ch._support.exact_transport import (
+    http_dynamic_module,
+    http_query_context,
+    http_source,
+    http_type_or_unsupported,
+)
 from tests.sql.backends.ch.native_text_opaque import _native_json_wire
 
 
@@ -27,6 +31,9 @@ from tests.sql.backends.ch.native_text_opaque import _native_json_wire
 def test_json_promoted_and_shared_numeric_leaves_apply_identical_global_formats(  # noqa: PLR0913 -- independent wire fixture parameters.
     native, mode, payload, tag, expected, monkeypatch
 ):
+    if http_dynamic_module() is None:
+        assert http_type_or_unsupported("Dynamic", "Dynamic") is None
+        return
     datatype = get_from_name(native)
     monkeypatch.setitem(ch_read_formats, type(datatype), mode)
     outputs = []
@@ -56,8 +63,14 @@ def test_json_promoted_and_shared_numeric_leaves_apply_identical_global_formats(
 
 
 def test_json_shared_uint64_decoder_obeys_registered_signed_format(monkeypatch):
+    dynamic = http_dynamic_module()
+    if dynamic is None:
+        assert http_type_or_unsupported("Dynamic", "Dynamic") is None
+        return
     monkeypatch.setitem(ch_read_formats, type(get_from_name("UInt64")), "signed")
-    carrier = decode_shared_data_value(b"\x04" + struct.pack("<Q", 2**64 - 1), http_query_context())
+    carrier = dynamic.decode_shared_data_value(
+        b"\x04" + struct.pack("<Q", 2**64 - 1), http_query_context()
+    )
     assert carrier == -1
     profile = ColumnProfile(native_type="JSON", source_backend="ch")
     profile.add({"number": carrier})

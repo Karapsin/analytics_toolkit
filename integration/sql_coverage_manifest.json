@@ -4883,7 +4883,8 @@
               "state": "true",
               "status": "covered",
               "tests": [
-                "tests/sql/architecture/misc_contracts.py::test_public_mutating_sql_helpers_accept_dry_run_plan_options"
+                "tests/sql/dml/io/read/streaming.py::test_export_only_streams_multiple_pages_and_returns_metadata_count",
+                "tests/sql/dml/io/read/outputs.py::test_read_dict_uses_direct_dbapi_columns_and_preserves_metadata"
               ]
             }
           ]
@@ -5005,6 +5006,8 @@
               "status": "covered",
               "tests": [
                 "tests/sql/dml/io/read/streaming.py::test_export_only_streams_multiple_pages_and_returns_metadata_count",
+                "tests/sql/dml/io/read/streaming.py::test_export_retries_without_publishing_partial_file",
+                "tests/sql/dml/io/read/streaming.py::test_streamed_csv_matches_whole_column_formatting",
                 "tests/sql/dml/io/read/streaming.py::test_invalid_export_only_options_fail_before_connection"
               ]
             }
@@ -9306,7 +9309,7 @@
     },
     "transfer.trino.gp.replace.numeric_stage_cleanup": {
       "profile": "core",
-      "node_id": "tests/sql/integration/core/matrix.py::test_trino_to_gp_replace_cleans_numeric_prefix_source_stage",
+      "node_id": "tests/sql/integration/core/matrix.py::test_trino_to_gp_replace_preserves_unowned_numeric_prefix_stage",
       "backends": [
         "trino",
         "gp"
@@ -11608,7 +11611,10 @@
         "trino"
       ],
       "regression_tests": [
-        "tests/sql/dml/table/create_from_sql/checkpoint_lifecycle.py::test_converted_checkpoint_must_preserve_frozen_source_row_count"
+        "tests/sql/backends/native_text_projection.py::test_projection_snapshots_text_and_typed_temporals_from_one_original_query",
+        "tests/sql/backends/native_text_projection.py::test_invalid_carrier_persists_false_sidecar_without_evaluating_encoder",
+        "tests/sql/backends/native_text_projection.py::test_raw_checkpoint_keeps_exact_temporal_wire_without_python_carrier_rules",
+        "tests/sql/dml/table/create_from_sql/checkpoint_lifecycle.py::test_trino_wire_checkpoint_checks_storage_before_typed_insert_or_publication"
       ]
     },
     "native_text.ch.global_numeric_formats": {
@@ -11653,7 +11659,8 @@
         "tests/sql/dml/table/create_from_sql/native_route_contract.py::test_metadata_fit_json_route_follows_old_overlap_not_request_default",
         "tests/sql/dml/table/create_from_sql/checkpoint_lifecycle.py::test_decoded_equal_json_normalizes_owned_values_before_live_publication",
         "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_actual_source_profile_v2_writer_preserves_primitive_categories",
-        "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_map_dotted_key_matches_old_v2_unescaped_path"
+        "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_map_dotted_key_matches_old_v2_unescaped_path",
+        "tests/sql/backends/ch/native_json_native_writer.py::test_native_json_replay_array_sql_matches_actual_preparation_and_v2_writer"
       ]
     }
   },

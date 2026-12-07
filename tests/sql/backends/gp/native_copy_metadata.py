@@ -55,7 +55,7 @@ def test_numeric_source_oid_resolves_once_and_keeps_original_schema_unchanged():
     }
     assert source == {"left": "90001", "right": "90001", "id": "INTEGER"}
     assert connection.calls == [(90001,)]
-    assert connection.closed == 1
+    assert connection.closed == 2
 
 
 @pytest.mark.parametrize("result", [None, (), (None,), (1,), ("-",), ("TEXT", "extra")])
@@ -63,7 +63,7 @@ def test_unresolved_source_oid_fails_before_data_queries_and_closes_metadata_cur
     connection = MetadataConnection(result)
     with pytest.raises(InvalidSqlInputError, match="SQL declaration"):
         source_checkpoint_declarations(connection, {"value": "90001"})
-    assert connection.closed == 1
+    assert connection.closed == 2
 
 
 def test_driver_raw_carriers_freeze_as_text_without_creating_pseudo_type_columns():
@@ -77,6 +77,7 @@ def test_driver_raw_carriers_freeze_as_text_without_creating_pseudo_type_columns
     query = source_checkpoint_query(
         adapter, "SELECT ROW(NULL,NULL) AS record, 7 AS id", original, context=context
     )
+    assert 'pg_catalog.pg_column_size("record") IS NULL' in query
     assert "pg_catalog.format('%s'," in query
     assert 'AS "record"' in query
     assert '"id" AS "id"' in query

@@ -54,6 +54,19 @@ def test_backend_metadata_helpers_cover_empty_and_unqualified_cases() -> None:
     )
 
 
+def test_comparable_create_ignores_optional_quotes_but_preserves_case() -> None:
+    template = "CREATE TABLE {} (id UInt8) ENGINE=MergeTree ORDER BY id"
+
+    def definition(table):
+        return reconfigure_ddl.comparable_create_sql(
+            reconfigure_ddl.parse_create_table(template.format(table), table)
+        )
+
+    assert definition("`analytics`.`events`") == definition("analytics.events")
+    assert definition("analytics.Events") != definition("analytics.events")
+    assert definition("`analytics.events`") != definition("analytics.events")
+
+
 @pytest.mark.parametrize(
     ("table", "replacement", "database"),
     [

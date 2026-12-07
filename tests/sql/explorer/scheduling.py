@@ -145,9 +145,9 @@ def test_metadata_queue_fans_out_same_request_and_removes_closed_owner() -> None
 def test_metadata_owner_removal_keeps_shared_queued_work_and_drops_orphans() -> None:
     provider = _BlockingMetadataProvider()
     coordinator = CompletionCoordinator("gp", "gp", provider=provider)
-    running = CompletionRequest("gp", "gp", "table", "running", context="from:0")
-    shared = CompletionRequest("gp", "gp", "table", "shared", context="from:1")
-    orphan = CompletionRequest("gp", "gp", "table", "orphan", context="from:2")
+    running = CompletionRequest("gp", "gp", "table", "running", schema="active", context="from:0")
+    shared = CompletionRequest("gp", "gp", "table", "shared", schema="shared", context="from:1")
+    orphan = CompletionRequest("gp", "gp", "table", "orphan", schema="orphan", context="from:2")
     shared_results: list[object] = []
     completed = Event()
     try:

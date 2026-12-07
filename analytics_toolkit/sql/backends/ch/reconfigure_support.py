@@ -15,6 +15,7 @@ from analytics_toolkit.sql.execution.labels import apply_query_label
 from analytics_toolkit.sql.execution.plans import SqlOperationMetadata, SqlPlan
 
 from .ddl import _sql_string_literal, split_ch_table_name_for_distributed_engine
+from .outage_context import published_row_count
 from .reconfigure_ddl import (
     comparable_create_sql,
     distributed_table_parts,
@@ -129,7 +130,8 @@ def count_rows_on_cluster(
         f"{_sql_string_literal(cluster)}, "
         f"{database_expression}, {_sql_string_literal(relation)})"
     )
-    result = connection.query(apply_query_label(sql, query_label))
+    with published_row_count():
+        result = connection.query(apply_query_label(sql, query_label))
     rows = getattr(result, "result_rows", None) or []
     return int(rows[0][0]) if rows and rows[0] else 0
 

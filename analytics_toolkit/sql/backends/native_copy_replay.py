@@ -8,6 +8,7 @@ from sqlglot import exp, parse_one
 
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
 
+from .native_copy_types import copy_type
 from .type_resolution import parse_native_type
 
 _NATIVE_JSON_REPLAY_SETTINGS = (
@@ -16,6 +17,7 @@ _NATIVE_JSON_REPLAY_SETTINGS = (
     ("input_format_try_infer_dates", 0),
     ("input_format_try_infer_datetimes", 0),
     ("input_format_json_try_infer_numbers_from_strings", 0),
+    ("input_format_try_infer_integers", 1),
     ("json_type_escape_dots_in_keys", 0),
 )
 
@@ -56,6 +58,8 @@ def native_copy_json_replay(
     """Return an intentional decoded-to-written JSON conversion, never a raw fallback."""
     if adapter.backend != "ch" or not context or not context.get("native_decoded_replay"):
         return None
+    source_type = copy_type("ch", source_type)
+    target_type = copy_type("ch", target_type)
     if parse_native_type(target_type).base.name not in {"json", "object"}:
         return None
     from .ch.native_json_replay import (  # noqa: PLC0415 -- optional backend replay policy.

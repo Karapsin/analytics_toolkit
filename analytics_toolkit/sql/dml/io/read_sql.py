@@ -269,9 +269,16 @@ def _build_read_sql_options(
         from .read_exports import validate_export_query  # noqa: PLC0415 -- streaming validation.
 
         validate_export_query(statements[0], dialect=get_backend_adapter(backend).sqlglot_dialect)
-    sql, _ = apply_row_limit(
+    sql, capped = apply_row_limit(
         statements[0], row_limit, dialect=get_backend_adapter(backend).sqlglot_dialect
     )
+    if export_only and row_limit is not None and not capped:
+        from analytics_toolkit.sql.backends.source_schema import (  # noqa: PLC0415 -- validated pure export query.
+            strip_query_semicolon,
+        )
+
+        source_sql = strip_query_semicolon(statements[0])
+        sql = f"SELECT * FROM (\n{source_sql}\n) AS atk_export_result LIMIT {row_limit}"  # noqa: S608 -- validated result query and positive integer cap.
     sql = apply_query_label(sql, query_label)
     sql = get_backend_adapter(backend).prepare_sql(config, sql)
     return ReadSqlOptions(
@@ -322,7 +329,19 @@ def _read_backend(  # noqa: PLR0913
     action_name: str = "SQL query",
     phase: str | None = None,
 ) -> pd.DataFrame | ReadColumnResult:
+    from .read_compatibility import (  # noqa: PLC0415 -- adapter compatibility dispatch.
+        legacy_read,
+        uses_legacy_read,
+    )
+
     adapter = get_backend_adapter(backend)
+    if uses_legacy_read(adapter, sql):
+        return run_timed_query(
+            backend,
+            lambda: legacy_read(adapter, connection, sql, output_type, print_queries=print_queries),
+            action_name=action_name,
+            phase=phase,
+        )
     _time_print(
         "Reading DataFrame" if output_type == "df" else "Reading column data", backend=backend
     )

@@ -21,6 +21,17 @@ from analytics_toolkit.sql.backends.gp.native_assignment import (
     certify_assignment_checkpoint,
     native_assignment_errors,
 )
+from analytics_toolkit.sql.backends.gp.native_assignment_projection import native_assignment_query
+from analytics_toolkit.sql.backends.gp.native_text_session import (
+    capture_native_session,
+    capture_source_session,
+    finish_source_session,
+)
+from analytics_toolkit.sql.backends.native_copy_snapshot import (
+    NativeSnapshot,
+    capture_native_snapshot,
+)
+from analytics_toolkit.sql.backends.native_text_context import resolved_native_text_context
 from analytics_toolkit.sql.backends.native_values import requires_native_assignment
 from analytics_toolkit.sql.backends.stage_ownership import drop_owned_resource
 from analytics_toolkit.sql.connection.get_sql_connection import get_sql_connection
@@ -68,6 +79,7 @@ class _OwnedQueryAssignment:
     source_stage: str | None = None
     source_certificate: NativeAssignmentCertificate | None = None
     certificate: NativeAssignmentCertificate | None = None
+    snapshots: dict[str, tuple[tuple[str, ...], NativeSnapshot]] = field(default_factory=dict)
 
 
 def requires_query_assignment(schema: dict[str, str], backend: str) -> bool:
@@ -137,7 +149,7 @@ def _certify(  # noqa: PLR0913 -- bind one physical checkpoint to its full nativ
             require_created_resource(
                 get_backend_adapter(options.to_db_backend), connection, resource
             )
-    return certify_assignment_checkpoint(
+    certificate = certify_assignment_checkpoint(
         get_backend_adapter(options.to_db_backend),
         connection,
         stage,
@@ -147,6 +159,19 @@ def _certify(  # noqa: PLR0913 -- bind one physical checkpoint to its full nativ
         query_label=options.query_label,
         session_context=context,
     )
+    columns = tuple(schema)
+    receipt = capture_native_snapshot(
+        get_backend_adapter(options.to_db_backend), connection, stage, columns, options.query_label
+    )
+    if receipt.count != count:
+        message = "Native assignment checkpoint row count changed during certification."
+        raise ValueError(message)
+    previous = owned.snapshots.get(stage)
+    if previous is not None and previous != (columns, receipt):
+        message = "Native assignment checkpoint content changed before publication."
+        raise ValueError(message)
+    owned.snapshots[stage] = columns, receipt
+    return certificate
 
 
 def _create_typed_stage(
@@ -186,6 +211,22 @@ def _require_owned(owned: _OwnedQueryAssignment, stage: str) -> None:
         raise ValueError(message)
 
 
+def _require_stage_generation(
+    options: TransferOptions, owned: _OwnedQueryAssignment, connection: Any, stage: str
+) -> None:
+    _require_owned(owned, stage)
+    adapter = get_backend_adapter(options.to_db_backend)
+    for resource, logical_stage in owned.state.owned_stage_scoped_resources:
+        if logical_stage == stage:
+            require_created_resource(adapter, connection, resource)
+    if stage in owned.snapshots:
+        columns, receipt = owned.snapshots[stage]
+        current = capture_native_snapshot(adapter, connection, stage, columns, options.query_label)
+        if current != receipt:
+            message = "Native assignment checkpoint content changed before publication."
+            raise ValueError(message)
+
+
 def _materialize_native_query(
     options: TransferOptions, owned: _OwnedQueryAssignment, connection: Any
 ) -> str:
@@ -207,7 +248,29 @@ def _materialize_native_query(
             sql = adapter.build_materialize_transfer_source_sql(
                 stage, options.source_sql, query_label=options.query_label
             )
-            _execute_owned_materialization(options, owned, connection, stage, sql)
+
+            def capture(source_connection: Any) -> None:
+                options.input_resolution["native_source_session"] = capture_native_session(
+                    source_connection,
+                    (
+                        column.native_type
+                        for column in options.input_resolution.get("source_schema", ())
+                    ),
+                    policies=(options.input_resolution.get("native_text_context") or {}).get(
+                        "gp_types"
+                    ),
+                )
+
+            with capture_source_session(capture):
+                _execute_owned_materialization(options, owned, connection, stage, sql)
+            finish_source_session(
+                options.input_resolution,
+                connection,
+                (
+                    column.native_type
+                    for column in options.input_resolution.get("source_schema", ())
+                ),
+            )
         except Exception as error:
             sqlstate = getattr(error, "pgcode", None) or getattr(error, "sqlstate", None)
             if sqlstate == "42P07":
@@ -261,6 +324,7 @@ def prepare_native_sql_assignment(
     adapter = get_backend_adapter(options.to_db_backend)
     with native_assignment_errors("population", non_retryable_predicate=is_non_retryable_sql_error):
         stage = owned.source_stage or _materialize_native_query(options, owned, connection)
+        _require_stage_generation(options, owned, connection, stage)
         projection = adapter.column_list_sql(columns)
         source_query = f"SELECT {projection} FROM {stage}"  # noqa: S608 -- owned quoted identifier.
         if owned.source_certificate is None:
@@ -287,7 +351,15 @@ def prepare_native_sql_assignment(
                 owned.identity,
             )
         final_stage = _create_typed_stage(options, owned, connection, schema)
-        # This is the same projection/CAST chain as the original native route.
+        _require_stage_generation(options, owned, connection, stage)
+        _require_stage_generation(options, owned, connection, final_stage)
+        source_query = native_assignment_query(
+            adapter,
+            stage,
+            dict(owned.source_certificate.column_types),
+            schema,
+            context=resolved_native_text_context(options.input_resolution),
+        )
         adapter.insert_from_query(
             connection, final_stage, source_query, schema, query_label=options.query_label
         )

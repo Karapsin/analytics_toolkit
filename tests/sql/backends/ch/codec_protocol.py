@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import struct
+from importlib.util import find_spec
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 from analytics_toolkit.sql.backends.ch.http_codec import (
@@ -50,6 +52,34 @@ def test_native_current_revision_roundtrip_and_metadata_only_block() -> None:
     assert header.columns_with_types == [("x", "Int64")]
     assert read_column(native_context(), "Map(Int64, Int64)", 0, BytesIO()) == []
     assert _map_items(SimpleNamespace(), 0, BytesIO()) == []
+
+
+@pytest.mark.parametrize(
+    ("native", "carrier", "wide"),
+    [
+        ("Int128", np.int64(-42), -(1 << 100)),
+        ("UInt128", np.uint64(42), 1 << 100),
+        ("Int256", np.int64(-42), -(1 << 200)),
+        ("UInt256", np.uint64(42), 1 << 240),
+    ],
+)
+def test_native_wide_integer_writer_preserves_numpy_and_python_values(native, carrier, wide):
+    from clickhouse_driver import Client  # noqa: PLC0415
+    from clickhouse_driver.block import ColumnOrientedBlock  # noqa: PLC0415
+
+    raw = Client("127.0.0.1")
+    NativeClickHouseClient(raw)
+    raw.connection.context.server_info = native_context().server_info
+    raw.connection.fout = BytesIO()
+    values = [carrier, wide]
+    raw.connection.get_block_out_stream().write(ColumnOrientedBlock([("x", native)], [values]))
+
+    source = BinaryNativeSource(raw.connection.fout.getvalue())
+    assert exact_block_stream(source, raw.connection.context).read().get_rows() == [
+        (int(carrier),),
+        (wide,),
+    ]
+    assert values[0] is carrier
 
 
 def test_native_data_dependent_prefix_receives_the_same_block_values(
@@ -130,7 +160,27 @@ def test_http_transform_insert_uses_exact_codec_and_multiblock_result_metadata()
     context = InsertContext(
         "db.target", ["x"], [get_from_name("DateTime64(9)")], data=[[pd.Timestamp(-1)]]
     )
-    binary = b"".join(transform.build_insert(context))
+    if find_spec("clickhouse_connect.driver._backendclient") is None:
+        binary = b"".join(transform.build_insert(context))
+    else:
+        from clickhouse_connect.driver._backendclient import SyncBackendClient  # noqa: PLC0415
+
+        packets: list[bytes] = []
+
+        def execute_insert(_context, _runtime, blocks, _rebuild):
+            packets.extend(blocks)
+            return {}
+
+        client = SimpleNamespace(
+            _transform=transform,
+            _backend=SimpleNamespace(execute_data_insert=execute_insert),
+            _validate_settings=lambda settings: settings,
+            database="db",
+            write_compression=None,
+        )
+        SyncBackendClient.data_insert(client, context)
+        binary = b"".join(packets)
+
     assert context.insert_exception is None
     assert binary.endswith(struct.pack("<q", -1))
 

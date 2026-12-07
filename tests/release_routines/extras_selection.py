@@ -91,7 +91,7 @@ def test_compatibility_matrix_omits_lagging_tui_tests_and_renderer_steps() -> No
     assert {
         row["without_extras"] for row in python_support.compatibility_matrix(policy)["include"]
     } == {""}
-    lagging_policy = {**policy, "newest": "3.15", "minimum": "3.8", "lagging_extras": ["tui"]}
+    lagging_policy = {**policy, "newest": "3.15", "minimum": "3.10", "lagging_extras": ["tui"]}
     rows = {
         row["env_name"]: row
         for row in python_support.compatibility_matrix(lagging_policy)["include"]

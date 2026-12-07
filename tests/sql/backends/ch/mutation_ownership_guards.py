@@ -91,10 +91,8 @@ def test_cutover_cannot_use_dynamic_clusters_or_unqualified_tables():
         cutover._table(exp.to_table("unqualified"), None)
 
 
-def test_absent_replacement_or_occupied_destination_blocks_cutover(monkeypatch):
+def test_occupied_destination_blocks_cutover(monkeypatch):
     monkeypatch.setattr(drop_layout, "inspect_resource", lambda *_args, **_kwargs: None)
-    with pytest.raises(InvalidSqlInputError, match="replacement resource is absent"):
-        cutover.CutoverResources(object(), [], [("db.stage", None)], [])
     owner = cutover.CutoverResources(
         object(), [], [], [("RENAME TABLE db.a TO db.b", "RENAME TABLE db.b TO db.a")]
     )

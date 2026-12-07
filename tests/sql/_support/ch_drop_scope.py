@@ -140,5 +140,5 @@ def install_drop_scope(  # noqa: PLR0913 - preserve shared fixture defaults and 
     )
     set_connections_path(path)
     state = DropScopeState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return state
