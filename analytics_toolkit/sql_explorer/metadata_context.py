@@ -7,9 +7,11 @@ import json
 from dataclasses import fields
 from typing import Any
 
+from analytics_toolkit.general.logging import _private_time_print
 from analytics_toolkit.sql.connection.config import get_connection_config
 
 
+@_private_time_print()
 def metadata_context(connection_key: str) -> dict[str, Any]:
     config = get_connection_config(connection_key)
     values = {field.name: getattr(config, field.name) for field in fields(config)}

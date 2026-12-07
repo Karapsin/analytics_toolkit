@@ -62,4 +62,4 @@ def test_greenplum_execute_loops_read_cleanup_and_dataframe_delegate(
         on_progress=None,
     )
     assert list(calls[0][2]) == ["id", "value"]
-    assert calls[0][3] == [(1, None)]
+    assert list(calls[0][3]) == [(1, None)]

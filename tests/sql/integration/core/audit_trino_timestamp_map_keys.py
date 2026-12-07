@@ -133,7 +133,6 @@ def test_trino_timestamp_map_identity_rejects_equivalent_exact_keys_before_clear
                 table,
                 pd.DataFrame({"row_id": [100], "payload": pd.Series([equivalent], dtype=object)}),
                 write_mode="truncate_insert",
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-timestamp-map-reject"),
             )
@@ -146,7 +145,6 @@ def test_trino_timestamp_map_identity_rejects_equivalent_exact_keys_before_clear
                 table,
                 pd.DataFrame({"row_id": [1], "payload": pd.Series([distinct], dtype=object)}),
                 write_mode="truncate_insert",
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-timestamp-map-distinct"),
             )

@@ -144,15 +144,22 @@ class TrinoRecordingCursor:
         self.executed: list[str] = []
         self.description = [("answer",)]
         self.closed = False
+        self._fetch_offset = 0
 
     def execute(self, sql: str, _params: Any = None) -> None:
         self.executed.append(sql)
+        self._fetch_offset = 0
         if self.fail_on and self.fail_on in sql:
             message = "trino query failed"
             raise RuntimeError(message)
 
     def fetchall(self) -> list[tuple[int]]:
         return [(7,)]
+
+    def fetchmany(self, size: int) -> list[tuple[int]]:
+        rows = [(7,)][self._fetch_offset : self._fetch_offset + size]
+        self._fetch_offset += len(rows)
+        return rows
 
     def close(self) -> None:
         self.closed = True

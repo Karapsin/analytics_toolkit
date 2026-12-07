@@ -44,8 +44,8 @@ def test_public_transfer_stage_cleanup_preserves_a_later_unowned_homonym(
         {"payload": 99 if native_type == "BIGINT" else ip_network("203.0.113.0/24")}
     ]
     before = deepcopy(database.target.rows)
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )

@@ -241,7 +241,9 @@ def test_search_path_session_forms(statement, expected):
 
 def test_show_unknown_forms_and_qualified_rename_are_best_effort():
     assert describe_sql("SHOW TABLES FROM Sales", "gp")[0]["objects"][0]["name"] == "sales"
-    assert describe_sql("SHOW COLUMNS FROM sales.orders", "trino")[0]["objects"] == []
+    assert describe_sql("SHOW COLUMNS FROM sales.orders", "trino")[0]["objects"] == [
+        {"kind": "table", "catalog": None, "schema": "sales", "name": "orders"}
+    ]
     assert describe_sql("SHOW TABLES LIKE 'x'", "trino")[0]["objects"] == []
     references = describe_sql("ALTER TABLE sales.orders RENAME TO archive.renamed", "gp")[0]
     assert references["objects"][-1]["schema"] == "archive"

@@ -88,7 +88,9 @@ def test_execute_create_retry_local_self_source_is_captured_before_destructive_c
     )
 
     assert result.rows == result.metadata.input_count == 2
-    assert state.source_scans == [("SELECT id FROM analytics.events", [(31,), (32,)])]
+    assert state.source_scans == []
+    assert state.native_server_snapshots == [[(31,), (32,)]]
+    assert state.inserts == []
     assert state.events.index("input_complete") < state.events.index("mutation")
     assert state.rows(state.coordinator, "analytics.events") == [(31,), (32,)]
     after = state.snapshot()

@@ -5,6 +5,12 @@ investigation.
 
 ## SQL Module Contracts
 
+- Follow [the data movement and memory contract](../docs/modules/sql/data-movement-contract.md).
+  Same-key query writes keep row payloads in the database. Cross-key streams,
+  insert buffers and export-only reads must remain bounded at the driver level.
+  Preserve the documented one-row column-probe exception. Consult the user about
+  every newly discovered avoidable materialization category before changing its policy.
+
 - Public SQL APIs accept configured DB keys from `.connections`; callers should not need to pass raw backend names or open connection objects.
 - Single-DB public SQL functions should name that argument `db_key`.
 - Multi-DB public SQL functions may use directional key names such as `from_db`, `to_db`, `source_db`, and `table_db`.

@@ -204,6 +204,8 @@ class SqlExplorerTabCommandsMixin:
         current = app._workspaces.get(app._active_tab_id)
         if current is not None:
             current.remember_focus(app.focused)
+            if current.tab_id != tab_id:
+                current.completion_menu.action_close()
             if current.find_bar.is_open:
                 app.disable_find_navigation()
         app._active_tab_id = tab_id

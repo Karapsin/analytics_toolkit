@@ -8,17 +8,43 @@ from typing import Any
 import pandas as pd
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.backends.ch import outage_ownership
 from analytics_toolkit.sql.backends.ch.metadata import (
     ClickHouseShardTable,
     build_clickhouse_shard_stats_query,
 )
 from analytics_toolkit.sql.backends.ch.outage_context import logical_statistics
+from analytics_toolkit.sql.backends.ch.reconfigure_support import count_rows_on_cluster
 from analytics_toolkit.sql.backends.ch.routing import ChClusterRouting, route_sql
 from sqlglot import exp, parse_one
 
 from tests.sql._support.ch_metadata_sqlite import MetadataServer
 
 show_tables_module = importlib.import_module("analytics_toolkit.sql.metadata.show_tables")
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_published_count_preserves_storage_routing_for_owned_relations(
+    outage: Any, monkeypatch: pytest.MonkeyPatch, replicated: bool
+) -> None:
+    cluster, _ = outage
+    cluster.members = [(1, 1, "h1", 9000), (1, 2, "h2", 9000)]
+    cluster.tables.clear()
+    cluster.seed(replicated=replicated)
+    if replicated:
+        cluster.tables[("h2", "db.events_shard")].rows = [(1,)]
+    monkeypatch.setattr(
+        outage_ownership, "owned_private", lambda _session, target: target == ("db", "events_shard")
+    )
+    client = sql.get_sql_connection("ch")
+
+    assert count_rows_on_cluster(client, "db.events_shard", "core") == (1 if replicated else 2)
+    function = "cluster" if replicated else "clusterAllReplicas"
+    assert f"FROM {function}('core', 'db', 'events_shard')" in cluster.queries[-1]
+
+    cluster.alive.remove("h2")
+    with pytest.raises(sql.ClickHouseClusterUnavailableError):
+        count_rows_on_cluster(client, "db.events_shard", "core")
 
 
 @pytest.mark.parametrize("expected_count", [42, 2**53 + 1])

@@ -39,7 +39,9 @@ class MemoryGreenplum:
 
         monkeypatch.setattr(extensions, "register_type", register)
         adapter = get_backend_adapter("gp")
-        monkeypatch.setattr(adapter, "open_connection", lambda *args, **kwargs: Connection(self))
+        monkeypatch.setitem(
+            vars(adapter), "open_connection", lambda *args, **kwargs: Connection(self)
+        )
         monkeypatch.setattr(
             adapter,
             "table_exists",
@@ -123,7 +125,7 @@ class Cursor:
     def __init__(self, store: MemoryGreenplum) -> None:
         self.store = store
         self.frame = pd.DataFrame()
-        self.description: list[Any] = []
+        self.description: list[Any] | None = None
         self.casters: dict[int, Any] = {}
 
     def _relation_identity(self, sql: str, args: Any) -> bool:

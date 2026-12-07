@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from clickhouse_connect.driver.client import Client
+from clickhouse_connect.driver.query import QueryContext
+
 from tests.sql._support.transfer_schema import (
     FakeClickHouseClient,
     FakeDbapiConnection,
@@ -85,6 +88,18 @@ def test_inspect_clickhouse_source_schema_is_adapter_owned() -> None:
         schema_module.SourceColumn("amount", "Nullable(Decimal(18, 4))"),
     ]
     assert client.queries == ["DESCRIBE TABLE (select id, amount from source)"]
+    assert client.query_options == [
+        {
+            "settings": {"result_overflow_mode": "throw"},
+            "encoding": "utf-8",
+            "query_formats": {"String": "bytes"},
+        }
+    ]
+    # A DESCRIBE is metadata, not a limited SELECT, including when its schema
+    # source is a SELECT. Exercise the real SDK preparation with an alias cap.
+    context = QueryContext(query=client.queries[0])
+    assert context.is_select is False
+    assert Client._prep_query(SimpleNamespace(query_limit=1), context) == client.queries[0]
 
 
 def test_inspect_dbapi_source_schema_is_adapter_owned() -> None:
@@ -323,7 +338,8 @@ def test_transfer_upsert_duplicate_stage_keys_raise_before_finalization(
     finalized = False
 
     def fake_validate_stage_uniqueness(*args: object, **kwargs: object) -> None:
-        raise ValueError("Duplicate key values found in staged data")
+        message = "Duplicate key values found in staged data"
+        raise ValueError(message)
 
     def fake_finalize_stage_table(*args: object, **kwargs: object) -> None:
         nonlocal finalized

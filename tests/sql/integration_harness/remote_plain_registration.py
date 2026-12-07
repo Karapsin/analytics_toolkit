@@ -35,9 +35,7 @@ def test_remote_plain_skip_scenario_registers_fallback_before_execution_and_clea
         assert kwargs["if_not_exists"] is True
         assert kwargs["ch_shard_on_cluster"] == scene._ARCHIVE
         reached.append(target)
-        return sql.SqlOperationResult(
-            rows=0, data=0, metadata=sql.SqlOperationMetadata(statement_count=0)
-        )
+        return sql.SqlOperationResult(rows=0, metadata=sql.SqlOperationMetadata(statement_count=0))
 
     def drop(*args, **kwargs):
         drop_signature.bind(*args, **kwargs)

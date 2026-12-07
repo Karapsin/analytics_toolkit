@@ -7,7 +7,7 @@ Trailing `--` or `/* ... */` comments do not count as additional statements,
 including when they follow a semicolon.
 
 ```python
-read(db_key: 'str', query: 'str', print_queries: 'bool' = False, retry_cnt: 'int' = 5, timeout_increment: 'int | float' = 5, query_label: 'str | None' = None, return_metadata: 'bool' = False, output_type: 'ReadOutputType' = 'df', to_excel: 'str | None' = None, to_csv: 'str | None' = None, row_limit: 'int | None' = None, *, ch_unavailable_shards: 'str | None' = None) -> 'Any | SqlOperationResult'
+read(db_key: 'str', query: 'str', print_queries: 'bool' = False, retry_cnt: 'int' = 5, timeout_increment: 'int | float' = 5, query_label: 'str | None' = None, return_metadata: 'bool' = False, output_type: 'ReadOutputType' = 'df', to_excel: 'str | None' = None, to_csv: 'str | None' = None, row_limit: 'int | None' = None, *, export_only: 'bool' = False, ch_unavailable_shards: 'str | None' = None) -> 'Any | SqlOperationResult'
 ```
 
 ## Inputs
@@ -19,6 +19,7 @@ read(db_key: 'str', query: 'str', print_queries: 'bool' = False, retry_cnt: 'int
 - `query` - text of SQL to execute or read
 - `output_type` - output shape: `df`, `scalar`, `list`, or `dict`; defaults to `df`
 - `to_excel` - optional `.xlsx` output filename; writes the dataframe without its index and requires `output_type="df"`
+- `export_only` - when `True`, stream to exactly one local CSV or Excel destination and return the exported row count instead of a dataframe; requires `output_type='df'`
 - `to_csv` - optional `.csv` output filename; writes the dataframe without its index and requires `output_type="df"`
 - `retry_cnt` - number of operation retries with fresh connections
 - `timeout_increment` - delay increment used between operation retries
@@ -69,6 +70,32 @@ orders.head()
 # 0      1001       42   19.90
 # 1      1002       51   35.00
 ```
+
+Export without keeping the complete result in RAM:
+
+```python
+rows = sql.read(
+    "gp",
+    "select order_id, user_id, amount from sandbox.orders",
+    to_csv="orders.csv",
+    export_only=True,
+)
+# rows == 1000000
+```
+
+`export_only=True` writes bounded batches to a temporary local file and replaces
+the destination only after the query and writer complete successfully. A failed
+attempt preserves the previous file; retries restart the query and file together.
+`return_metadata=True` returns a `SqlOperationResult` with the exported count in
+`rows`, `metadata.read_rows`, and `metadata.source_rows`, and no dataframe in
+`data`. Empty results still include column headers. `row_limit` applies before
+export. CSV compression follows the destination extension; Excel uses `.xlsx`
+or `.xlsm` and rejects worksheet size overflow. Remote URLs are not supported by
+this atomic export-only mode. Calls without `export_only=True` retain their
+historical full dataframe return and export behavior.
+The destination parent must already exist and be a directory; invalid local
+destinations are rejected before opening a database connection. ZIP members use
+ZIP64 from the start so unknown-size streamed results can exceed 2 GiB.
 
 Return a single value only when the query has exactly one row and one column:
 

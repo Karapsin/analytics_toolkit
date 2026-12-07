@@ -30,7 +30,7 @@ def _page_query(  # noqa: PLR0913 -- storage connection and independent filters.
     before: JournalCursor | None,
     limit: int,
 ) -> list[sqlite3.Row]:
-    filters = []
+    filters = ["a.origin NOT IN ('metadata','background','cancel')"]
     arguments: list[Any] = []
     if not include_internal:
         filters.append("a.is_user=1")

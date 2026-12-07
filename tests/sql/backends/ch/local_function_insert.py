@@ -37,7 +37,7 @@ def test_public_execute_keeps_explicit_function_insert_on_its_verified_remote_sc
         )
     )
     state = ReplacementScopeState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     before = state.snapshot()
 
     with local_sql() if internal_local else nullcontext():

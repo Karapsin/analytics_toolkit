@@ -93,8 +93,9 @@ def test_execute_read_gp_executes_setup_statement_set_and_reads_last(
     )
     assert connection.commit_calls == 1
     assert connection.close_calls == 1
-    assert len(connection.cursors) == 1
-    assert connection.cursors[0].close_calls == 1
+    # The final SELECT owns a separate streaming cursor on this same connection.
+    assert len(connection.cursors) == 2
+    assert all(cursor.close_calls == 1 for cursor in connection.cursors)
     output = capsys.readouterr().out
     assert output.count("[execute_read] [gp/gp] [setup] Finished SQL query in ") == 1
     assert output.count("[execute_read] [gp/gp] [read] Finished SQL query in ") == 1

@@ -629,8 +629,5 @@ def test_insert_table_batch_normalizes_decimal_for_clickhouse() -> None:
     assert inserted_rows == 2
     assert len(client.calls) == 1
 
-    inserted_df = client.calls[0]["df"]
-    assert isinstance(inserted_df, pd.DataFrame)
-    assert inserted_df["amount"].tolist() == [Decimal("1.20"), None]
-    assert inserted_df["label"].tolist() == ["ok", None]
-    assert inserted_df["count"].tolist() == [1, 2]
+    assert client.calls[0]["column_names"] == ["amount", "label", "count"]
+    assert client.calls[0]["data"] == [(Decimal("1.20"), "ok", 1), (None, None, 2)]

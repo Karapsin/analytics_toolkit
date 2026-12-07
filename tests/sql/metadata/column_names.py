@@ -12,7 +12,12 @@ from analytics_toolkit.sql.execution.cancellation import (
     SqlCancellationScope,
     activate_cancellation_scope,
 )
-from analytics_toolkit.sql.metadata import column_names
+from analytics_toolkit.sql.metadata import column_names, column_probe
+
+
+@pytest.fixture(autouse=True)
+def offline_probe_cancellation(monkeypatch):
+    monkeypatch.setattr(column_probe, "cancel_scope_queries", lambda scope: None)
 
 
 @pytest.mark.parametrize(
@@ -44,7 +49,9 @@ def test_dbapi_probe_preserves_names_and_closes_resources(
 
     monkeypatch.setattr(column_names, "get_sql_connection", connect)
     assert column_names.table_column_names(key, table) == ("ID", "display name")
-    assert calls == [f"SELECT * FROM {qualified} LIMIT 1", "cursor closed", "closed"]
+    assert calls[0].startswith("/* analytics_toolkit async_sql=")
+    assert calls[0].split("\n", 1)[1] == f"SELECT * FROM {qualified} LIMIT 1"
+    assert calls[1:] == ["cursor closed", "closed"]
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -74,47 +81,72 @@ def test_ch_probe_includes_computed_columns_and_empty_metadata(
     monkeypatch.setattr(column_names, "get_sql_connection", lambda _: connection)
     assert column_names.table_column_names("ch", "`odd.db`.`Mixed Name`") == tuple(names)
     assert len(calls) == 2
-    assert calls[0][0] == "SELECT * FROM `odd.db`.`Mixed Name` LIMIT 1"
+    assert calls[0][0].startswith("/* analytics_toolkit async_sql=")
+    assert calls[0][0].split("\n", 1)[1] == "SELECT * FROM `odd.db`.`Mixed Name` LIMIT 1"
     assert calls[-1] == "closed"
 
 
 @pytest.mark.parametrize("key", ["gp", "trino", "ch"])
-def test_probe_errors_close_without_retry_or_metadata_fallback(
+def test_probe_errors_close_and_try_metadata_once_on_a_fresh_connection(
     monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     calls = []
 
-    def fail(query: str, **_kwargs: Any) -> None:
+    def fail(query: str, *_args: Any, **_kwargs: Any) -> None:
         calls.append(query)
         message = "SELECT denied"
         raise PermissionError(message)
 
-    cursor = SimpleNamespace(execute=fail, close=lambda: calls.append("cursor closed"))
-    connection = SimpleNamespace(
-        cursor=lambda: cursor, raw_query=fail, close=lambda: calls.append("closed")
-    )
-    monkeypatch.setattr(column_names, "get_sql_connection", lambda _: connection)
+    connections = []
+
+    def connect(_key):
+        cursor = SimpleNamespace(execute=fail, close=lambda: calls.append("cursor closed"))
+        connection = SimpleNamespace(
+            cursor=lambda: cursor, raw_query=fail, query=fail, close=lambda: calls.append("closed")
+        )
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(column_names, "get_sql_connection", connect)
     with pytest.raises(PermissionError, match="SELECT denied"):
         column_names.table_column_names(key, "events")
-    assert sum(call.startswith("SELECT") for call in calls) == 1
+    assert len(connections) == 2
+    assert connections[0] is not connections[1]
+    statements = [
+        call.split("\n", 1)[-1]
+        for call in calls
+        if "async_sql=" in call or call.startswith(("SELECT", "DESCRIBE"))
+    ]
+    assert len(statements) == 2
+    assert statements[0].startswith("SELECT * FROM")
+    assert "LIMIT 1" in statements[0]
+    assert "LIMIT 1" not in statements[1]
+    assert calls.count("closed") == 2
     assert calls[-1] == "closed"
     if key != "ch":
         assert calls[-2] == "cursor closed"
 
 
 @pytest.mark.parametrize("key", ["gp", "ch"])
-def test_missing_result_metadata_is_an_error(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+def test_missing_result_metadata_uses_catalog_fallback(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
     closed = []
-    cursor = SimpleNamespace(description=None, execute=lambda _: None, close=lambda: None)
+    cursor = SimpleNamespace(
+        description=None,
+        execute=lambda *_args: None,
+        fetchall=lambda: [("fallback_id", "integer")],
+        close=lambda: None,
+    )
     connection = SimpleNamespace(
         cursor=lambda: cursor,
         raw_query=lambda *_args, **_kwargs: b'{"meta": [], "data": []}',
+        query=lambda *_args, **_kwargs: SimpleNamespace(result_rows=[("fallback_id", "integer")]),
         close=lambda: closed.append(True),
     )
     monkeypatch.setattr(column_names, "get_sql_connection", lambda _: connection)
-    with pytest.raises(ValueError, match="no result metadata"):
-        column_names.table_column_names(key, "events")
-    assert closed == [True]
+    assert column_names.table_column_names(key, "events") == ("fallback_id",)
+    assert closed == [True, True]
 
 
 def test_ch_http_probe_retains_cluster_routing_and_cancellation(
@@ -141,6 +173,57 @@ def test_ch_http_probe_retains_cluster_routing_and_cancellation(
     assert len(calls) == 2
     assert calls[0][1]["fmt"] == "JSON"
     assert calls[-1] == "closed"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_ch_metadata_fallback_describes_the_routed_relation(monkeypatch, native):
+    calls = []
+    clients = []
+
+    def probe(statement, **kwargs):
+        calls.append(("probe", statement))
+        message = "SELECT denied"
+        raise PermissionError(message)
+
+    def metadata(statement, **kwargs):
+        calls.append(("metadata", statement))
+        assert "cluster(" in statement
+        assert "remote_cluster" in statement
+        assert "odd.db" in statement
+        assert "Mixed Name" in statement
+        if native:
+            assert kwargs["settings"]["strings_as_bytes"] is True
+            assert "query_limit" not in kwargs
+        else:
+            assert "query_limit" not in kwargs  # Minimum HTTP SDK has no per-call override.
+            assert kwargs["query_formats"] == {"String": "bytes"}
+        return SimpleNamespace(result_rows=[("remote_only", "UInt64")])
+
+    def query(statement, **kwargs):
+        if statement.lstrip().startswith("DESCRIBE"):
+            return metadata(statement, **kwargs)
+        return probe(statement, **kwargs)
+
+    def connect(key):
+        raw = SimpleNamespace(
+            raw_query=probe,
+            query=query,
+            is_native_transport=native,
+            close=lambda: calls.append(("closed", "")),
+        )
+        config = SimpleNamespace(
+            cluster_routing=ChClusterRouting("remote_cluster"), database="default"
+        )
+        client = wrap_client(raw, config)
+        monkeypatch.setattr(client._managed_pairs, "resolve", lambda *args, **kwargs: None)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(column_names, "get_sql_connection", connect)
+    assert column_names.table_column_names("ch", "`odd.db`.`Mixed Name`") == ("remote_only",)
+    assert len(clients) == 2
+    assert clients[0] is not clients[1]
+    assert [kind for kind, statement in calls] == ["probe", "closed", "metadata", "closed"]
 
 
 @pytest.mark.parametrize("cancel_before_connect", [False, True])

@@ -80,12 +80,15 @@ class CompletionCoordinatorPool:
             entry = _CoordinatorPoolEntry(coordinator, previous, identity)
             entry.owners[owner_id] = owner
             self._entries[key] = entry
+            for existing_owner in entry.owners:
+                coordinator.register_owner(existing_owner)
             for callback in tuple(previous.values()):
                 if callback.on_replace is not None:
                     callback.on_replace(coordinator)
             self._start(key, entry)
         else:
             entry.owners[owner_id] = owner
+            entry.coordinator.register_owner(owner_id)
         return entry.coordinator
 
     def _start(self, key: str, entry: _CoordinatorPoolEntry) -> None:
@@ -100,6 +103,8 @@ class CompletionCoordinatorPool:
             return
 
         def report(exc: Exception) -> None:
+            if self.journal is not None:
+                self.journal.metadata_warning(exc)
             report_result(
                 api.CompletionResult(
                     api.CompletionRequest(
@@ -134,9 +139,24 @@ class CompletionCoordinatorPool:
                         "Metadata is incomplete; retaining the last complete names."
                     )
                 )
-            coordinator.discovery.start()
+            discovery = coordinator.discovery
+            discovery.start(seed_top_level=False)
+
+            def startup_finished(_result: CompletionResult) -> None:
+                discovery.finish_startup()
+
+            def startup_failed(result: CompletionResult, exc: Exception) -> None:
+                discovery.finish_startup()
+                report_result(result, exc)
+
+            coordinator.start_bootstrap(
+                on_success=startup_finished,
+                on_error=startup_failed,
+                refresh=True,
+            )
         except Exception as exc:  # noqa: BLE001 -- interactive discovery remains available.
             report(exc)
+            coordinator.start_bootstrap(on_error=report_result, refresh=True)
 
     def _notify(
         self,
@@ -163,7 +183,7 @@ class CompletionCoordinatorPool:
             entry = self._entries.get(key)
             if entry is None or owner_id not in entry.owners:
                 continue
-            entry.coordinator.remove_owner(owner_id)
+            entry.coordinator.revoke_owner(owner_id)
             entry.owners.pop(owner_id)
             if not entry.owners:
                 entry.coordinator.stop()

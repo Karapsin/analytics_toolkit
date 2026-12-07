@@ -190,7 +190,8 @@ def test_http_query_and_dataframe_insert_use_exact_non_numpy_paths() -> None:
         def insert(self, table: str, data: Any, **kwargs: Any) -> Any:
             assert table == "db.target"
             assert kwargs == {"column_names": ["x"]}
-            assert data == [(pd.Timestamp(1),)]
+            assert not isinstance(data, list)
+            assert list(data) == [(pd.Timestamp(1),)]
             return 1
 
     client = ExactHTTPClient(Raw())

@@ -3,10 +3,12 @@ from __future__ import annotations
 # ruff: noqa: EM101, I001, TRY003
 
 import importlib
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 from analytics_toolkit import sql
+from analytics_toolkit.sql.dml.transfer.flow import row_counts
 from tests.sql.integration.manifest import scenario_param
 from tests.sql.integration._support.backends import (
     BACKENDS,
@@ -16,7 +18,9 @@ from tests.sql.integration._support.backends import (
     table_options,
 )
 from tests.sql.integration._support.normalization import assert_exact_frame
-from tests.sql.integration._support.resources import ResourceRegistry
+
+if TYPE_CHECKING:
+    from tests.sql.integration._support.resources import ResourceRegistry
 
 pytestmark = [pytest.mark.integration, pytest.mark.integration_core]
 
@@ -253,16 +257,20 @@ def test_transfer_row_count_mismatch_preserves_existing_target(
         **table_options("ch", only_shard=True),
     )
     sql.load_df("trino_target_values", target, original, write_mode="replace")
-    staged_attempt_module = importlib.import_module(
-        "analytics_toolkit.sql.dml.transfer.flow.staged_attempt"
-    )
+    count_table_rows = row_counts.count_table_rows
 
-    def mismatch(*args, **kwargs):
-        del args, kwargs
-        raise RuntimeError("injected loaded-stage row-count mismatch")
+    def undercount_stage(backend, connection, table_name, **kwargs):
+        assert backend == "trino"
+        assert table_name != target
+        rows = count_table_rows(backend, connection, table_name, **kwargs)
+        assert rows == len(source_frame)
+        return rows - 1
 
-    monkeypatch.setattr(staged_attempt_module, "validate_loaded_stage_row_count", mismatch)
-    with pytest.raises(Exception, match="row-count mismatch"):
+    monkeypatch.setattr(row_counts, "count_table_rows", undercount_stage)
+    with pytest.raises(
+        row_counts.TransferRowCountMismatchError,
+        match="expected_source_rows=2; streamed_rows=2; stage_rows=1",
+    ):
         sql.transfer(
             "ch_source",
             "trino_target_values",

@@ -30,7 +30,7 @@ def test_query_creation_rejects_unusable_positional_schema_before_ddl(monkeypatc
     client = install(monkeypatch)
     monkeypatch.setattr(query_input, "inspect_source_query_schema", lambda *_a: columns)
     with pytest.raises(InvalidSqlInputError, match="uniquely named"):
-        run()
+        run(source_key="ch")
     assert not client.commands
 
 
@@ -56,7 +56,7 @@ def test_query_recovery_manifest_failure_preserves_primary_error_checkpoint_and_
     try:
         with backend_operation() as operation:
             with pytest.raises(ConnectionError, match="uncertain structural") as caught:
-                run(schema={"id": "Int8"})
+                run(schema={"id": "Int8"}, source_key="ch_source")
             assert caught.value is primary
             assert not operation.resources.get("connection_configuration_guards")
         assert len(retained) == 1
@@ -96,6 +96,33 @@ def test_replacement_source_binding_keeps_cte_shadowing_and_freezes_unknown_tabl
     assert query_may_read_target("SELECT * FROM generate_series(1, 2)", "events", backend)
     with pytest.raises(InvalidSqlInputError, match="Cannot verify replacement"):
         query_may_read_target("SELECT (", "events", backend)
+
+
+@pytest.mark.parametrize("backend", ["gp", "trino"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT t.id FROM analytics.events AS t",
+        'SELECT t.id FROM "db.dot"."table.with.dot" AS t',
+        "WITH users AS (SELECT id FROM analytics.cohort) "
+        "SELECT t1.id FROM users AS t1 JOIN analytics.events AS t2 ON t1.id = t2.id",
+        "SELECT t.id FROM analytics.events AS t(id)",
+    ],
+)
+def test_replacement_binding_extracts_table_identity_without_source_alias(backend, query):
+    # A physical source can hide the target behind a view, so aliases must not
+    # prevent its conservative pre-mutation snapshot, even for another SQL name.
+    assert query_may_read_target(query, "analytics.replacement", backend)
+
+
+@pytest.mark.parametrize("backend", ["gp", "trino"])
+def test_aliased_target_and_cte_shadowing_keep_their_actual_bindings(backend):
+    assert query_may_read_target(
+        'SELECT t.id FROM "db.dot"."events" AS t', '"db.dot"."events"', backend
+    )
+    assert not query_may_read_target(
+        "WITH events AS (SELECT 1 AS id) SELECT e.id FROM events AS e", "events", backend
+    )
 
 
 @pytest.mark.parametrize(

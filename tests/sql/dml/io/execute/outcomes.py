@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
@@ -17,11 +17,20 @@ from analytics_toolkit.sql.execution.cancellation import (
 
 from tests.sql._support.execute_read import FakeClickHouseClient
 
+if TYPE_CHECKING:
+    from typing_extensions import Self
+
 execute_module = importlib.import_module("analytics_toolkit.sql.dml.io.execute_sql")
 read_module = importlib.import_module("analytics_toolkit.sql.dml.io.execute_read")
 
 
 class CountCursor:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
     def __init__(self, connection: Any) -> None:
         self.connection = connection
         self.rowcount = -1

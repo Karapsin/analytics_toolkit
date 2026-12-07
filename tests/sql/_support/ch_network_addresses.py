@@ -39,9 +39,10 @@ class NetworkConnection(ColumnConnection):
         assert table == "sandbox.events"
         self._store_encoded(column_names, list(df.itertuples(index=False, name=None)))
 
-    def insert(self, *, table, data, column_names, column_type_names):
+    def insert(self, *, table, data, column_names, column_type_names=None):
         assert table == "sandbox.events"
-        self.store.normalization_types.append(tuple(column_type_names))
+        if column_type_names is not None:
+            self.store.normalization_types.append(tuple(column_type_names))
         self._store_encoded(column_names, list(data))
 
 

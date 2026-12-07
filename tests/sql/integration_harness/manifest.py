@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from analytics_toolkit import sql
 from analytics_toolkit.sql.backends.registry import BACKEND_REGISTRY
@@ -13,6 +13,9 @@ from analytics_toolkit.sql.orchestration.tasks import _SUPPORTED_TASK_TYPES
 
 from tests._support.paths import REPO_ROOT
 from tests.sql.integration.manifest import load_manifest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 ROOT = REPO_ROOT
 
@@ -75,6 +78,8 @@ def test_manifest_references_exact_existing_unit_tests() -> None:
         for parameter in entry.get("parameters", {}).values():
             for state in parameter["states"]:
                 references.update(state.get("tests", []))
+    for scenario in manifest["scenarios"].values():
+        references.update(scenario.get("regression_tests", []))
     for entry in manifest["unsupported_authentication"].values():
         assert entry["status"] == "not_applicable"
         assert entry["reason"].strip()

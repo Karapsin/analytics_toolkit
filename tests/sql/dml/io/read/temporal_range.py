@@ -5,6 +5,7 @@ import importlib
 import struct
 from io import BytesIO
 from types import SimpleNamespace
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -12,6 +13,7 @@ from analytics_toolkit import sql
 from analytics_toolkit.sql.backends.ch.http_codec import exact_http_type
 from analytics_toolkit.sql.backends.ch.native_codec import read_column
 
+from tests.sql._support.read_columns import column_stream
 from tests.sql.backends.ch._support.exact_transport import (
     http_query_context,
     http_source,
@@ -47,6 +49,9 @@ def test_public_clickhouse_read_preserves_datetime64_microseconds_beyond_nanosec
     closed = []
 
     class Client:
+        def query_column_stream(self, statement: str) -> Any:
+            return column_stream(self.query(statement, column_oriented=True))
+
         def query(self, statement, *, column_oriented):
             assert column_oriented is True
             queries.append(statement)

@@ -29,7 +29,7 @@ def _fake_key_source_driver_boundary(monkeypatch):
         return TimestampKeyConnection(aware_column=True)
 
     monkeypatch.setattr(extensions, "register_type", register)
-    monkeypatch.setattr(get_backend_adapter("gp"), "open_connection", factory)
+    monkeypatch.setitem(vars(get_backend_adapter("gp")), "open_connection", factory)
     monkeypatch.setattr(retry_module, "get_sql_connection", factory)
 
 

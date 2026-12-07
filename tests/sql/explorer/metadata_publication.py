@@ -30,6 +30,9 @@ def test_refresh_failure_remains_incomplete_across_restart_until_complete_retry(
     class Provider(FakeProvider):
         failed = True
 
+        def list_schemas(self, **kwargs):
+            return ("sales",)
+
         def list_tables(self, **kwargs):
             if self.failed and failure == "connection":
                 message = "discovery unavailable"
@@ -43,7 +46,9 @@ def test_refresh_failure_remains_incomplete_across_restart_until_complete_retry(
     monkeypatch.setattr(background_metadata, "time", lambda: now[0])
     provider, errors, recovered = Provider(), [], []
     first = BackgroundMetadata("gp", "gp", provider, store, on_error=errors.append)
+    assert first._discover(0)
     first.ledger.consume(1, 99, {key: "ddl"}, [])
+    first._pending_scopes.add(key)
     try:
         assert first._discover(0)
         assert first.incomplete == {key}
@@ -60,9 +65,12 @@ def test_refresh_failure_remains_incomplete_across_restart_until_complete_retry(
         try:
             assert second.incomplete == {key}
             assert second.cached("table", schema="sales") == ("saved",)
+            assert second._discover(0)  # Top-level refresh only.
             assert not second._discover(0)
             provider.failed = False
             now[0] += 60
+            second.ledger.request_retry([key])
+            second._pending_scopes.add(key)
             assert second._discover(0)
             assert second.cached("table", schema="sales") == ("new",)
             assert second.incomplete == set()
@@ -78,6 +86,8 @@ def test_complete_parent_removal_retires_failed_descendant_and_its_retry(
     tmp_path, monkeypatch, failure
 ):
     class Provider(FakeProvider):
+        catalogs = ("hive", "lake")
+
         def list_schemas(self, **kwargs):
             if failure == "connection":
                 message = "catalog unavailable"
@@ -85,14 +95,19 @@ def test_complete_parent_removal_retires_failed_descendant_and_its_retry(
             return MetadataListing((), complete=False)
 
         def list_catalogs(self, **kwargs):
-            return ("lake",)
+            return self.catalogs
 
     store = MetadataStore(tmp_path, "trino")
     store.save({("catalog", "", ""): ("hive", "lake")})
     discovery = BackgroundMetadata("trino", "trino", Provider(), store, on_error=lambda exc: None)
     try:
         assert discovery._discover(0)
+        discovery.ledger.ensure([("schema", "hive", "")])
+        discovery._pending_scopes.add(("schema", "hive", ""))
+        assert discovery._discover(0)
+        discovery.provider.catalogs = ("lake",)
         discovery.ledger.consume(1, 100, {("catalog", "", ""): "ddl"}, [])
+        discovery._pending_scopes.add(("catalog", "", ""))
         assert discovery._discover(0)
         assert ("schema", "hive", "") not in discovery.incomplete
         with discovery.ledger.transaction() as connection:
@@ -110,6 +125,9 @@ def test_new_background_certification_clears_interactive_partial_but_old_cache_d
     class Provider(FakeProvider):
         complete = False
 
+        def list_schemas(self, **kwargs):
+            return ("sales",)
+
         def list_tables(self, **kwargs):
             return MetadataListing(("recovered",), complete=self.complete)
 
@@ -124,11 +142,14 @@ def test_new_background_certification_clears_interactive_partial_but_old_cache_d
         coordinator._store_result(request, ("saved",))
         entry = coordinator._cache[request.cache_key]
         coordinator._cache[request.cache_key] = replace(entry, created_at=entry.created_at - 61)
-        coordinator.enqueue(request, on_error=lambda *args: errored.set())
+        coordinator.enqueue(request, refresh=True, on_error=lambda *args: errored.set())
         assert errored.wait(2)
         assert coordinator.cached(request) == ("saved",)
         assert coordinator.metadata_incomplete
         provider.complete = True
+        assert discovery._discover(0)  # Top-level activation read.
+        discovery._pending_scopes.add(("table", "", "sales"))
+        discovery.ledger.request_retry([("table", "", "sales")])
         assert discovery._discover(0)
         assert coordinator.cached(request) == ("recovered",)
         assert not coordinator.metadata_incomplete

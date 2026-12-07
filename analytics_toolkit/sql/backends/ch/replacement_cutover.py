@@ -122,37 +122,43 @@ class CutoverResources:
         self,
         connection: Any,
         originals: Sequence[VerifiedDropResource],
-        owned: Sequence[tuple[str, str | None]],
+        owned: Sequence[VerifiedDropResource],
         steps: Sequence[tuple[str, str]],
     ) -> None:
-        from .drop_layout import (  # noqa: PLC0415 - outage client/resource certification cycle.
-            ResourceInspection,
-            inspect_resource,
-        )
-
         self.connection = connection
         self.operation = current_backend_operation()
         self.allowed = {_parse_transition(connection, sql) for step in steps for sql in step}
         self.expected: dict[_TableKey, VerifiedDropResource | None] = {
             _resource_key(resource): resource for resource in originals
         }
-        for table, cluster in owned:
-            resource = inspect_resource(
-                connection,
-                table,
-                cluster,
-                "owned replacement",
-                ResourceInspection(sqls=("SELECT 1",)),
-            )
-            if resource is None:
-                message = "An acknowledged replacement resource is absent before cutover."
-                raise InvalidSqlInputError(message)
+        for resource in owned:
             self.expected[_resource_key(resource)] = resource
         for transition in self.allowed:
             for key in transition.tables:
                 if key not in self.expected:
                     self.expected[key] = None
                     self._require(key)
+
+    def prepare_cleanup(self, sql: str) -> CutoverResources:
+        """Isolate permissions for one certified, discarded generation."""
+        transition = _parse_transition(self.connection, sql)
+        source, destination = transition.tables
+        resource = self.expected.get(source)
+        if transition.operation != "RENAME" or resource is None:
+            message = "No verified replacement artifact is available for cleanup."
+            raise InvalidSqlInputError(message)
+        cleanup = CutoverResources(self.connection, (), (resource,), ())
+        cleanup.expected[destination] = None
+        cleanup.allowed.add(transition)
+        return cleanup
+
+    def cleanup_resource(self, sql: str) -> VerifiedDropResource:
+        _, destination = _parse_transition(self.connection, sql).tables
+        resource = self.expected[destination]
+        if resource is None:
+            message = "The replacement cleanup rename has no verified destination."
+            raise InvalidSqlInputError(message)
+        return resource
 
     def _require(self, key: _TableKey) -> None:
         from .drop_layout import (  # noqa: PLC0415 - outage client/resource certification cycle.

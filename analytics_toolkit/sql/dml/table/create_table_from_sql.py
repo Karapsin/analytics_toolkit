@@ -18,6 +18,7 @@ from analytics_toolkit.sql.dml.ddl_options import (
 )
 from analytics_toolkit.sql.dml.query_input import (
     cached_query_schema,
+    direct_native_query_sql,
     mark_query_input_mutation,
     prepare_generic_query_input,
     query_input_scope,
@@ -468,12 +469,14 @@ def _execute_generic_create_table_from_sql_attempt(
                 connection=options.source_key,
                 backend=options.source_backend,
             )
-            source_schema = cached_query_schema(
-                options.input_resolution
-            ) or inspect_source_query_schema(
-                options.source_backend,
-                source_connection,
-                apply_query_label(options.source_sql, options.query_label),
+            source_schema = (
+                cached_query_schema(options.input_resolution)
+                or options.input_resolution.get("script_source_schema")
+                or inspect_source_query_schema(
+                    options.source_backend,
+                    source_connection,
+                    apply_query_label(options.source_sql, options.query_label),
+                )
             )
             if options.setup_sqls and not options.insert_data:
                 commit_source_setup(get_backend_adapter(options.source_backend), source_connection)
@@ -513,6 +516,9 @@ def _execute_generic_create_table_from_sql_attempt(
                 if options.source_key == options.target_key
                 else {"connection": target_connection}
             )
+            source_guard = options.input_resolution.get("script_source_guard")
+            if source_guard is not None and cached_query_schema(options.input_resolution) is None:
+                source_guard(source_connection)
             prepared = prepare_generic_query_input(
                 options, query_connection_ref, source_schema, target_query_ref
             )
@@ -583,6 +589,11 @@ def _execute_generic_create_table_from_sql_attempt(
                 return None
 
             if prepared is not None and prepared.frozen:
+                prepared.options.input_resolution["publication_ownership"] = ownership
+                prepared.options.input_resolution["publication_empty_target"] = True
+                prepared.options.input_resolution["publication_open_connection"] = (
+                    get_sql_connection
+                )
                 inserted_rows = replay_query_input(prepared, target_query_ref, operation_metadata)
             elif target_adapter.should_insert_create_table_from_sql_directly(
                 source_backend=options.source_backend,
@@ -593,7 +604,9 @@ def _execute_generic_create_table_from_sql_attempt(
                     options.target_backend,
                     target_connection,
                     options.target_table,
-                    options.source_sql,
+                    direct_native_query_sql(prepared)
+                    if prepared is not None
+                    else options.source_sql,
                     target_column_types,
                     query_label=options.query_label,
                 )

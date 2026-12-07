@@ -46,7 +46,7 @@ class _RestartSimulation:
 
     def stop(self, service: str) -> None:
         assert service == "greenplum"
-        assert self.staged_rows == [{"row_id": 1, "value": "1"}]
+        assert self.staged_rows == [{"row_id": 1, "partition_key": 1, "value": "1"}]
         self.running = False
         for connection in self.connections:
             connection.alive = False
@@ -88,8 +88,8 @@ class _RestartSimulation:
                     "gp",
                     ref,
                     table,
-                    ["row_id", "value"],
-                    [(value, str(value))],
+                    ["row_id", "partition_key", "value"],
+                    [(value, 1, str(value))],
                     retry_fn=self.immediate_retry,
                     retry_cnt=kwargs["retry_cnt"],
                     timeout_increment=kwargs["timeout_increment"],
@@ -103,7 +103,7 @@ class _RestartSimulation:
             ref["connection"].close()
 
     def load(self, _alias, _table, frame, **_kwargs) -> None:
-        self.target_rows.extend(frame[["row_id", "value"]].to_dict("records"))
+        self.target_rows.extend(frame[["row_id", "partition_key", "value"]].to_dict("records"))
 
     def read(self, *_args) -> pd.DataFrame:
         return pd.DataFrame(self.target_rows).sort_values("row_id").reset_index(drop=True)

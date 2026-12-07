@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from decimal import Decimal
 
 from analytics_toolkit.sql.backends.ch.reconfigure_ddl import engine_name
 from analytics_toolkit.sql.backends.models import SourceColumn
 
+from tests.conftest import DEFAULT_SQL_CONNECTIONS
 from tests.sql._support.create_from_sql import (
     SOURCE_DESCRIPTION,
     FakeClickHouseClient,
@@ -244,7 +246,8 @@ def test_create_table_from_sql_passes_only_shard_to_cross_backend_transfer(
             return source
         if connection_key == "ch":
             return target
-        raise AssertionError(f"Unexpected connection key: {connection_key}")
+        message = f"Unexpected connection key: {connection_key}"
+        raise AssertionError(message)
 
     def fake_transfer_table(**kwargs: object) -> int:
         transfer_calls.append(kwargs)
@@ -298,7 +301,8 @@ def test_create_table_from_sql_profiles_explicit_cross_backend_schema_before_cre
             return source
         if connection_key == "ch":
             return target
-        raise AssertionError(f"Unexpected connection key: {connection_key}")
+        message = f"Unexpected connection key: {connection_key}"
+        raise AssertionError(message)
 
     def fake_transfer_table(**kwargs: object) -> int:
         transfer_calls.append(kwargs)
@@ -408,7 +412,11 @@ def test_create_table_from_sql_same_clickhouse_delegates_to_adapter_fast_path(
 
 def test_create_table_from_sql_table_schema_overrides_source_types(
     monkeypatch,
+    write_sql_connections,
 ) -> None:
+    configs = deepcopy(DEFAULT_SQL_CONNECTIONS)
+    configs["gp_source"] = deepcopy(configs["gp"])
+    write_sql_connections(configs)
     connection = FakeDbapiConnection(
         description=SOURCE_DESCRIPTION,
         insert_rowcount=3,
@@ -420,9 +428,10 @@ def test_create_table_from_sql_table_schema_overrides_source_types(
     )
 
     inserted_rows = create_module.create_table_from_sql(
-        "gp",
+        "gp_source",
         "sandbox.target_table",
         "select id, amount from source_table",
+        table_db="gp",
         insert_data=True,
         table_schema={"id": "TEXT", "amount": "DOUBLE PRECISION"},
         retry_cnt=1,

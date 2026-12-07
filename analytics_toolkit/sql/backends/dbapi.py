@@ -67,6 +67,11 @@ class DbApiBackendAdapter(BackendAdapter):
             try:
                 cursor.execute(sql)
                 row_count = extract_row_count(cursor)
+                from .gp.native_text_session import (  # noqa: PLC0415 -- optional backend metadata or import cycle.
+                    capture_before_commit,
+                )
+
+                capture_before_commit(connection)
                 if self.commit_commands:
                     connection.commit()
                 return row_count

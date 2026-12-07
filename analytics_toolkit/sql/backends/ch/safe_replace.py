@@ -32,6 +32,7 @@ from .creation_policy import (
 )
 from .ddl import _sql_string_literal, split_ch_table_name_for_distributed_engine
 from .dialect import ClickHouseDialect
+from .drop_layout import require_drop_resource
 from .identifiers import quote_identifier
 from .reconfigure_ddl import distributed_table_parts
 from .reconfigure_execution import (
@@ -219,7 +220,9 @@ def _replace_from_stage(adapter: Any, request: StageFinalizationRequest) -> None
         _replace_from_stage_once(adapter, request)
 
 
-def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) -> None:
+def _replace_from_stage_once(  # noqa: PLR0915 - preflight, publication and recovery share state.
+    adapter: Any, request: StageFinalizationRequest
+) -> None:
     request = _replacement_request(request)
     prepare_replacement_layout(adapter, request)
     token = uuid4().hex[:12]
@@ -256,7 +259,7 @@ def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) ->
     cleanup_tables: list[tuple[str, str | None]] = []
     rollback_sql: list[str] = []
     cutover_steps: list[tuple[str, str]] = []
-    owned_tables: list[tuple[str, str | None]] = []
+    owned_tables: list[VerifiedDropResource] = []
     cutover_resources: CutoverResources | None = None
     try:
         _create_replacement_physical(
@@ -276,6 +279,8 @@ def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) ->
                 on_resource_created=owned_tables.append,
                 original_ddl=observation.identities[-1].ddl,
             )
+        owned_scopes = [(resource.table, resource.cluster) for resource in owned_tables]
+        require_replacement_identity(request.connection, owned_tables, owned_scopes)
         _load_replacement(adapter, request, replacement_physical, data_cluster, data_function)
         _synchronize_replacement(request, replacement_physical, data_cluster, replicated=replicated)
         replacement_rows = _count_rows_on_scope(
@@ -290,7 +295,9 @@ def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) ->
             raise RuntimeError(
                 "ClickHouse replacement row count does not match the staged row count."
             )
-        require_replacement_identity(request.connection, observation.identities, owned_tables)
+        require_replacement_identity(
+            request.connection, (*observation.identities, *owned_tables), owned_scopes
+        )
         if (
             _target_fingerprint(request.connection, physical_target, shard_cluster)
             != observation.fingerprint
@@ -345,7 +352,10 @@ def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) ->
             request.connection,
             rollback_sql,
             exc,
-            recovery_scopes=[*owned_tables, *cleanup_tables],
+            recovery_scopes=[
+                *((resource.table, resource.cluster) for resource in owned_tables),
+                *cleanup_tables,
+            ],
             cutover_journal=[
                 {"sql": statement, "inverse": inverse, "submitted": True, "acknowledged": True}
                 for (statement, inverse), _completed in zip(cutover_steps, rollback_sql)
@@ -360,7 +370,7 @@ def _replace_from_stage_once(adapter: Any, request: StageFinalizationRequest) ->
         raise
 
     record_final_target_rows(final_rows)
-    _drop_completed_replacements(adapter, request.connection, cleanup_tables)
+    _drop_completed_replacements(adapter, request.connection, cleanup_tables, cutover_resources)
 
 
 def _observe_replacement_targets(
@@ -412,25 +422,27 @@ def _replacement_request(request: StageFinalizationRequest) -> StageFinalization
 
 
 def _drop_completed_replacements(
-    adapter: Any, connection: Any, cleanup_tables: Sequence[tuple[str, str | None]]
+    adapter: Any,
+    connection: Any,
+    cleanup_tables: Sequence[tuple[str, str | None]],
+    resources: CutoverResources,
 ) -> bool:
     disposable = []
     for table, cluster in cleanup_tables:
         finished = suffixed_table(table, "__discardable")
+        statement = f"RENAME TABLE {table} TO {finished}{cluster_clause(cluster)}"
         try:
-            with local_sql(connection):
-                execute_reconfiguration_sqls(
-                    adapter,
-                    connection,
-                    [f"RENAME TABLE {table} TO {finished}{cluster_clause(cluster)}"],
-                )
+            cleanup = resources.prepare_cleanup(statement)
+            with cleanup.step(statement), local_sql(connection):
+                execute_reconfiguration_sqls(adapter, connection, [statement])
+            cleanup.acknowledge(statement)
+            disposable.append(cleanup.cleanup_resource(statement))
         except Exception as exc:
             time_print(
                 "ClickHouse replacement completed; cleanup artifact could not be marked "
                 f"discardable and was retained for reconciliation: {table}: {exc}"
             )
             continue
-        disposable.append((finished, cluster))
     _best_effort_drop(adapter, connection, disposable)
     return len(disposable) == len(cleanup_tables)
 
@@ -783,19 +795,25 @@ def _target_fingerprint(
 def _best_effort_drop(
     adapter: Any,
     connection: Any,
-    tables: Sequence[tuple[str | None, str | None]],
+    tables: Sequence[VerifiedDropResource],
 ) -> None:
-    for table, cluster in tables:
-        if table is None:
-            continue
-        try:
-            with local_sql(connection):
-                adapter.execute_command(connection, drop_table_sql(table, cluster))
-        except Exception as exc:  # cleanup is recoverable on the next replacement.
-            time_print(
-                f"Could not remove ClickHouse replacement artifact {table}: {type(exc).__name__}",
-                level="warning",
-            )
+    for resource in tables:
+        _drop_replacement_resource(adapter, connection, resource)
+
+
+def _drop_replacement_resource(
+    adapter: Any, connection: Any, resource: VerifiedDropResource
+) -> None:
+    try:
+        require_drop_resource(connection, resource, sqls=("SELECT 1",))
+        with local_sql(connection):
+            adapter.execute_command(connection, drop_table_sql(resource.table, resource.cluster))
+    except Exception as exc:  # cleanup is recoverable on the next replacement.
+        time_print(
+            f"Could not remove ClickHouse replacement artifact {resource.table}: "
+            f"{type(exc).__name__}",
+            level="warning",
+        )
 
 
 def _cleanup_orphan_replacements(

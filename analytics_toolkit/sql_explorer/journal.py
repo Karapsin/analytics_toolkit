@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -11,6 +13,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from analytics_toolkit.general.logging import _time_print_private
 from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
 from analytics_toolkit.sql.execution.observation import observe_sql
 
@@ -61,7 +64,7 @@ class QueryJournal:
         try:
             callback()
         except Exception as exc:  # noqa: BLE001 -- optional observers cannot break SQL.
-            self.warn(exc)
+            self.metadata_warning(exc)
 
     def alias_directory(self, alias: str) -> Path:
         return self.directory / safe_component(alias)
@@ -73,9 +76,29 @@ class QueryJournal:
             return self._stores[alias]
 
     def warn(self, error: Exception) -> None:
+        if _time_print_private.get():
+            self.metadata_warning(error)
+            return
         with self._lock:
             if not self._warned:
                 self._warning = f"Query journal unavailable: {error}"
+
+    def metadata_warning(self, error: Exception) -> None:
+        """Keep optional metadata failures private without enqueueing a TUI warning."""
+        try:
+            with self._lock:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                path = self.directory / "metadata-diagnostics.jsonl"
+                descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                    stream.write(
+                        json.dumps(
+                            {"time": utc_now(), "type": type(error).__name__, "message": str(error)}
+                        )
+                        + "\n"
+                    )
+        except OSError:
+            pass
 
     def take_warning(self) -> str | None:
         with self._lock:

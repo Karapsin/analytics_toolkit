@@ -7,14 +7,32 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 from analytics_toolkit._sql_statements import terminal_parts
 from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.creation_resources import (
+    require_created_resource,
+    supports_stage_resource_identity,
+)
+from analytics_toolkit.sql.backends.native_copy_execution import (
+    materialize_script_before_checkpoint,
+)
+from analytics_toolkit.sql.backends.native_copy_snapshot import capture_native_snapshot
 from analytics_toolkit.sql.backends.source_script import (
     execute_source_setup,
     source_materialization_sqls,
 )
-from analytics_toolkit.sql.backends.stage_ownership import single_resource_policy
+from analytics_toolkit.sql.backends.stage_ownership import (
+    drop_owned_resource,
+    single_resource_policy,
+)
 from analytics_toolkit.sql.backends.transfer_stage import execute_transfer_materialization
+from analytics_toolkit.sql.backends.trino.created_resources import stage_creation_scope
 from analytics_toolkit.sql.connection.config import get_connection_config
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.ddl.creation_resources import (
+    CreatedTableResource,
+    configuration_digest,
+    scoped_creation_observer,
+    submitted_creation_resource,
+)
 from analytics_toolkit.sql.dml.io.query_writes import (
     _normalize_result_statements,
     _validate_result_query,
@@ -168,10 +186,16 @@ def execute_script_attempt(
     options = cached_query_target(options)
     prepared_input = options.input_resolution.get("prepared_query_input")
     if prepared_input is not None and prepared_input.frozen:
-        return creation._execute_generic_create_table_from_sql_attempt(  # noqa: SLF001
+        result = creation._execute_generic_create_table_from_sql_attempt(  # noqa: SLF001
             options=replace(options, source_sql=prepared_input.options.source_sql, setup_sqls=()),
             target_adapter=target_adapter,
             attempt=attempt,
+        )
+        return _add_script_metadata(
+            result,
+            SqlOperationMetadata(),
+            options.input_resolution.get("script_source_stage"),
+            attempt,
         )
     source_adapter = get_backend_adapter(options.source_backend)
     config = get_connection_config(options.source_key)
@@ -179,7 +203,7 @@ def execute_script_attempt(
     stage: str | None = None
     owned_stages: list[str] = []
     delegated = False
-    result: object = None
+    result = None
     failure: BaseException | None = None
     metadata = SqlOperationMetadata(query_label=options.query_label)
     skipped: object = CONTINUE_CREATE
@@ -212,7 +236,13 @@ def execute_script_attempt(
                 if isinstance(skipped, SqlOperationResult):
                     skipped.metadata.statement_count = len(options.setup_sqls)
             source_sql = source_adapter.prepare_sql(config, options.source_sql)
-            if skipped is CONTINUE_CREATE and options.insert_data:
+            if (
+                skipped is CONTINUE_CREATE
+                and options.insert_data
+                and materialize_script_before_checkpoint(
+                    options.source_backend, same_key=options.source_key == options.target_key
+                )
+            ):
                 stage = _allocate_stage(options, connection)
                 _materialize_source(
                     options,
@@ -245,7 +275,20 @@ def execute_script_attempt(
     result = _finish_source_attempt(
         options, result, failure, (stage, stage in owned_stages), attempt
     )
-    return _add_script_metadata(result, metadata, stage, attempt)
+    script_stage = _native_script_stage(options, stage)
+    options.input_resolution["script_source_stage"] = script_stage
+    return _add_script_metadata(result, metadata, script_stage, attempt)
+
+
+def _native_script_stage(options: CreateTableFromSqlOptions, stage: str | None) -> str | None:
+    if stage is not None:
+        return stage
+    if options.source_key == options.target_key:
+        frozen = options.input_resolution.get("prepared_query_input")
+        native = frozen.options.input_resolution.get("native_checkpoint") if frozen else None
+        if native is not None and native.state.owned_stage_resources:
+            return cast("str", native.state.owned_stage_resources[0][1])
+    return stage
 
 
 def _finish_source_attempt(
@@ -312,13 +355,21 @@ def _cleanup_stage(options: CreateTableFromSqlOptions, stage: str, attempt: int)
             retry_attempt=attempt,
             query_label=options.query_label,
         ):
-            cleanup_stage_table(
-                options.source_backend,
-                connection,
-                stage,
-                query_label=options.query_label,
-                ch_creation_policy=single_resource_policy(options.source_staging_ch_policy),
-            )
+            adapter = get_backend_adapter(options.source_backend)
+            resource = options.input_resolution.get("script_stage_resources", {}).get(stage)
+            if supports_stage_resource_identity(adapter):
+                if resource is None:
+                    message = "Source stage has no verified generation; retaining it."
+                    raise InvalidSqlInputError(message)
+                drop_owned_resource(adapter, connection, resource, logical_stage=stage)
+            else:
+                cleanup_stage_table(
+                    options.source_backend,
+                    connection,
+                    stage,
+                    query_label=options.query_label,
+                    ch_creation_policy=single_resource_policy(options.source_staging_ch_policy),
+                )
     finally:
         creation._close_connection_quietly(  # noqa: SLF001
             connection, connection_key=options.source_key, backend=options.source_backend
@@ -351,9 +402,29 @@ def _materialize_source(
         policy=options.source_staging_ch_policy,
         query_label=options.query_label,
     )
-    execute_transfer_materialization(adapter, options.source_backend, connection, create_sql)
-    if on_resource_created is not None:
-        on_resource_created(stage)
+
+    def capture(resource: CreatedTableResource) -> None:
+        options.input_resolution.setdefault("script_stage_resources", {})[stage] = resource
+        options.input_resolution["script_source_stage"] = stage
+        if on_resource_created is not None:
+            on_resource_created(stage)
+
+    requested = CreatedTableResource(
+        stage,
+        options.source_backend,
+        connection_key=options.source_key,
+        configuration_digest=configuration_digest(options.source_key),
+    )
+    with stage_creation_scope(), scoped_creation_observer(capture), submitted_creation_resource(
+        requested
+    ):
+        execute_transfer_materialization(adapter, options.source_backend, connection, create_sql)
+    resource = options.input_resolution.get("script_stage_resources", {}).get(stage)
+    if supports_stage_resource_identity(adapter):
+        if resource is None:
+            message = "Source stage has no verified generation; retaining it."
+            raise InvalidSqlInputError(message)
+        require_created_resource(adapter, connection, resource)
     if populate_sql is not None:
         adapter.after_create_table(
             connection,
@@ -362,3 +433,30 @@ def _materialize_source(
             ch_creation_policy=options.source_staging_ch_policy,
         )
         execute_transfer_materialization(adapter, options.source_backend, connection, populate_sql)
+    _remember_source_snapshot(options, connection, stage, resource)
+
+
+def _remember_source_snapshot(
+    options: CreateTableFromSqlOptions, connection: Any, stage: str, resource: Any
+) -> None:
+    from . import (  # noqa: PLC0415 -- selected script schema boundary.
+        create_table_from_sql as creation,
+    )
+
+    adapter = get_backend_adapter(options.source_backend)
+    query = f"SELECT * FROM {stage}"  # noqa: S608 -- generated owned stage identifier.
+    schema = cast("Any", creation).inspect_source_query_schema(
+        options.source_backend, connection, query
+    )
+    columns = tuple(column.name for column in schema)
+    receipt = capture_native_snapshot(adapter, connection, stage, columns, options.query_label)
+    options.input_resolution["script_source_schema"] = schema
+
+    def require_snapshot(current: Any) -> None:
+        require_created_resource(adapter, current, resource)
+        actual = capture_native_snapshot(adapter, current, stage, columns, options.query_label)
+        if actual != receipt:
+            message = "Script source checkpoint content changed before consumption."
+            raise InvalidSqlInputError(message)
+
+    options.input_resolution["script_source_guard"] = require_snapshot

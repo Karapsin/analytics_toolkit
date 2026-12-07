@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
+from analytics_toolkit.general.logging import _private_time_print
 from analytics_toolkit.sql.execution.cancellation import cancel_scope_queries
 
 if TYPE_CHECKING:
@@ -14,6 +15,12 @@ if TYPE_CHECKING:
 
     from .completion import MetadataProvider
     from .journal import QueryJournal
+
+
+@_private_time_print()
+def warn_metadata(journal: Any, error: Exception) -> None:
+    if journal is not None:
+        getattr(journal, "metadata_warning", journal.warn)(error)
 
 
 class JournalMetadataProvider:
@@ -82,6 +89,7 @@ class JournalMetadataProvider:
         )
 
 
+@_private_time_print()
 def cancel_metadata(
     scope: SqlCancellationScope,
     journal: QueryJournal | None,
@@ -91,5 +99,12 @@ def cancel_metadata(
 ) -> None:
     if journal is not None and not scope.aliases:
         return
-    with journal.action(alias, backend, "cancel") if journal else nullcontext():
-        cancel(scope)
+    try:
+        capture = _private_time_print(
+            on_error=lambda message: warn_metadata(journal, RuntimeError(message))
+        )
+        action = journal.action(alias, backend, "cancel") if journal else nullcontext()
+        with capture, action:
+            cancel(scope)
+    except Exception as exc:  # noqa: BLE001 -- background cancellation cannot reach the TUI.
+        warn_metadata(journal, exc)

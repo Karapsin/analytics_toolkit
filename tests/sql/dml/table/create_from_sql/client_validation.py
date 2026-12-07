@@ -1,4 +1,4 @@
-"""ClickHouse query replay validates the actual selected native encoder."""
+"""Cross-alias ClickHouse query replay validates the selected native encoder."""
 
 from __future__ import annotations
 
@@ -23,11 +23,14 @@ from tests.sql._support.query_client_validation import (
 from tests.sql.backends.ch._support.network_transport import encode_normalized
 
 
-def public_query(*, source="analytics.events", drop=True, retry_cnt=1, **kwargs):
+def public_query(
+    *, source="analytics.events", drop=True, retry_cnt=1, source_db="ch_source", **kwargs
+):
     return sql.create_table(
         "ch",
         "analytics.events",
         sql=f"SELECT payload FROM {source}",
+        source_db=source_db,
         insert_data=True,
         drop_if_exists=drop,
         ch_distributed_table=False,
@@ -50,7 +53,7 @@ def test_query_server_sql_copy_never_constructs_client_codecs(
     )
     observe_client_factories(monkeypatch, client, forbid=True)
 
-    result = public_query(source="analytics.source", drop=False)
+    result = public_query(source="analytics.source", drop=False, source_db="ch")
 
     assert result.rows is None
     assert client.events == ["create", "server_copy"]
@@ -167,9 +170,10 @@ def test_frozen_query_invalid_last_object_is_rejected_before_live_ddl(
 
     with pytest.raises(ValueError, match=r"ClickHouse|Object|encoder") as error:
         create.create_table_from_sql(
-            "ch",
+            "ch_source",
             "analytics.events",
             "SELECT payload FROM analytics.events",
+            table_db="ch",
             table_schema={"payload": "Object('json')"},
             drop_target_if_exists=True,
             ch_distributed_table=False,
@@ -232,7 +236,12 @@ def test_frozen_empty_query_preserves_empty_creation_without_client_codecs(
     assert record["client_validation_driver"] is None
     assert record["client_validation_certified_count"] == 0
     assert len(client.scans) == 1
-    assert client.events == ["scan", "input_complete", "drop", "create"]
+    assert [event for event in client.events if event != "client_factory"] == [
+        "scan",
+        "input_complete",
+        "drop",
+        "create",
+    ]
     assert client.rows == client.bound_rows == client.wire_columns == []
     assert any("`payload` Object('json')" in statement for statement in client.commands)
 
@@ -251,9 +260,10 @@ def test_frozen_query_unsupported_selected_native_codec_is_rejected_before_live_
 
     with pytest.raises(ValueError, match=r"ClickHouse|authoritative|[Uu]nsupported|native"):
         create.create_table_from_sql(
-            "ch",
+            "ch_source",
             "analytics.events",
             "SELECT payload FROM analytics.events",
+            table_db="ch",
             table_schema={"payload": native_type},
             drop_target_if_exists=True,
             ch_distributed_table=False,
@@ -275,9 +285,10 @@ def test_frozen_native_query_resolves_bigint_to_the_actual_server_column_before_
     observe_client_factories(monkeypatch, client)
 
     result = create.create_table_from_sql(
-        "ch",
+        "ch_source",
         "analytics.events",
         "SELECT payload FROM analytics.events",
+        table_db="ch",
         table_schema={"payload": "BIGINT"},
         drop_target_if_exists=True,
         ch_distributed_table=False,
@@ -373,9 +384,10 @@ def test_query_client_capability_plans_do_not_import_sdk_or_scan_values(
 
     monkeypatch.setattr(builtins, "__import__", no_sdk_import)
     plan = create.create_table_from_sql(
-        "ch",
+        "ch_source",
         "analytics.events",
         "SELECT payload FROM analytics.events",
+        table_db="ch",
         table_schema={"payload": "Object('json')"},
         drop_target_if_exists=True,
         ch_distributed_table=False,

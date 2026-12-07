@@ -25,23 +25,27 @@ def insert_dataframe_batch(
             on_progress(0)
         return
     if getattr(connection, "is_native_transport", False):
+        from .native_insert_rows import (  # noqa: PLC0415 -- native codec cycle.
+            dataframe_rows as native_dataframe_rows,
+        )
+
         columns = list(batch.columns)
         connection.insert(
             table=table_name,
-            data=[
-                normalize_typed_row(columns, row, target_column_types, native_transport=True)
-                for row in batch.itertuples(index=False, name=None)
-            ],
+            data=native_dataframe_rows(batch, target_column_types),
             column_names=columns,
             column_type_names=column_type_names(columns, target_column_types),
         )
     else:
-        normalized_batch = normalize_typed_batch(batch, target_column_types, native_transport=False)
-        connection.insert_df(
+        from .prepared_insert import http_rows  # noqa: PLC0415 -- HTTP codec initialization.
+        from .validation_rows import dataframe_rows  # noqa: PLC0415 -- shared SDK row geometry.
+
+        connection.insert(
             table=table_name,
-            df=normalized_batch,
+            data=http_rows(list(batch.columns), dataframe_rows(batch), target_column_types),
             column_names=list(batch.columns),
         )
+
     if on_progress is not None:
         on_progress(len(batch))
 
@@ -63,21 +67,22 @@ def normalize_typed_batch(
     *,
     native_transport: bool | None = None,
 ) -> pd.DataFrame:
-    normalized = normalize_batch(batch)
     if not column_types:
-        return normalized
+        return normalize_batch(batch)
     return _object_dataframe(
         [
             [
                 _normalize_typed_scalar(
-                    value, column_types.get(column_name, ""), native_transport=native_transport
+                    normalize_scalar(_normalize_nullable_scalar(value)),
+                    column_types.get(column_name, ""),
+                    native_transport=native_transport,
                 )
-                for value in normalized.iloc[:, index]
+                for value in batch.iloc[:, index]
             ]
-            for index, column_name in enumerate(normalized.columns)
+            for index, column_name in enumerate(batch.columns)
         ],
-        list(normalized.columns),
-        normalized.index,
+        list(batch.columns),
+        batch.index,
     )
 
 

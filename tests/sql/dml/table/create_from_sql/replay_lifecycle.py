@@ -1,4 +1,4 @@
-"""Acknowledged data replay releases query input while accepting duplicate effects."""
+"""Cross-alias acknowledged replay releases input while accepting duplicate effects."""
 
 from __future__ import annotations
 
@@ -39,9 +39,10 @@ def test_public_query_replay_success_releases_checkpoint_after_real_outage_ack_l
     paths = track_spools(monkeypatch)
     try:
         result = create.create_table_from_sql(
-            "ch",
+            "ch_source",
             "analytics.events",
             "SELECT payload FROM analytics.events",
+            table_db="ch",
             table_schema={"payload": "Int64"},
             drop_target_if_exists=True,
             retry_cnt=2,
@@ -49,7 +50,7 @@ def test_public_query_replay_success_releases_checkpoint_after_real_outage_ack_l
             return_metadata=True,
         )
 
-        assert result.rows is None
+        assert result.rows == 2
         assert result.metadata.inserted_rows == 2
         assert result.metadata.data_write_replay_possible is True
         assert client.insert_attempts == 2

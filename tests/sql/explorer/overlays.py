@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 from analytics_toolkit.sql_explorer import app as app_module
 from analytics_toolkit.sql_explorer.app import ResultTable, SqlEditor, SqlExplorerApp
 from analytics_toolkit.sql_explorer.completion import CompletionRequest, CompletionResult
@@ -168,6 +169,8 @@ def test_escape_toggles_editor_command_and_skips_results() -> None:
             application.show_dataframe(pd.DataFrame({"x": [1]}))
             table = application.query_one(ResultTable)
 
+            # This checks pane navigation, independently of a startup debounce.
+            application._dismiss_completion(application.active_workspace)
             editor.focus()
             await pilot.press("escape")
             assert application.focused is command
@@ -179,6 +182,33 @@ def test_escape_toggles_editor_command_and_skips_results() -> None:
             assert application.focused is command
             await pilot.press("escape")
             assert application.focused is editor
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("result_kind", ["table", "message"])
+def test_escape_from_results_closes_editor_popup_and_moves_to_command(result_kind: str) -> None:
+    async def exercise() -> None:
+        application = SqlExplorerApp(FakeSession())
+        async with application.run_test() as pilot:
+            await pilot.pause()
+            workspace = application.active_workspace
+            if result_kind == "table":
+                application.show_dataframe(pd.DataFrame({"x": [1]}))
+            else:
+                application.show_message("No rows changed.")
+            result = workspace.result_table if result_kind == "table" else workspace.result_message
+            workspace.editor.focus()
+            workspace.completion_menu.open(("select", "show"))
+            await pilot.press("f6")
+            assert application.focused is result
+            assert workspace.completion_menu.suggestions == ("select", "show")
+
+            await pilot.press("escape")
+            assert application.focused is workspace.command_input
+            assert workspace.completion_menu.suggestions == ()
+            await pilot.press("escape")
+            assert application.focused is workspace.editor
 
     asyncio.run(exercise())
 

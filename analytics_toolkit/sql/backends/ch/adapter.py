@@ -16,7 +16,9 @@ from analytics_toolkit.sql.backends.base import (
 from analytics_toolkit.sql.connection.errors import ClickHouseClusterTopologyError
 
 from . import column_names as _column_names
+from . import column_stream as _column_stream
 from . import create_table_from_sql as _create_from_sql
+from . import discarded_results as _discarded_results
 from . import identifiers as _identifiers
 from . import insert as _insert
 from . import key_literals as _key_literals
@@ -33,6 +35,8 @@ from . import transfer_cleanup as _cleanup
 from . import upsert as _upsert
 from . import write_preflight as _write_preflight
 from .config import AIRFLOW_EXTRA_FIELDS, validate_connection
+from .dialect import ClickHouseDialect
+from .native_insert_rows import insert_rows_payload as _insert_rows_payload
 
 StageTargetTableRequest = _StageTargetTableRequest
 
@@ -45,6 +49,7 @@ class ClickHouseAdapter(BackendAdapter):
     normalize_source_temporal_batch = _source_temporals.normalize_source_temporal_batch
     validate_connection = validate_connection
     get_table_column_names = _column_names.get_table_column_names
+    get_table_column_names_metadata = _column_names.get_table_column_names_metadata
     get_writable_table_column_types = _column_names.get_writable_table_column_types
     validate_existing_dataframe_insert_columns = (
         _column_names.validate_existing_dataframe_insert_columns
@@ -56,6 +61,7 @@ class ClickHouseAdapter(BackendAdapter):
     backend: BackendName = "ch"
     display_name = "ClickHouse"
     sqlglot_dialect = "clickhouse"
+    create_ddl_dialect = ClickHouseDialect
     identifier_quote = "`"
     quote_identifier = staticmethod(_identifiers.quote_identifier)
     supports_transactions = False
@@ -83,6 +89,8 @@ class ClickHouseAdapter(BackendAdapter):
     create_table_from_sql_fast_path = _create_from_sql.create_table_from_sql_fast_path
     uses_create_table_from_sql_fast_path = _create_from_sql.uses_create_table_from_sql_fast_path
     read_columns = _operations.read_columns
+    iter_read_columns = _column_stream.iter_read_columns
+    requires_eager_read = _column_stream.requires_eager_read
     _read_columns_impl = _operations.read_columns_impl
 
     def build_connection_config(self, connection_key: str, raw_config: dict[str, Any]) -> Any:
@@ -473,9 +481,10 @@ class ClickHouseAdapter(BackendAdapter):
     ) -> Any:
         del gp_break_query, gp_commit_each_statement
         from analytics_toolkit.general import time_print
-        from analytics_toolkit.sql.dml.io.execute_read import _execute_setup_statements
-        from analytics_toolkit.sql.dml.io.execute_sql import _maybe_print_query
-        from analytics_toolkit.sql.execution.query_timing import run_timed_query
+        from analytics_toolkit.sql.dml.io.execute_read import (
+            _execute_setup_statements,
+            _read_connection_result,
+        )
 
         time_print(
             f"Executing {max(len(statements) - 1, 0)} setup statement(s) and reading final query",
@@ -486,15 +495,14 @@ class ClickHouseAdapter(BackendAdapter):
                 connection,
                 statements[:-1],
                 connection_type=self.backend,
-                execute_statement=lambda client, statement: client.command(statement),
+                execute_statement=lambda client, statement: _discarded_results.execute_setup(
+                    self, client, statement
+                ),
                 print_queries=print_queries,
                 progress=progress,
             )
-            _maybe_print_query(statements[-1], print_queries, split_preview=True)
-            return run_timed_query(
-                self.backend,
-                lambda: self._query_dataframe(connection, statements[-1]),
-                phase="read",
+            return _read_connection_result(
+                connection, statements[-1], self.backend, print_queries=print_queries
             )
         except Exception:
             time_print(f"Failed SQL:\n{statements[-1]}", backend=self.backend)
@@ -603,12 +611,7 @@ class ClickHouseAdapter(BackendAdapter):
     ) -> None:
         connection.insert(
             table=table_name,
-            data=_insert.normalize_rows(
-                columns,
-                rows,
-                column_types,
-                native_transport=bool(getattr(connection, "is_native_transport", False)),
-            ),
+            data=_insert_rows_payload(connection, columns, rows, column_types),
             column_names=list(columns),
             column_type_names=_insert.column_type_names(columns, column_types),
         )

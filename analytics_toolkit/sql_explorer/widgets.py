@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from rich.style import Style
     from textual import events
     from textual.app import ComposeResult
+    from textual.strip import Strip
 
     from .app import SqlExplorerApp
     from .statements import ExplorerExecutionPlan
@@ -554,49 +555,74 @@ class CompletionMenu(OptionList):
     """Cursor-adjacent SQL completion overlay."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "close", "Close completion", show=False),
+        Binding("escape", "dismiss", "Close completion", show=False),
         Binding("enter", "accept", "Accept completion", show=False),
     ]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.suggestions: tuple[str, ...] = ()
+        self._completion_content_width = 0
+        self.user_highlight = False
 
     @property
     def is_open(self) -> bool:
         return self.styles.display != "none"
 
     def open(self, suggestions: tuple[str, ...]) -> None:
+        self.user_highlight = False
         self.suggestions = suggestions
         self.clear_options()
         self.add_options(suggestions)
+        self._completion_content_width = self.scrollable_content_region.width
         self.highlighted = 0 if suggestions else None
         self.styles.display = "block" if suggestions else "none"
         self.styles.height = min(12, len(suggestions) + 2)
+
+    def render_line(self, y: int) -> Strip:
+        # Textual caches rows added while hidden at width zero. Layout can
+        # paint the newly visible list before its queued Resize invalidates
+        # those rows, so rebuild at the actual width before that first paint.
+        width = self.scrollable_content_region.width
+        if width != self._completion_content_width:
+            self._completion_content_width = width
+            self._refresh_lines()
+        return super().render_line(y)
 
     def move_highlight(self, offset: int) -> None:
         if not self.suggestions:
             return
         current = self.highlighted if self.highlighted is not None else 0
+        self.user_highlight = True
         self.highlighted = max(0, min(current + offset, len(self.suggestions) - 1))
 
     def selected_suggestion(self) -> str | None:
-        if self.highlighted is None:
+        if self.highlighted is None or not 0 <= self.highlighted < len(self.suggestions):
             return None
         return self.suggestions[self.highlighted]
 
     def action_close(self) -> None:
         from .workspace import workspace_for  # noqa: PLC0415 -- avoids widget import cycle.
 
+        focused = self.has_focus
+        self.user_highlight = False
+        self.highlighted = None
         self.styles.display = "none"
         self.suggestions = ()
         workspace = workspace_for(self)
+        workspace.completion_candidate_details = {}
         workspace.completion_allow_empty_columns = False
         cast("SqlExplorerApp", self.app)._cancel_completion_request(workspace)  # noqa: SLF001
-        workspace.editor.focus()
+        if focused and workspace is cast("SqlExplorerApp", self.app).active_workspace:
+            workspace.editor.focus()
 
     def action_accept(self) -> None:
         cast("SqlExplorerApp", self.app).action_complete()
+
+    def action_dismiss(self) -> None:
+        from .workspace import workspace_for  # noqa: PLC0415 -- avoids widget import cycle.
+
+        cast("SqlExplorerApp", self.app)._dismiss_completion(workspace_for(self))  # noqa: SLF001
 
 
 class FindReplaceBar(Vertical):

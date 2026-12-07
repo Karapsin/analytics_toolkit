@@ -72,7 +72,10 @@ class SqlExplorerWorkspace(Vertical):
         self.saved_text = ""
         self.completion: CompletionCoordinator | None = None
         self.completion_context: CompletionContext | None = None
+        self.completion_catalog_scope: tuple[object, ...] | None = None
+        self.completion_menu_scope: tuple[object, ...] | None = None
         self.completion_candidates: tuple[str, ...] = ()
+        self.completion_candidate_details: dict[str, tuple[str, str]] = {}
         self.completion_requested_text: str | None = None
         self.completion_cursor: tuple[int, int] | None = None
         self.completion_epoch = 0
@@ -81,6 +84,14 @@ class SqlExplorerWorkspace(Vertical):
         self.metadata_notice_text: str | None = None
         self.find_notice_active = False
         self.completion_allow_empty_columns = False
+        self.completion_automatic = False
+        self.completion_auto_timer: Any = None
+        self.completion_auto_generation = 0
+        self.completion_rank_generation = 0
+        self.completion_rank_pending = False
+        self.completion_auto_signature: tuple[str, tuple[int, int]] | None = None
+        self.completion_auto_handled_signature: tuple[str, tuple[int, int]] | None = None
+        self.completion_dismissed_signature: tuple[str, tuple[int, int]] | None = None
         self.create_table_draft: dict[str, Any] = {}
         self.last_focused: Widget | None = None
         self.closing = False

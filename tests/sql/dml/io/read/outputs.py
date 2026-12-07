@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from tests.sql._support.fakes import FakeDbapiConnection
+from tests.sql._support.read_columns import column_stream
 
 read_sql_module = importlib.import_module("analytics_toolkit.sql.dml.io.read_sql")
 sql_module = importlib.import_module("analytics_toolkit.sql")
@@ -34,6 +35,9 @@ class ColumnClickHouseClient:
     def query(self, sql: str, **kwargs: Any) -> ColumnClickHouseResult:
         self.query_calls.append((sql, kwargs))
         return self.result
+
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        return column_stream(self.query(sql, column_oriented=True, **kwargs))
 
     def query_df(self, sql: str) -> pd.DataFrame:
         del sql
@@ -314,7 +318,7 @@ def test_read_dict_logs_direct_backend_failures(
         message = "direct column read failed"
         raise RuntimeError(message)
 
-    monkeypatch.setattr(adapter, "_read_columns_impl", fail_read)
+    monkeypatch.setattr(adapter, "iter_read_columns", fail_read)
 
     with pytest.raises(RuntimeError, match="direct column read failed"):
         sql_module.read("gp", "select 1", retry_cnt=1, output_type="dict")

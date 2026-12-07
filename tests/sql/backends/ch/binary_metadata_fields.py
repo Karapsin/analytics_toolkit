@@ -63,6 +63,9 @@ def test_native_binary_string_reads_keep_metadata_identity_and_user_bytes_separa
                 "cluster",
                 "clusterallreplicas",
             }:
+                arguments = source.this.expressions
+                if len(arguments) == 2 and isinstance(arguments[1], exp.Anonymous):
+                    continue  # The inner view's system table is inspected separately.
                 _cluster, database, _table, _extra = cluster_arguments(source.this, "db")
             metadata = metadata or database == "system"
         result = original(client, statement, **kwargs)

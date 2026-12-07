@@ -77,6 +77,11 @@ later chunk failed, restarting the operation can repeat it. Acknowledgement loss
 can also repeat a fully accepted write. Optional metadata reports whether replay
 was possible; it does not certify exactly-once delivery.
 
+Retaining a data checkpoint after a lost acknowledgement does not itself stop
+data-write retries. Explicit non-retryable markers and uncertain structural
+cutovers still stop replay, and permanent native errors remain permanent through
+sanitized stage-load wrappers.
+
 Connection and cursor close failures are reported alongside the primary error
 and cannot replay successful work or replace its original exception. Semantic
 finalization failures remain errors. Toolkit-managed uncertain structural

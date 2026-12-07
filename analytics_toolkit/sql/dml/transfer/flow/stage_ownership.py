@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends import get_backend_adapter
-from analytics_toolkit.sql.backends.creation_resources import supports_created_resource_identity
+from analytics_toolkit.sql.backends.creation_resources import (
+    supports_created_resource_identity,
+    supports_stage_resource_identity,
+)
 from analytics_toolkit.sql.backends.stage_ownership import drop_owned_resource
 from analytics_toolkit.sql.dml.transfer.runtime.models import TransferSliceRowCount
 
@@ -23,7 +26,9 @@ if TYPE_CHECKING:
     )
 
 
-def stage_creation_callbacks(state: Any, backend: str | None = None) -> dict[str, Any]:
+def stage_creation_callbacks(
+    state: Any, backend: str | None = None, *, native_identity: bool = False
+) -> dict[str, Any]:
     candidate: list[str] = []
 
     def visible(name: str) -> None:
@@ -34,7 +39,11 @@ def stage_creation_callbacks(state: Any, backend: str | None = None) -> dict[str
         state.owned_stage_resources.append((name, candidate[-1]))
 
     callbacks: dict[str, Any] = {"on_stage_candidate": visible, "on_resource_created": owned}
-    if backend is not None and supports_created_resource_identity(get_backend_adapter(backend)):
+    adapter = get_backend_adapter(backend) if backend is not None else None
+    if adapter is not None and (
+        supports_created_resource_identity(adapter)
+        or (native_identity and supports_stage_resource_identity(adapter))
+    ):
         state.scoped_stage_ownership_requested = True
         if not hasattr(state, "owned_stage_scoped_resources"):
             state.owned_stage_scoped_resources = []
@@ -55,6 +64,9 @@ def cleanup_acknowledged_stages(
     scoped = getattr(state, "owned_stage_scoped_resources", [])
     identity_required = supports_created_resource_identity(
         get_backend_adapter(options.to_db_backend)
+    ) or (
+        getattr(state, "scoped_stage_ownership_requested", False)
+        and supports_stage_resource_identity(get_backend_adapter(options.to_db_backend))
     )
     if identity_required:
         scoped_names = {resource.name for resource, _stage in scoped}

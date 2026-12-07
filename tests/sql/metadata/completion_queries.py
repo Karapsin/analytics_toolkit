@@ -88,7 +88,7 @@ def test_clickhouse_completion_uses_literal_prefixes_and_database_names(
     )
 
 
-def test_cache_prefix_expiry_and_repeated_metadata_requests() -> None:
+def test_complete_namespace_cache_filters_prefixes_without_expiry_or_repeated_reads() -> None:
     provider = FakeProvider()
     coordinator = CompletionCoordinator("gp", "gp", provider=provider)
     request = CompletionRequest("gp", "gp", "table", "sample")
@@ -97,14 +97,26 @@ def test_cache_prefix_expiry_and_repeated_metadata_requests() -> None:
         coordinator.enqueue(request, on_success=lambda result: done.set())
         assert done.wait(2)
         assert coordinator.cached(replace(request, prefix="sample_o")) == ("sample_one",)
-        assert coordinator.cached(replace(request, prefix="sam")) is None
+        assert coordinator.cached(replace(request, prefix="sam")) == (
+            "sample_one",
+            "sample_two",
+            "sampletable_one",
+            "sampletable_two",
+        )
         done.clear()
         coordinator.enqueue(request, on_success=lambda result: done.set())
         assert done.wait(2)
         assert len(provider.table_calls) == 1
-        entry = coordinator._cache[request.cache_key]
-        coordinator._cache[request.cache_key] = replace(entry, created_at=entry.created_at - 61)
-        assert coordinator.cached(request) is None
+        namespace_key = replace(request, prefix="").cache_key
+        entry = coordinator._cache[namespace_key]
+        coordinator._cache[namespace_key] = replace(entry, created_at=entry.created_at - 61)
+        assert coordinator.cached(request) == (
+            "sample_one",
+            "sample_two",
+            "sampletable_one",
+            "sampletable_two",
+        )
+        assert provider.table_calls == [("", "public", None)]
         coordinator.invalidate_tables()
         assert coordinator.snapshot()[0] == 0
     finally:

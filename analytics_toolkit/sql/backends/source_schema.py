@@ -31,8 +31,11 @@ def inspect_dbapi_source_schema(
 
 
 def inspect_clickhouse_source_schema(connection: Any, query: str) -> list[SourceColumn]:
-    result = connection.query(f"DESCRIBE TABLE ({strip_query_semicolon(query)})")
-    rows = getattr(result, "result_rows", None) or []
+    from .ch.native_metadata import native_metadata_rows  # noqa: PLC0415 -- selected backend only.
+
+    rows = native_metadata_rows(
+        connection, f"DESCRIBE TABLE ({strip_query_semicolon(query)})", text_columns=(0, 1)
+    )
     return [
         SourceColumn(name=str(row[0]), native_type=str(row[1]) if len(row) > 1 else None)
         for row in rows

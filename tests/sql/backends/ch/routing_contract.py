@@ -178,7 +178,7 @@ def test_replica_inspection_keeps_dotted_database_as_one_identity(outage: Any) -
     cluster.tables[("h1", "db.dot.events")].rows = [(42,)]
     result = sql.read("ch", "SELECT id FROM `db.dot`.events", retry_cnt=1)
     assert result.id.tolist() == [42]
-    queries = [query for query in cluster.queries if "system, replicas" in query]
+    queries = [query for query in cluster.queries if "FROM system.replicas" in query]
     assert queries
     assert all("database = 'db.dot'" in query and "table = 'events'" in query for query in queries)
 

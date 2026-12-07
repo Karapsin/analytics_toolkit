@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from threading import Event
 
 import pandas as pd
 import pytest
 import sqlglot
 from analytics_toolkit.sql.backends.metadata import (
+    GP_CURRENT_SCHEMA_QUERY,
     GP_PARTITION_CAPABILITIES_QUERY,
     build_gp_completion_query,
 )
@@ -24,7 +26,7 @@ def _metadata_reader(monkeypatch, table_name, *, prefix=None, other_name=None):
     fetched = Event()
     table_queries = []
     prefix = table_name[:3] if prefix is None else prefix
-    table_query = build_gp_completion_query(None, prefix, "none")
+    table_query = build_gp_completion_query("public", "", "none")
     names = [table_name] if other_name is None else [table_name, other_name]
 
     def read(connection_key, query, **kwargs):
@@ -33,6 +35,8 @@ def _metadata_reader(monkeypatch, table_name, *, prefix=None, other_name=None):
         assert kwargs["query_label"].startswith("sql_explorer metadata=")
         if query == GP_PARTITION_CAPABILITIES_QUERY:
             return pd.DataFrame({"partition_catalog": ["none"]})
+        if query == GP_CURRENT_SCHEMA_QUERY:
+            return pd.DataFrame({"schema_name": ["public"]})
         if query == "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name":
             return pd.DataFrame({"schema_name": ["public"]})
         assert query == table_query
@@ -47,6 +51,7 @@ def _metadata_reader(monkeypatch, table_name, *, prefix=None, other_name=None):
 
 async def _complete_table(table_name, prelude, warm_cache, fetched):
     session = FakeSession()
+    session.settings = replace(session.settings, aggressive_autocomplete=False)
     app = SqlExplorerApp(session)
     async with app.run_test() as pilot:
         workspace = app.active_workspace

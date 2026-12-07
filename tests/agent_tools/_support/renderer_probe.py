@@ -173,13 +173,13 @@ def probe(output: Path, profile: str) -> int:
         report["distribution"] = wheel_identity(wheels[0])
         report["distribution"]["path"] = str(wheels[0].relative_to(output))
         install = [python, "-m", "pip", "install", "--report", str(output / "install.json")]
-        if profile == "py39-min":
-            install.extend(["-c", "constraints/py39-min.txt"])
+        if profile == "py310-min":
+            install.extend(["-c", "constraints/py310-min.txt"])
         install.extend(
             [
                 "-e",
                 ".[tui,datalens]",
-                "pytest==8.3.5" if profile == "py39-min" else "pytest",
+                "pytest==8.3.5" if profile == "py310-min" else "pytest",
                 "Pillow>=10,<13",
                 str(wheels[0]),
             ]
@@ -256,7 +256,7 @@ def collect_current(output: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--profile", choices=("py39-min", "py39-latest"), default="py39-latest")
+    parser.add_argument("--profile", choices=("py310-min", "py310-latest"), default="py310-latest")
     parser.add_argument("--inspect-installed", action="store_true")
     parser.add_argument("--collect-current", action="store_true")
     arguments = parser.parse_args()

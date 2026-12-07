@@ -12,7 +12,7 @@ from . import parameters as _parameters
 from .bindings import parameterized_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     import pandas as pd
 from analytics_toolkit.sql.execution.cursor_cleanup import cursor_scope
@@ -33,7 +33,7 @@ def insert_dataframe_batch(
     query_label: str | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> None:
-    rows = list(batch.itertuples(index=False, name=None))
+    rows = batch.itertuples(index=False, name=None)
     insert_rows(
         adapter,
         connection,
@@ -53,7 +53,7 @@ def insert_rows(
     connection: Any,
     table_name: str,
     columns: Sequence[str],
-    rows: Sequence[Sequence[Any]],
+    rows: Iterable[Sequence[Any]],
     *,
     target_column_types: dict[str, str] | None = None,
     trino_insert_chunk_size: int | None = None,
@@ -142,7 +142,7 @@ def iter_dataframe_rows(
 
 def iter_row_values(
     columns: Sequence[str],
-    rows: Sequence[Sequence[Any]],
+    rows: Iterable[Sequence[Any]],
     target_column_types: dict[str, str] | None,
 ) -> Iterator[tuple[Any, ...]]:
     for row in rows:

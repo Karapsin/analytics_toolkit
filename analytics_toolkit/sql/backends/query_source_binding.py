@@ -29,9 +29,14 @@ def query_may_read_target(query: str, target: str, backend: str) -> bool:
                     # Table functions may hide a target reference. A complete
                     # frozen read remains safe without inventing a binding.
                     return True
-                identity = TableIdentifier.parse(
-                    source.sql(dialect=sqlglot_dialect(backend)), backend
+                reference = exp.Table(
+                    **{
+                        key: value.copy()
+                        for key, value in source.args.items()
+                        if key in {"catalog", "db", "this"} and value is not None
+                    }
                 )
+                identity = TableIdentifier.parse(reference.sql(dialect=dialect), backend)
                 overlap = min(len(identity.parts), len(destination.parts))
                 if identity.parts[-overlap:] == destination.parts[-overlap:]:
                     return True

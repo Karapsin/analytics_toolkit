@@ -425,12 +425,21 @@ def test_native_failures_hide_values_and_keep_deterministic_resource_evidence(ph
         assert "USAGE" in str(error)
 
 
-@pytest.mark.parametrize("code", ["08006", "40001", "53100", "55P03"])
+@pytest.mark.parametrize("code", ["08006", "40001", "55P03"])
 def test_native_transient_failures_keep_automatic_replay_eligible(code):
     with pytest.raises(NativeAssignmentError) as caught, native_assignment_errors("population"):
         raise _DatabaseError(code)
     assert caught.value.analytics_toolkit_sql_retry_safe
     assert not is_non_retryable_sql_error(caught.value)
+
+
+@pytest.mark.parametrize("code", ["53100", "53200", "53400"])
+def test_native_resource_failures_preserve_the_permanent_sqlstate_stop_policy(code):
+    with pytest.raises(NativeAssignmentError) as caught, native_assignment_errors("population"):
+        raise _DatabaseError(code)
+    assert caught.value.sqlstate == code
+    assert is_non_retryable_sql_error(caught.value)
+    assert _SECRET not in str(caught.value)
 
 
 @pytest.mark.parametrize("kind", [TypeError, ValueError])

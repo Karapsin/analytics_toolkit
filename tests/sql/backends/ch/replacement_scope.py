@@ -38,7 +38,7 @@ def replacement_context(monkeypatch, write_sql_connections):
     configure_conversion(write_sql_connections)
     config = get_connection_config("ch")
     state = ReplacementScopeState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     connection = state.open(config)
     try:
         yield state, connection, config.ddl_defaults.regular
@@ -79,7 +79,7 @@ def _known_facade_scope(monkeypatch, write_sql_connections, original, desired):
     state.clusters["core_alias"] = state.clusters["core"]
     if original == "core":
         state._create(state.remote, state.host_tables[state.coordinator][_TARGET].create.copy())
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     connection = state.open(config)
     try:
         layout = inspect_existing_layout(

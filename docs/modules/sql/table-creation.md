@@ -24,11 +24,22 @@ destructive step instead of returning guessed DROP SQL.
 ## Query-Based Creation
 
 Query-based creation reads the source query's native column metadata and maps it
-to the target backend. It can create an empty target table or create and insert
+to the target backend. When source and target have the same configured
+`db_key`, row payloads stay inside the database: type conversion and validation
+use native SQL rather than Python profiling. Self-reading replacements and
+value-dependent explicit schema conversions first populate an owned typed
+checkpoint in `transfer_staging_schema`. If this setting is missing, the
+operation fails before changing the target; there is no Python-row fallback.
+Metadata, row counts and acknowledgements may still be returned to Python.
+ It can create an empty target table or create and insert
 the query result. Cross-backend inserts use the staging and conversion machinery
 of [sql.transfer](functions/transfer.md). If Python
 already owns the rows, [sql.load_df](functions/load_df.md) is usually the
 simpler workflow.
+
+Replacement-source checks resolve physical table identifiers independently of
+their SQL aliases. Aliased joins, quoted names and CTE aliases keep their original
+bindings and the same conservative pre-mutation snapshot safeguards.
 
 Greenplum native types, including domains, are validated by assignment into an
 owned typed checkpoint when their rules cannot be proved locally. This completes
@@ -41,14 +52,15 @@ validation pending without materializing data.
 The `sql` input also accepts setup statements followed by a final `SELECT`,
 including CTE queries. Setup runs on the source connection before the final
 query's schema is inspected. The default `insert_data=False` creates an empty
-target. With `insert_data=True`, a script materializes its final query once per
-attempt into an owned table in the source connection's `transfer_staging_schema`.
+target. With `insert_data=True`, a script materializes its final query into an
+owned table in the source connection's `transfer_staging_schema`.
 Schema inspection and insertion both read that stage, including cross-database
 inserts, and the operation removes the stage afterward. The staging setting is
 required for script insertion; single-query inputs retain their existing paths.
 
-Each retry reruns setup and uses a fresh stage, so setup statements should
-tolerate replay. User-created setup tables remain user-owned. A source-stage
+After source certification, a publication retry can reuse the same checkpoint.
+Earlier retries can rerun setup and create a fresh stage, so setup statements
+should tolerate replay. User-created setup tables remain user-owned. A source-stage
 cleanup failure stops retries. `dry_run` and `return_sql` show the ordered steps
 without running setup; `only_generate_sql` rejects multi-statement scripts.
 
@@ -57,8 +69,8 @@ native type signatures reported by Trino, including arrays, maps, rows, type
 parameters, and nested combinations. Cross-backend creation continues to map
 types to the target backend's portable representations.
 
-Each SQL-source retry uses fresh source and target connections and repeats
-metadata inspection. A cross-backend insert delegates with one inner transfer
+SQL-source retries open fresh connections as needed. A retry without a certified
+checkpoint repeats metadata inspection. A cross-backend insert delegates with one inner transfer
 attempt so retries remain bounded by `retry_cnt`. Partial targets owned by a
 failed attempt are removed before another attempt; a cleanup failure stops the
 workflow rather than risking duplicate rows. Deterministic Trino type-mismatch

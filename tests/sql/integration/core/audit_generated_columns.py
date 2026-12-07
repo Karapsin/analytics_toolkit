@@ -115,10 +115,7 @@ def test_noninsertable_computed_columns_are_rejected_before_clearing_rows(
     with monkeypatch.context() as operations:
         operations.setattr(adapter, "execute_command", record_command)
         operations.setattr(adapter, "insert_dataframe_batch", record_insert)
-        with pytest.raises(
-            ValueError,
-            match=r"^Incoming column\(s\) cannot be inserted explicitly: computed$",
-        ):
+        with pytest.raises(ValueError) as failure:  # noqa: PT011 -- exact message checked below.
             sql.load_df(
                 alias,
                 table,
@@ -127,6 +124,7 @@ def test_noninsertable_computed_columns_are_rejected_before_clearing_rows(
                 retry_cnt=1,
                 query_label=_label("computed-column-reject"),
             )
+        assert str(failure.value) == "Incoming column(s) cannot be inserted explicitly: computed"
     assert commands == []
     assert inserts == []
     assert _computed_rows(alias, table) == seeded_rows

@@ -48,6 +48,7 @@ class RecordingCursor:
         self.executed: list[tuple[str, Any]] = []
         self.closed = False
         self.description = [("value",)]
+        self._fetch_offset = 0
 
     def __enter__(self) -> RecordingCursor:  # noqa: PYI034
         return self
@@ -57,12 +58,18 @@ class RecordingCursor:
 
     def execute(self, sql: str, params: Any = None) -> None:
         self.executed.append((sql, params))
+        self._fetch_offset = 0
         if self.fail_on is not None and self.fail_on in sql:
             message = "query failed"
             raise RuntimeError(message)
 
     def fetchall(self) -> list[tuple[Any, ...]]:
         return self.rows
+
+    def fetchmany(self, size: int) -> list[tuple[Any, ...]]:
+        result = self.rows[self._fetch_offset : self._fetch_offset + size]
+        self._fetch_offset += len(result)
+        return result
 
     def fetchone(self) -> tuple[Any, ...] | None:
         return self.rows[0] if self.rows else None
@@ -77,7 +84,7 @@ class RecordingConnection:
         self.commits = 0
         self.rollbacks = 0
 
-    def cursor(self) -> RecordingCursor:
+    def cursor(self, **_kwargs: Any) -> RecordingCursor:
         return self.cursor_instance
 
     def commit(self) -> None:

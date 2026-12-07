@@ -57,8 +57,11 @@ def test_journal_filter_search_preview_and_open_preserve_editor(tmp_path: Path) 
             "gp", "gp", "user", user_sql="select * from public.orders", source_file="orders.sql"
         ):
             observed_connection(Driver()).execute("select * from public.orders LIMIT 201")
-        with session.journal.action("gp", "gp", "background", context={"kind": "schema"}):
-            observed_connection(Driver()).execute("SHOW SCHEMAS")
+        for origin in ("background", "metadata", "cancel"):
+            with session.journal.action("gp", "gp", origin, context={"kind": "schema"}):
+                observed_connection(Driver()).execute("SHOW SCHEMAS")
+        with session.journal.action("gp", "gp", "internal"):
+            observed_connection(Driver()).execute("SELECT id FROM export_source")
         application = SqlExplorerApp(session)
         async with application.run_test(size=(150, 45)) as pilot:
             original = application.active_workspace
@@ -76,7 +79,9 @@ def test_journal_filter_search_preview_and_open_preserve_editor(tmp_path: Path) 
             await pilot.click("#journal-filter")
             await wait_for_ui_workers(pilot, screen.workers)
             await pilot.pause()
-            assert len(screen.records) == 2
+            assert sum(record["origin"] == "user" for record in screen.records) == 1
+            assert sum(record["origin"] == "internal" for record in screen.records) == 1
+            assert {record["origin"] for record in screen.records} == {"user", "internal"}
             search = screen.query_one("#journal-search", Input)
             search.value = "orders"
             await pilot.pause()
@@ -114,8 +119,8 @@ def test_empty_journal_command_and_internal_open(tmp_path: Path) -> None:
             assert screen.query_one("#journal-more", Button).disabled
             await pilot.press("ctrl+f")
             assert application.focused is screen.query_one("#journal-search")
-            with session.journal.action("gp", "gp", "background"):
-                observed_connection(Driver()).execute("SHOW SCHEMAS")
+            with session.journal.action("gp", "gp", "internal"):
+                observed_connection(Driver()).execute("SELECT id FROM export_source")
             await pilot.click("#journal-filter")
             await pilot.pause()
             await wait_for_ui_workers(pilot, screen.workers)
@@ -123,7 +128,7 @@ def test_empty_journal_command_and_internal_open(tmp_path: Path) -> None:
             screen.query_one("#journal-list", OptionList).focus()
             await pilot.press("enter")
             await pilot.pause()
-            assert application.active_workspace.editor.text == "SHOW SCHEMAS"
+            assert application.active_workspace.editor.text == "SELECT id FROM export_source"
             assert session.executed == []
 
     asyncio.run(exercise())

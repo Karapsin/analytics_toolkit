@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import MethodType
 from typing import Any
 
+from numpy import integer
+
 from analytics_toolkit.sql.connection.validation import validation_remaining
 
 from .exact_temporal import datetime_from_seconds, timestamp_from_ticks, timestamp_ticks
@@ -99,23 +101,45 @@ def _datetime_write(column: Any, items: Any, nulls_map: Any = None) -> None:
         )
 
 
+class _PythonIntegerItems:
+    """Expose NumPy integers as Python scalars to the driver's wide integer encoder."""
+
+    def __init__(self, items: Any) -> None:
+        self._items = items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, index: int) -> Any:
+        value = self._items[index]
+        return int(value) if isinstance(value, integer) else value
+
+
 def _prepare_column(column: Any) -> Any:
     from clickhouse_driver.columns.datetimecolumn import (  # noqa: PLC0415
         DateTime64Column,
         DateTimeColumn,
     )
     from clickhouse_driver.columns.floatcolumn import FloatColumn  # noqa: PLC0415
+    from clickhouse_driver.columns.intcolumn import LargeIntColumn  # noqa: PLC0415
     from clickhouse_driver.columns.mapcolumn import MapColumn  # noqa: PLC0415
 
-    if isinstance(column, DateTime64Column):
-        column.after_read_items = MethodType(_datetime_items, column)
-    elif isinstance(column, DateTimeColumn):
-        column.after_read_items = MethodType(_datetime_seconds_items, column)
+    if isinstance(column, DateTimeColumn):
+        decode = (
+            _datetime_items if isinstance(column, DateTime64Column) else _datetime_seconds_items
+        )
+        column.after_read_items = MethodType(decode, column)
+        column.before_write_items = MethodType(_datetime_write, column)
     elif isinstance(column, FloatColumn):
         column.after_read_items = MethodType(_float_items, column)
-    if isinstance(column, DateTimeColumn):
-        column.before_write_items = MethodType(_datetime_write, column)
-    if isinstance(column, MapColumn):
+    elif isinstance(column, LargeIntColumn):
+        encode = column.to_quads
+
+        def to_quads(items: Any, count: int) -> Any:
+            return encode(_PythonIntegerItems(items), count)
+
+        column.to_quads = to_quads
+    elif isinstance(column, MapColumn):
         column.read_items = MethodType(_map_items, column)
     for attribute in ("nested_column", "key_column", "value_column"):
         child = getattr(column, attribute, None)

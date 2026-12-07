@@ -111,7 +111,7 @@ class Client:
                 return None
         return self.metadata.rows(statement)
 
-    def query(self, sql, settings=None):
+    def query(self, sql, settings=None, **_driver_options):
         self.queries.append(sql)
         self.query_settings.append(settings)
         statement = strip_query_label(sql)

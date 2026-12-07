@@ -38,7 +38,7 @@ from tests.sql._support.reconfigure import (
 _TTL_COLUMNS = (
     "(id UInt64 DEFAULT 7 COMMENT 'id TTL stays text', "
     "ts DateTime('UTC') DEFAULT toDateTime('2099-01-01 00:00:00', 'UTC') "
-    "TTL ts + INTERVAL 1 DAY COMMENT 'ts comment')"
+    "COMMENT 'ts comment' TTL ts + INTERVAL 1 DAY)"
 )
 _LOCAL_TTL_DDL = (
     f"CREATE TABLE analytics.local_events {_TTL_COLUMNS} ENGINE=MergeTree "

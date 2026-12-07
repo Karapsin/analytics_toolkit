@@ -78,17 +78,22 @@ def test_public_read_rejects_unverifiable_live_replication_identity(
             message = "SELECT denied for system.zookeeper"
             raise ProgrammingError(message)
         result = original(client, statement, **kwargs)
-        value, owner = result.result_rows[0]
+        routed = "clusterAllReplicas" in statement
+        prefix = result.result_rows[0][:-2]
+        value, owner = result.result_rows[0][-2:]
         if fault == "missing":
             rows = []
         elif fault == "malformed":
-            rows = [("unsupported-active-identity", owner)]
+            rows = [(*prefix, "unsupported-active-identity", owner)]
         elif fault == "wrong_server":
-            rows = [("UUID_'00000000-0000-0000-0000-000000000001'", owner)]
+            rows = [(*prefix, "UUID_'00000000-0000-0000-0000-000000000001'", owner)]
         elif fault == "not_ephemeral":
-            rows = [(value, 0)]
+            rows = [(*prefix, value, 0)]
         elif fault == "fractional_session":
-            rows = [(value, 1.25)]
+            rows = [(*prefix, value, 1.25)]
+        elif routed:
+            rows = [*result.result_rows]
+            rows[-1] = (*rows[-1][:-1], rows[-1][-1] + 1)
         else:
             rows = [(value, owner + (1 if client.host == "h2" else 0))]
         return Result(rows)
@@ -114,12 +119,26 @@ def test_public_logical_statistics_reject_unshared_keeper_namespaces(
         server.close()
 
 
+@pytest.mark.parametrize("permuted", [False, True])
 def test_public_logical_statistics_certify_shared_keeper_replica_identity(
-    outage: Any, monkeypatch: Any
+    outage: Any,
+    monkeypatch: Any,
+    permuted: bool,
 ) -> None:
     cluster = _keeper_boundary(outage, separate=False)
     for host in ("h1", "h2"):
         cluster.tables[(host, "db.events_shard")].rows = [(9,)]
+    original = Client.query
+
+    def query(client: Any, statement: str, **kwargs: Any) -> Any:
+        result = original(client, statement, **kwargs)
+        if "system.replicas" in statement and "clusterAllReplicas" in statement:
+            rows = [(3 - row[0], *row[1:]) for row in result.result_rows]
+            return Result(rows, result.column_names, result.column_types)
+        return result
+
+    if permuted:
+        monkeypatch.setattr(Client, "query", query)
     server = install_statistics_boundary(monkeypatch, cluster)
     try:
         result = sql.show_tables("ch", schema="db", table_name="events_shard")

@@ -216,7 +216,7 @@ def test_parquet_arrow_conversion_normalizes_uuid_values() -> None:
     assert table == {"id": ["00000000-0000-0000-0000-000000000001", None]}
 
 
-def test_parquet_arrow_conversion_preserves_timezone_in_iso_text() -> None:
+def test_parquet_arrow_conversion_preserves_timezone_in_trino_timestamp_text() -> None:
     batch = models_module.RowBatch(
         columns=["event_ts"],
         rows=[(pd.Timestamp("2026-01-01 03:04:05.123456", tz="UTC"),)],
@@ -229,7 +229,7 @@ def test_parquet_arrow_conversion_preserves_timezone_in_iso_text() -> None:
     )
 
     assert table.column("event_ts").type == pa.string()
-    assert table.to_pydict() == {"event_ts": ["2026-01-01T03:04:05.123456+00:00"]}
+    assert table.to_pydict() == {"event_ts": ["2026-01-01 03:04:05.123456 UTC"]}
 
 
 def test_parquet_arrow_conversion_types_all_null_columns() -> None:

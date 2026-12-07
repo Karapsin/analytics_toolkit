@@ -146,13 +146,8 @@ def _observe_recovery(app, workspace, coordinator, monkeypatch):
             failed.set()
 
     def complete(tab_id, origin=None):
-        was_incomplete = workspace.metadata_incomplete_notice
         receive_complete(tab_id, origin)
-        if (
-            tab_id == workspace.tab_id
-            and was_incomplete
-            and not workspace.metadata_incomplete_notice
-        ):
+        if tab_id == workspace.tab_id and observed_errors and not coordinator.metadata_incomplete:
             recovered.set()
 
     monkeypatch.setattr(app, "_receive_metadata_error", error)
@@ -187,8 +182,8 @@ def test_two_tab_background_error_and_recovery_keep_the_actual_producer_after_al
             assert first.completion is not original
             release.set()
             await asyncio.wait_for(failed.wait(), 10)
-            assert second.metadata_incomplete_notice
-            assert "Metadata is incomplete" in str(second.query_one("#notice").renderable)
+            assert not second.metadata_incomplete_notice
+            assert "Metadata is incomplete" not in str(second.query_one("#notice").renderable)
             assert str(first.query_one("#notice").renderable) == switched_notice
             assert not first.metadata_incomplete_notice
             app._metadata_state_from_thread(
@@ -200,6 +195,8 @@ def test_two_tab_background_error_and_recovery_keep_the_actual_producer_after_al
             assert str(first.query_one("#notice").renderable) == switched_notice
             assert not first.metadata_incomplete_notice
             healthy[0], now[0] = True, 160.0
+            discoveries["gp"].ledger.request_retry([("schema", "", "")])
+            discoveries["gp"]._pending_scopes.add(("schema", "", ""))
             discoveries["gp"].invalidate()
             await asyncio.wait_for(recovered.wait(), 10)
             assert str(second.query_one("#notice").renderable) == ""

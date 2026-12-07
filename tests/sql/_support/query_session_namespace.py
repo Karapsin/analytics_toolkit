@@ -99,8 +99,8 @@ def install_session_query(monkeypatch):
 
     for module in (create, adaptive_input, attempt, transfer_retry, query_native_assignment):
         monkeypatch.setattr(module, "get_sql_connection", connect)
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )

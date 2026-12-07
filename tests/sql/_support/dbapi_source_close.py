@@ -5,6 +5,7 @@ from __future__ import annotations
 from analytics_toolkit.sql.backends import execution_outcome
 from analytics_toolkit.sql.dml.transfer.io import source
 from analytics_toolkit.sql.dml.transfer.runtime import retry
+from analytics_toolkit.sql.execution import retry_cleanup
 
 from tests.sql._support.adaptive_transfer import Connection, Scenario, attempt, install
 
@@ -48,7 +49,7 @@ class SourceConnection(Connection):
         self.close_calls = 0
         self.rollback_calls = 0
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         cursor = SourceCursor(self)
         self.cursors.append(cursor)
         return cursor
@@ -102,7 +103,7 @@ def install_source_close(monkeypatch, phase):
 
     monkeypatch.setattr(attempt, "get_sql_connection", connect)
     monkeypatch.setattr(retry, "get_sql_connection", connect)
-    for module in (source, execution_outcome):
+    for module in (source, execution_outcome, retry_cleanup):
         monkeypatch.setattr(
             module, "time_print", lambda message, **_kwargs: state.messages.append(message)
         )

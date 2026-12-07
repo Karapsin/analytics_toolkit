@@ -11,7 +11,7 @@ from analytics_toolkit.sql.backends.type_resolution import parse_native_type
 from analytics_toolkit.sql.dml.transfer.runtime import retry as transfer_retry
 from sqlglot import exp, parse_one
 
-from tests.sql._support.created_gp_relations import locked_relation
+from tests.sql._support.created_gp_relations import is_relation_catalog_query, locked_relation
 from tests.sql._support.gp_relation_identity import relation_identity_metadata
 from tests.sql._support.load_encoded_values import _EncodedCursor
 from tests.sql._support.load_table import load_df_module
@@ -167,7 +167,7 @@ class TemporalCursor(TransferCursor):
         text = statement.decode("utf-8") if isinstance(statement, bytes) else statement
         super().execute(text, params)
         database = self.connection.database
-        if locked_relation(text) is not None:
+        if locked_relation(text) is not None or is_relation_catalog_query(text):
             self.connection.insert_pending = False
             return
         parsed = database._ddl_schema_prefix(text)

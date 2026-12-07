@@ -27,7 +27,10 @@ class _CodecEndpoint:
 
     def insert(self, **kwargs: Any) -> None:
         assert kwargs["column_names"] == ["address"]
-        assert kwargs["column_type_names"] == [self.spec]
+        if self.is_native_transport:
+            assert kwargs["column_type_names"] == [self.spec]
+        else:
+            assert "column_type_names" not in kwargs
         self._encode([row[0] for row in kwargs["data"]])
 
     def insert_df(self, **kwargs: Any) -> None:

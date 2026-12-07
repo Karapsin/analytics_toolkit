@@ -31,7 +31,9 @@ def test_public_transfer_sql_stage_plan_uses_runtime_sql_namespace(
         pytest.fail("A dry transfer must not open a database connection")
 
     for selected in {"gp", backend}:
-        monkeypatch.setattr(get_backend_adapter(selected), "open_connection", unexpected_connection)
+        monkeypatch.setitem(
+            vars(get_backend_adapter(selected)), "open_connection", unexpected_connection
+        )
 
     plan = sql.transfer(
         "gp",

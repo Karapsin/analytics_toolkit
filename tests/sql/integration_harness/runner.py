@@ -3,10 +3,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import types
+from dataclasses import replace
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.ch.outage_client import OutageClient
 from analytics_toolkit.sql.connection import get_connection_config
 
 from release_routines import sql_integration
@@ -14,6 +18,12 @@ from tests.sql.integration import conftest as integration_conftest
 from tests.sql.integration._support import resources as integration_resources
 from tests.sql.integration.auth import auth as integration_auth
 from tests.sql.integration.auth import negative as integration_auth_negative
+from tests.sql.integration.core import (
+    audit_encoded_values,
+    audit_pair_scope,
+    audit_transfer_constraints,
+    clickhouse_cluster_routing,
+)
 
 
 @pytest.mark.parametrize(
@@ -31,9 +41,55 @@ def test_canonical_clickhouse_alias_selects_integration_driver(
 
     assert connections["ch"]["driver"] == driver
     assert connections["ch"]["port"] == port
+    assert "cluster_routing" not in connections["ch"]
     assert connections["ch_source"] == connections["ch"]
     assert connections["ch_target"] == connections["ch"]
     assert connections["ch_limited"]["driver"] == "http"
+
+
+def test_clickhouse_empty_transfer_fixture_alters_both_definitions_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submitted: list[tuple[str, str, int]] = []
+
+    def execute(alias: str, statement: str, *, retry_cnt: int) -> None:
+        submitted.append((alias, statement, retry_cnt))
+
+    monkeypatch.setattr(clickhouse_cluster_routing.sql, "execute", execute)
+    clickhouse_cluster_routing._add_column_omitted_from_empty_transfer("integration.target")
+
+    column = (
+        "ADD COLUMN IF NOT EXISTS retained_value Nullable(String) DEFAULT 'retained' "
+        "COMMENT 'preserve empty truncate column metadata'"
+    )
+    on_cluster = "ON CLUSTER integration_replicated_cluster"
+    assert submitted == [
+        ("ch", f"ALTER TABLE integration.target_shard {on_cluster} {column}", 1),
+        ("ch", f"ALTER TABLE integration.target {on_cluster} {column}", 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("driver", "environment", "published_port"),
+    [
+        ("http", "SQL_INTEGRATION_CLICKHOUSE_REPLICA_PORT", 18124),
+        ("native", "SQL_INTEGRATION_CLICKHOUSE_REPLICA_NATIVE_PORT", 19002),
+    ],
+)
+def test_direct_clickhouse_replica_uses_its_disposable_loopback_port(
+    monkeypatch: pytest.MonkeyPatch, driver: str, environment: str, published_port: int
+) -> None:
+    config = replace(
+        get_connection_config("ch"), host="clickhouse-replica", driver=driver, secure=False
+    )
+    monkeypatch.delenv(environment, raising=False)
+    assert integration_conftest._clickhouse_loopback(config) == replace(
+        config, host="127.0.0.1", port=published_port
+    )
+    monkeypatch.setenv(environment, "29002")
+    assert integration_conftest._clickhouse_loopback(config).port == 29002
+    with pytest.raises(RuntimeError, match="outside the disposable stack"):
+        integration_conftest._clickhouse_loopback(replace(config, host="unlisted-host"))
 
 
 @pytest.mark.parametrize(
@@ -164,6 +220,37 @@ def test_airflow_plain_http_trino_route_never_uses_basic_auth_password() -> None
     assert parsed.password is None
 
 
+@pytest.mark.parametrize(("driver", "selected_port"), [("http", 38123), ("native", 39000)])
+def test_parallel_integration_uses_only_its_configured_loopback_endpoints(
+    monkeypatch: pytest.MonkeyPatch, driver: str, selected_port: int
+) -> None:
+    monkeypatch.setenv("SQL_INTEGRATION_TRINO_PORT", "38080")
+    monkeypatch.setenv("SQL_INTEGRATION_CLICKHOUSE_PORT", "38123")
+    monkeypatch.setenv("SQL_INTEGRATION_CLICKHOUSE_NATIVE_PORT", "39000")
+    monkeypatch.setenv("SQL_INTEGRATION_GREENPLUM_PORT", "35432")
+    monkeypatch.setenv("SQL_INTEGRATION_MINIO_PORT", "39001")
+    uris = integration_auth._airflow_connection_uris(
+        clickhouse_driver=driver, include_greenplum=True
+    )
+    assert {alias: urlsplit(uri).port for alias, uri in uris.items()} == {
+        "airflow_trino": 38080,
+        "airflow_ch": selected_port,
+        "airflow_gp": 35432,
+    }
+    assert all(urlsplit(uri).hostname == "127.0.0.1" for uri in uris.values())
+    assert urlsplit(uris["airflow_trino"]).password is None
+    assert (urlsplit(uris["airflow_ch"]).query == "driver=native") == (driver == "native")
+    environment = sql_integration._test_environment(
+        include_greenplum=True,
+        profile="auth",
+        run_id="parallel-test",
+        fault_group=None,
+        clickhouse_driver=driver,
+    )
+    assert environment["AWS_ENDPOINT_URL"] == "http://127.0.0.1:39001"
+    assert environment["AWS_ENDPOINT_URL_S3"] == environment["AWS_ENDPOINT_URL"]
+
+
 def test_dedicated_https_trino_basic_route_retains_authentication(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -245,6 +332,93 @@ def test_iceberg_integration_namespaces_are_preseeded() -> None:
         integration_conftest._integration_connections()["trino"]["s3_transfer_staging_schema"]
         == "hive.default"
     )
+
+
+def test_trino_integration_fixture_can_write_hive_and_bind_typed_partitions() -> None:
+    hive_catalog = sql_integration.INTEGRATION_DIR / "trino" / "catalog" / "hive.properties"
+    assert "hive.non-managed-table-writes-enabled=true" in hive_catalog.read_text(encoding="utf-8")
+    template = integration_conftest._integration_connections()["trino"][
+        "upsert_partition_drop_sql_template"
+    ]
+    statements = get_backend_adapter("trino").build_drop_upsert_partition_sqls(
+        "iceberg.integration.sample",
+        partition_column="event_date",
+        partition_values=[date(2026, 4, 1), datetime(2026, 4, 1)],  # noqa: DTZ001 -- naive target.
+        trino_partition_drop_sql_template=template,
+    )
+    assert statements == [
+        "DELETE FROM iceberg.integration.sample WHERE \"event_date\" = DATE '2026-04-01'",
+        'DELETE FROM iceberg.integration.sample WHERE "event_date" = '
+        "TIMESTAMP '2026-04-01 00:00:00.000000'",
+    ]
+
+
+def test_clickhouse_integration_observer_submits_the_command_once(monkeypatch) -> None:
+    submitted = []
+    raw_command = submitted.append
+    client = OutageClient(types.SimpleNamespace(command=raw_command), types.SimpleNamespace())
+    adapter = get_backend_adapter("ch")
+    monkeypatch.setitem(vars(adapter), "open_connection", lambda: client)
+    monkeypatch.setattr(
+        OutageClient, "command", lambda connection, sql: connection._client.command(sql)
+    )
+
+    with monkeypatch.context() as patch:
+        observed = audit_pair_scope._observe_target_commands(patch)
+        adapter.open_connection().command("ALTER TABLE disposable")
+        assert observed == ["ALTER TABLE disposable"]
+        assert client._client.command is raw_command
+
+    assert submitted == ["ALTER TABLE disposable"]
+    assert "command" not in vars(client)
+
+
+def test_target_create_observer_covers_greenplum_transactional_creation(monkeypatch) -> None:
+    submitted = []
+    resource = object()
+    adapter = types.SimpleNamespace(
+        execute_command=lambda _connection, statement: submitted.append(statement)
+    )
+
+    def execute_owned(_adapter, _connection, statement, owned_resource):
+        submitted.append(statement)
+        return owned_resource
+
+    creation_identity = audit_encoded_values.creation_identity
+    monkeypatch.setattr(creation_identity, "execute_created_table", execute_owned)
+    observed = audit_encoded_values._observe_target_creates(monkeypatch, adapter)
+    plain = "CREATE TABLE plain_target (id BIGINT)"
+    owned = "CREATE TABLE owned_target (id BIGINT)"
+    read = "SELECT 1"
+    adapter.execute_command(None, plain)
+    assert creation_identity.execute_created_table(adapter, None, owned, resource) is resource
+    adapter.execute_command(None, read)
+
+    assert observed == [plain, owned]
+    assert submitted == [plain, owned, read]
+
+
+def test_transfer_observer_follows_clickhouse_column_streams(monkeypatch) -> None:
+    adapter = get_backend_adapter("ch")
+    batches = [("column names",), (1,)]
+    monkeypatch.setattr(adapter, "execute_command", lambda *_args: None)
+    monkeypatch.setattr(adapter, "iter_read_columns", lambda *_args: iter(batches))
+    live, snapshot = "integration.source_rows", "integration.snapshot_rows"
+    materialize = f"CREATE TABLE {snapshot} AS SELECT id FROM {live}"
+    snapshot_query = f"SELECT id FROM {snapshot}"
+    live_query = f"SELECT id FROM {live}"
+
+    with audit_transfer_constraints._observe_transfer(
+        monkeypatch, "gp", live, "public.target_rows"
+    ) as observed:
+        adapter.execute_command(None, materialize)
+        assert list(adapter.iter_read_columns(None, snapshot_query)) == batches
+        observed.assert_snapshot_used_once()
+        assert list(adapter.iter_read_columns(None, live_query)) == batches
+
+    assert observed.materializations == [materialize]
+    assert observed.streams == [snapshot_query, live_query]
+    assert observed.live_reads == [live_query]
 
 
 def test_integration_connections_explicitly_activate_loopback_file(tmp_path: Path) -> None:

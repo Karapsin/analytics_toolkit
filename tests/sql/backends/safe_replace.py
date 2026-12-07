@@ -590,8 +590,8 @@ def test_clickhouse_replace_helpers_cover_local_clusters_and_cleanup_failures() 
 
     ch_safe_replace._best_effort_drop(
         _FailingAdapter(),
-        _ChConnection(),
-        [(None, None), ("sandbox.target", None)],
+        connection,
+        ch_safe_replace.capture_replacement_identity(connection, [("sandbox.target", None)]),
     )
 
 

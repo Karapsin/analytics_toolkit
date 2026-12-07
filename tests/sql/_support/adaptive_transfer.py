@@ -409,7 +409,7 @@ def install_capped_keyed_replay(
         scenario.unexpected_driver_opens.append(config.connection_key)
         return counts.open(config.connection_key)
 
-    monkeypatch.setattr(adapter, "open_connection", unexpected_open)
+    monkeypatch.setitem(vars(adapter), "open_connection", unexpected_open)
     return counts
 
 

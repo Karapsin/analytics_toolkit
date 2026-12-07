@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 
+import pandas as pd
 import pytest
+from analytics_toolkit import sql
 from textual.app import ScreenStackError
 
 from agent_tools import (
@@ -372,6 +375,19 @@ def test_headless_capture_exports_real_application_frame(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     rendered = []
+    monkeypatch.setattr(sql, "read", lambda *_args, **_kwargs: pd.DataFrame())
+    create_scene = sql_explorer_visual_capture.create_scene
+
+    def unobscured_editor(*args: Any) -> Any:
+        application = create_scene(*args)
+        # This export-format check needs the SQL row visible; default-on menu
+        # composition has its own real-startup capture regression.
+        application.session.settings = replace(
+            application.session.settings, aggressive_autocomplete=False
+        )
+        return application
+
+    monkeypatch.setattr(sql_explorer_visual_capture, "create_scene", unobscured_editor)
     monkeypatch.setattr(
         sql_explorer_visual_capture, "_write_png", lambda svg, path: rendered.append((svg, path))
     )
@@ -379,7 +395,7 @@ def test_headless_capture_exports_real_application_frame(
     png = tmp_path / "scene.png"
     asyncio.run(
         sql_explorer_visual_capture.capture_scene(
-            "editor-ready", evidence, mcp_server.REPO_ROOT / sql_explorer_visual.MANIFEST, png
+            "query-running", evidence, mcp_server.REPO_ROOT / sql_explorer_visual.MANIFEST, png
         )
     )
     assert json.loads(evidence.read_text())["ok"] is True

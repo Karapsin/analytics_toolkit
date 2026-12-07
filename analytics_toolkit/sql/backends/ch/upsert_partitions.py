@@ -38,6 +38,7 @@ class PartitionSelector:
 
     expression_sql: str
     column_types: tuple[tuple[str, str], ...]
+    tuple_is_single_field: bool = False
 
 
 def _native_type(native: str) -> str:
@@ -99,7 +100,12 @@ def build_partition_selector(
     for node in expression.walk():
         node.comments = None
     types = tuple((name, _native_type(native)) for name, native in column_types.items())
-    return PartitionSelector(expression.sql(dialect=ClickHouseDialect), types)
+    # ClickHouse expands the explicit top-level tuple in PARTITION BY into
+    # separate fields. A column or function that produces a tuple is one field.
+    tuple_is_single_field = not isinstance(expression.unnest(), (exp.Tuple, exp.Struct))
+    return PartitionSelector(
+        expression.sql(dialect=ClickHouseDialect), types, tuple_is_single_field
+    )
 
 
 def target_partition_sql(selector: PartitionSelector, alias: str) -> str:

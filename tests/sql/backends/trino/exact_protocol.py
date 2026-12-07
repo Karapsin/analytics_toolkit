@@ -378,6 +378,7 @@ def test_exact_protocol_error_and_empty_pages_preserve_sdk_probe_errors_and_clos
         (("TIME(9) WITH TIME ZONE",), False),
         (("TIME(12) WITH TIME ZONE",), False),
         (("MAP(VARCHAR, BIGINT)",), False),
+        (("BIGINT", "BIGINT", "BIGINT", "VARCHAR"), False),
         (("DATE",), True),
         (("ARRAY(DATE)",), True),
         (("ROW(day DATE)",), True),

@@ -11,7 +11,10 @@ from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends import get_backend_adapter
 from analytics_toolkit.sql.backends.query_source_binding import query_may_read_target
 from analytics_toolkit.sql.connection.config import get_connection_config
-from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.connection.errors import (
+    ClickHouseClusterUnavailableError,
+    InvalidSqlInputError,
+)
 from analytics_toolkit.sql.core.type_resolution import native_candidates
 from analytics_toolkit.sql.ddl.drop_planning import apply_pending_creation_drop
 from analytics_toolkit.sql.ddl.ownership import (
@@ -28,6 +31,7 @@ from analytics_toolkit.sql.dml.query_input import (
     query_input_scope,
     replay_query_input,
 )
+from analytics_toolkit.sql.execution.backend_options import current_backend_operation
 from analytics_toolkit.sql.execution.labels import apply_query_label
 from analytics_toolkit.sql.execution.operation_runner import tracked_sql_operation
 from analytics_toolkit.sql.execution.plans import SqlOperationMetadata, SqlOperationResult, SqlPlan
@@ -48,6 +52,7 @@ from .create_table_as import (
 from .creation_policy import build_policy_create_sqls
 from .layout import inspect_existing_layout
 from .lifecycle import build_drop_ch_creation_policy_table_sqls
+from .outage_context import server_side_copy
 from .policy_drop import execute_policy_target_drop
 from .query_population import populate_acknowledged_target
 from .query_source_scope import query_overlaps_layout
@@ -59,6 +64,7 @@ if TYPE_CHECKING:
 legacy: Any = importlib.import_module("analytics_toolkit.sql.backends.ch.create_table_as")
 
 
+@server_side_copy()
 def create_table_as_with_policy(*, policy: Any, **options: Any) -> Any:
     if options.get("input_resolution") is not None or options["dry_run"] or options["return_sql"]:
         return _create_table_as_with_policy(policy=policy, **options)
@@ -116,6 +122,10 @@ def _create_table_as_with_policy(*, policy: Any, **options: Any) -> Any:
             (metadata, exists),
         )
         connection = connection_ref["connection"]
+        state = current_backend_operation()
+        if not dry and options["insert_data"] and state is not None and state.partial:
+            message = "Same-alias ClickHouse SQL copies require complete coverage."
+            raise ClickHouseClusterUnavailableError(message)  # noqa: TRY301 - retain cleanup.
         _validate_storage_keys(options, joined, plan)
         drop_sqls = _drop_statements(connection, policy, options, plan, exists=exists)
         create_sqls = build_policy_create_sqls(
@@ -160,7 +170,14 @@ def _create_table_as_with_policy(*, policy: Any, **options: Any) -> Any:
             query_label=label,
             preview_sql=create_sqls[0] if create_sqls else None,
         ):
-            _execute_creation(connection, policy, options, schema, (drop_sqls, create_sqls))
+            _execute_creation(
+                connection,
+                policy,
+                options,
+                schema,
+                (drop_sqls, create_sqls),
+                capture_replacements=prepared is not None and prepared.frozen,
+            )
             _populate_target(connection_ref, options, prepared, metadata)
     except BaseException as exc:
         error = exc
@@ -277,12 +294,14 @@ def _validate_storage_key(adapter: Any, value: Any, columns: list[str], option: 
         raise InvalidSqlInputError(str(exc)) from exc
 
 
-def _execute_creation(
+def _execute_creation(  # noqa: PLR0913 -- resolved policy, schema, and publication mode.
     connection: Any,
     policy: Any,
     options: Any,
     schema: Any,
     sqls: tuple[list[str], list[str]],
+    *,
+    capture_replacements: bool,
 ) -> None:
     from .availability import bind_creation_availability  # noqa: PLC0415 -- backend cycle.
 
@@ -318,6 +337,7 @@ def _execute_creation(
         acknowledge_created_resource,
         on_scoped_resource_created=acknowledge_created_table_resource,
         connection_key=options["target_key"],
+        capture_replacements=capture_replacements,
     )
     adapter.after_create_table(
         connection,
@@ -341,6 +361,13 @@ def _populate_target(
     query = normalize_single_query(options["source_sql"])
     try:
         if prepared is not None and prepared.frozen:
+            retry = options["input_resolution"].get("native_population_retry")
+            if retry is not None:
+                prepared.options.input_resolution["publication_ownership"] = retry[0]
+            prepared.options.input_resolution["publication_empty_target"] = True
+            prepared.options.input_resolution["publication_open_connection"] = (
+                legacy.get_sql_connection
+            )
             replay_query_input(prepared, connection_ref, metadata)
         else:
             sql = f"INSERT INTO {options['target_table']}\n{query}"

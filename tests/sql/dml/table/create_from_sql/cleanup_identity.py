@@ -27,8 +27,8 @@ def test_public_query_cleanup_preserves_a_later_unowned_homonym_after_create_ack
     database, _aliases, connect = install_query_native(
         monkeypatch, [(1,), (2,)], native_type="BIGINT", exists=False
     )
-    monkeypatch.setattr(
-        get_backend_adapter("gp"),
+    monkeypatch.setitem(
+        vars(get_backend_adapter("gp")),
         "open_connection",
         lambda config, **_kwargs: connect(config.connection_key),
     )

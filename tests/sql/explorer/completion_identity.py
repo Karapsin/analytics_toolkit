@@ -77,12 +77,17 @@ def test_accepted_namespace_edit_does_not_reapply_the_previous_table_span():
             workspace.editor.text = "select * from sa"
             workspace.editor.cursor_location = (0, len(workspace.editor.text))
             app._request_completion(workspace)
+            assert set(workspace.completion_menu.suggestions) == {"sales.", "sales_orders"}
+            workspace.completion_menu.highlighted = workspace.completion_menu.suggestions.index(
+                "sales."
+            )
+            app._accept_completion(workspace)
             assert workspace.editor.text == "select * from sales."
 
     asyncio.run(exercise())
 
 
-def test_ordinary_metadata_failure_notice_clears_after_complete_recovery():
+def test_ordinary_metadata_failure_stays_out_of_user_notice():
     async def exercise():
         app = SqlExplorerApp(FakeSession())
         async with app.run_test():
@@ -90,7 +95,8 @@ def test_ordinary_metadata_failure_notice_clears_after_complete_recovery():
             workspace = app.active_workspace
             stub.metadata_incomplete = True
             app._receive_metadata_error(workspace.tab_id, ConnectionError("unavailable"))
-            assert "unavailable" in str(workspace.query_one("#notice").renderable)
+            assert "unavailable" not in str(workspace.query_one("#notice").renderable)
+            assert not workspace.metadata_incomplete_notice
             stub.metadata_incomplete = False
             app._receive_metadata_complete(workspace.tab_id)
             assert str(workspace.query_one("#notice").renderable) == ""

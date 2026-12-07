@@ -161,6 +161,15 @@ class SqlEditor(TextArea):
         if workspace.editor is self and workspace.completion_menu.suggestions:
             app._position_completion(workspace)  # noqa: SLF001 -- tab-owned layout callback.
 
+    def on_focus(self) -> None:
+        from .workspace import workspace_for  # noqa: PLC0415 -- avoids widget import cycle.
+
+        workspace = workspace_for(self)
+        app = cast("Any", self.app)
+        if workspace is app.active_workspace:
+            workspace.completion_auto_handled_signature = None
+            self.call_after_refresh(app._queue_automatic_completion, workspace)  # noqa: SLF001 -- base focus state settles before starting the debounce.
+
     @property
     def cursor_count(self) -> int:
         return len(self._secondary_selections) + 1
@@ -676,7 +685,7 @@ class SqlEditor(TextArea):
             if event.key == "enter":
                 application.action_complete()
             elif event.key == "escape":
-                menu.action_close()
+                application._dismiss_completion(workspace_for(self))  # noqa: SLF001 -- editor/app lifecycle.
             else:
                 menu.move_highlight(-1 if event.key == "up" else 1)
             return

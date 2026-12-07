@@ -143,7 +143,7 @@ def test_concurrent_writers_aliases_and_read_pages(tmp_path: Path) -> None:
     assert records(journal, "missing") == []
 
 
-def test_internal_metadata_is_json_only(tmp_path: Path) -> None:
+def test_internal_metadata_is_private_even_in_all_actions(tmp_path: Path) -> None:
     journal = QueryJournal(tmp_path)
 
     class Provider:
@@ -163,7 +163,13 @@ def test_internal_metadata_is_json_only(tmp_path: Path) -> None:
     provider.list_catalogs(connection_key="lake")
     provider.list_schemas(connection_key="lake", catalog="ice")
     assert not records(journal, "lake")
-    entries = records(journal, "lake", include_internal=True)
+    assert records(journal, "lake", include_internal=True) == []
+    store = journal.store("lake")
+    with store.connect() as connection:
+        identifiers = connection.execute(
+            "SELECT action_id FROM actions ORDER BY started_at DESC"
+        ).fetchall()
+    entries = [store.load(row[0]) for row in identifiers]
     assert len(entries) == 3
     assert entries[-1]["context"]["schema"] == "sales"
     assert entries[-1]["submissions"][0]["statements"][0]["objects"][0]["name"] == "tables"

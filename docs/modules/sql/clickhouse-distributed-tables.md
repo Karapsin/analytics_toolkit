@@ -305,9 +305,17 @@ Before counting reachable ReplicatedMergeTree replicas as copies of one shard,
 the toolkit verifies their actual server identities and shared live Keeper
 leases. Equal path strings alone do not prove shared storage. These read-only
 checks require access to each peer's actual namespace through
-`system.zookeeper`; auxiliary Keeper names may differ between peers. Missing
-permissions or unverifiable active identities stop certification before data
-is read. Metadata estimates use the same replication identity check before
+`system.zookeeper`; auxiliary Keeper names may differ between peers. The gateway
+uses `clusterAllReplicas(..., view(...))` to read replica metadata and live leases.
+It associates both with each server's UUID and native `tcpPort()`, independently
+of query-local `_shard_num` ordering. Duplicate, unknown, or malformed server
+identities fail certification. Every selected observer must report the same
+ephemeral lease belonging to the independently identified replica owner. An
+incomplete or unsupported routed proof requires a complete direct per-host
+proof using the alias's configured transport; a gateway-only HTTP alias needs
+the routed proof to succeed. Missing permissions or unverifiable active
+identities stop certification before data is read or written.
+Metadata estimates use the same replication identity check before
 declaring their logical totals complete.
 
 ### How healthy-only table creation works

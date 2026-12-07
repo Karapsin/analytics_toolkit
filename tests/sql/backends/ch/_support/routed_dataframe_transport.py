@@ -4,8 +4,10 @@ import datetime as dt
 from types import SimpleNamespace
 from typing import Any
 
+from analytics_toolkit.sql.backends.ch.dialect import ClickHouseDialect
 from analytics_toolkit.sql.backends.ch.http_codec import ExactHTTPClient
 from analytics_toolkit.sql.backends.ch.routing import ChClusterRouting, ClusterRoutingClient
+from sqlglot import exp, parse_one
 
 from tests.sql.backends.ch._support.exact_transport import http_query_context, http_source
 
@@ -107,12 +109,19 @@ def publish_dataframe(
     assert len(raw.payloads) == 1
     assert raw.context_tables == ["db.events"]
     prefix = raw.payloads[0].partition(b"\n")[0]
-    expected = (
-        b"INSERT INTO FUNCTION cluster('core', 'db', 'events', rand())"
-        if routed
-        else b"INSERT INTO db.events"
-    )
-    assert prefix.startswith(expected)
+    statement, separator, encoding = prefix.decode().rpartition(" FORMAT ")
+    assert separator
+    assert encoding == "Native"
+    if routed:
+        assert prefix.startswith(b"INSERT INTO FUNCTION cluster('core', 'db', 'events', rand())")
+    else:
+        insert = parse_one(statement, read=ClickHouseDialect)
+        target = insert.this
+        assert isinstance(target, exp.Schema)
+        assert isinstance(target.this, exp.Table)
+        assert target.this.db == "db"
+        assert target.this.name == "events"
+        assert [column.name for column in target.expressions] == list(schema)
     return raw
 
 

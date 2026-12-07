@@ -42,12 +42,12 @@ def test_current_window_is_not_stale() -> None:
     assert not report.stale
     assert report.expected == {
         "newest": "3.14",
-        "minimum": "3.8",
+        "minimum": "3.10",
         "lagging_extras": [],
         "window": 7,
-        "requires_python": ">=3.8,<3.15",
+        "requires_python": ">=3.10,<3.15",
     }
-    assert "is current: 3.8-3.14" in report.message(_policy())
+    assert "is current: 3.10-3.14" in report.message(_policy())
 
 
 def test_new_minor_with_supported_extras_moves_window_forward() -> None:
@@ -56,8 +56,8 @@ def test_new_minor_with_supported_extras_moves_window_forward() -> None:
     assert report.stale
     assert "STALE PYTHON SUPPORT WINDOW" in message
     assert "CPython 3.15 has been released, but the policy window still ends at 3.14" in message
-    assert "newest=3.15, minimum=3.9, lagging_extras=[]" in message
-    assert "requires-python >=3.9,<3.16" in message
+    assert "newest=3.15, minimum=3.10, lagging_extras=[]" in message
+    assert "requires-python >=3.10,<3.16" in message
 
 
 def test_new_minor_with_lagging_extra_extends_window_to_eight() -> None:
@@ -65,13 +65,13 @@ def test_new_minor_with_lagging_extra_extends_window_to_eight() -> None:
         _policy(), _released(15), _probe("3.15", lagging=("airflow",))
     )
     assert report.expected is not None
-    assert report.expected["minimum"] == "3.8"
+    assert report.expected["minimum"] == "3.10"
     assert report.expected["window"] == 8
     assert report.expected["lagging_extras"] == ["airflow"]
 
 
 def test_lagging_extra_catching_up_requests_shrink_back_to_seven() -> None:
-    policy = _policy(newest="3.15", minimum="3.8", lagging_extras=["airflow", "tui"])
+    policy = _policy(newest="3.15", minimum="3.10", lagging_extras=["airflow", "tui"])
     partial = python_support_drift.evaluate_drift(
         policy, _released(15), _probe("3.15", lagging=("tui",))
     )
@@ -81,7 +81,7 @@ def test_lagging_extra_catching_up_requests_shrink_back_to_seven() -> None:
     complete = python_support_drift.evaluate_drift(policy, _released(15), _probe("3.15"))
     assert "shrink the window back to seven minors" in complete.reasons[0]
     assert complete.expected is not None
-    assert complete.expected["minimum"] == "3.9"
+    assert complete.expected["minimum"] == "3.10"
     unchanged = python_support_drift.evaluate_drift(
         policy, _released(15), _probe("3.15", lagging=("airflow", "tui"))
     )
@@ -94,7 +94,7 @@ def test_extra_losing_newest_support_requests_extension() -> None:
     )
     assert "Extras no longer install on CPython 3.14: datalens" in report.reasons[0]
     assert report.expected is not None
-    assert report.expected["minimum"] == "3.7"
+    assert report.expected["minimum"] == "3.10"
 
 
 def test_policy_ahead_of_releases_and_core_failure_are_stale() -> None:

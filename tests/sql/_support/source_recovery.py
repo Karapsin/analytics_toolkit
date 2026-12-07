@@ -42,7 +42,7 @@ class RecoveringDbapiConnection:
         self.rollback_calls = 0
         self.close_calls = 0
 
-    def cursor(self) -> RecoveringCursor:
+    def cursor(self, **_kwargs) -> RecoveringCursor:
         self.cursor_calls += 1
         if self.cursor_error is not None:
             raise self.cursor_error
@@ -117,6 +117,8 @@ def arrange_source_recovery(
 ) -> tuple[list[str], list[float]]:
     opened: list[str] = []
     sleeps: list[float] = []
+    # These cursors already return decoded native values; stub only driver registration.
+    monkeypatch.setattr("psycopg2.extensions.register_type", lambda *_args: None)
 
     def open_connection(key: str) -> Any:
         opened.append(key)

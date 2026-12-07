@@ -106,14 +106,19 @@ def record_created_table(resource: CreatedTableResource) -> bool:
 
 
 def execute_scoped_create(
-    adapter: Any, connection: Any, sql: str, resource: CreatedTableResource
+    adapter: Any,
+    connection: Any,
+    sql: str,
+    resource: CreatedTableResource,
+    *,
+    capture_replace: bool = False,
 ) -> None:
     """Let the backend report physical acknowledgements before readiness waits."""
     from analytics_toolkit.sql.backends.creation_resources import (  # noqa: PLC0415 -- backend capability dispatch after registry initialization.
         execute_scoped_create as execute_backend_create,
     )
 
-    execute_backend_create(adapter, connection, sql, resource)
+    execute_backend_create(adapter, connection, sql, resource, capture_replace=capture_replace)
 
 
 def configuration_digest(connection_key: str | None) -> str:

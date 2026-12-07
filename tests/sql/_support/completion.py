@@ -43,6 +43,8 @@ class FakeProvider:
         self._enter(f"table:{prefix}")
         self.table_calls.append((prefix, schema, catalog))
         self._leave()
+        if not prefix:
+            return ("sample_one", "sample_two", "sampletable_one", "sampletable_two", "unrelated")
         return (f"{prefix}_one", f"{prefix}_two", "unrelated")
 
     def list_catalogs(self, *, connection_key: str) -> tuple[str, ...]:

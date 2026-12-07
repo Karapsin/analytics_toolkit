@@ -14,6 +14,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
+
 from .errors import SqlExplorerConfigurationError
 from .file_commands import NewFileScreen
 from .widgets import ConfirmMutationScreen, FileNavigationScreen
@@ -24,6 +26,11 @@ if TYPE_CHECKING:
     from .app import SqlExplorerApp
 
 ExportFormat = Literal["csv", "excel"]
+
+
+def _export_database(session: Any) -> Any:
+    state = getattr(session, "_export_state", None)
+    return getattr(state, "database", None) or session.database
 
 
 class ConfirmExportScreen(ModalScreen[bool]):
@@ -103,7 +110,7 @@ class SqlExplorerExportCommandsMixin:
         if arguments:
             app.show_error(SqlExplorerConfigurationError(f"Usage: {command}"))
             return
-        connection_key = workspace.session.database.connection_key
+        connection_key = _export_database(workspace.session).connection_key
         if app._database_is_busy(connection_key):
             app._set_notice(
                 f"Wait for the current SQL operation on {connection_key} before exporting.",
@@ -258,7 +265,8 @@ class SqlExplorerExportCommandsMixin:
         workspace = app._workspaces.get(tab_id or app._active_tab_id)
         if workspace is None:
             return
-        connection_key = workspace.session.database.connection_key
+        database = _export_database(workspace.session)
+        connection_key = database.connection_key
         if app._database_is_busy(connection_key):
             app._set_notice(
                 f"Wait for the current SQL operation on {connection_key} before exporting.",
@@ -268,7 +276,12 @@ class SqlExplorerExportCommandsMixin:
         workspace.busy = True
         workspace.cancelling = False
         workspace.query_state = "running"
-        workspace.operation_database = workspace.session.database
+        workspace.operation_database = database
+        prepare = getattr(workspace.session, "prepare_operation", None)
+        if callable(prepare):
+            state = workspace.session.export_state()
+            if state.dataframe is None:
+                prepare("export", state.plan.route, database)
         app._set_notice(f"Exporting query result to {path}...", workspace)
         app._update_status(workspace)
         self._export_in_worker(output_format, path, workspace.tab_id, workspace.session)
@@ -283,11 +296,18 @@ class SqlExplorerExportCommandsMixin:
     ) -> None:
         app = cast("SqlExplorerApp", self)
         try:
-            dataframe = session.export_dataframe()
-            if output_format == "excel":
-                dataframe.to_excel(path, index=False)
+            file_export = getattr(session, "export_to_file", None)
+            if callable(file_export):
+                file_export(path, output_format=output_format)
             else:
-                dataframe.to_csv(path, index=False)
+                dataframe = session.export_dataframe()
+                if output_format == "excel":
+                    dataframe.to_excel(path, index=False)
+                else:
+                    dataframe.to_csv(path, index=False)
+        except AsyncSqlCancelled:
+            error = SqlExplorerConfigurationError("Export cancelled.")
+            app.call_from_thread(self._finish_export_error, error, tab_id)
         except Exception as exc:  # noqa: BLE001 -- worker failures are rendered in the TUI.
             app.call_from_thread(self._finish_export_error, exc, tab_id)
         else:
@@ -301,6 +321,7 @@ class SqlExplorerExportCommandsMixin:
         workspace.reset_query_state()
         if workspace.closing:
             app._remove_workspace(workspace.tab_id)
+            app._drain_query_queue()
             app._finish_exit_if_ready()
             return
         app._update_status(workspace)
@@ -315,6 +336,7 @@ class SqlExplorerExportCommandsMixin:
         workspace.reset_query_state()
         if workspace.closing:
             app._remove_workspace(workspace.tab_id)
+            app._drain_query_queue()
             app._finish_exit_if_ready()
             return
         app._update_status(workspace)

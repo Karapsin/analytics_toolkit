@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from packaging.markers import Marker
 
 PROJECT_PATH = pathlib.Path("pyproject.toml")
-CONSTRAINTS_PATH = pathlib.Path("constraints/py39-min.txt")
+CONSTRAINTS_PATH = pathlib.Path("constraints/py310-min.txt")
 _NAME_PATTERN = re.compile(r"^([A-Za-z0-9_.-]+)")
 _NUMERIC_VERSION_PATTERN = re.compile(r"^\d+(?:\.\d+)*$")
 _Branch = Tuple[str, str]

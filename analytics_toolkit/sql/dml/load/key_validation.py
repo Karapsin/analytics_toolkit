@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from analytics_toolkit.sql.backends.native_values import source_key_validation_frame
-from analytics_toolkit.sql.core.exact_values import dataframe_from_columns, encode_value, is_null
+from analytics_toolkit.sql.backends.key_frames import converted_key_column, owned_key_frame
+from analytics_toolkit.sql.core.exact_values import encode_value, is_null
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -30,22 +30,24 @@ def validate_source_keys(
     validator: Callable[[pd.DataFrame, list[str] | None], None],
 ) -> None:
     """Reject identical raw inputs early without conflating distinct clock representations."""
+    del backend
     if not key_columns:
         return
-    validate_key_nulls(source_key_validation_frame(df, key_columns, backend), key_columns)
+    validate_key_nulls(df, key_columns)
+
+    def prepare_column(_name: str, values: pd.Series) -> pd.Series:
+        if not len(values):
+            return values.astype(object, copy=True)
+        return converted_key_column(
+            values,
+            lambda value: json.dumps(encode_value(value), sort_keys=True, separators=(",", ":")),
+        )
+
     try:
-        columns = [
-            [
-                json.dumps(encode_value(value), sort_keys=True, separators=(",", ":"))
-                for value in df[name]
-            ]
-            for name in key_columns
-        ]
+        validation = owned_key_frame(df, key_columns, prepare_column)
+        validation.columns.name = None
     except (TypeError, ValueError):
         # Opaque native values require the actual assignment checkpoint. This
         # optional early check cannot certify their converted equality.
         return
-    validator(
-        dataframe_from_columns(columns, key_columns, index=df.index, object_dtype=True),
-        key_columns,
-    )
+    validator(validation, key_columns)

@@ -83,6 +83,8 @@ and non-integers are rejected.
 
 ## Notes
 
+- The final result is accumulated from bounded transport pages on the same connection used for setup. Greenplum uses a server-side cursor for eligible SELECT/VALUES queries without rolling back caller-owned setup transactions. The returned dataframe still requires memory for the complete output; intermediate full row lists are avoided.
+
 - Every statement except the last is executed first; the last statement is read into a dataframe.
 - The returned dataframe uses the same value-inferred pandas nullable extension
   dtypes as `sql.read`, preserving nullable integers without `float64`

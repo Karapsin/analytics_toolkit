@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import sqlglot
 from sqlglot import TokenType, exp
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import traverse_scope
 from sqlparse import tokens
 
@@ -14,6 +15,7 @@ from analytics_toolkit._sql_statements import sql_tokens
 
 from .editor_actions import code_context
 from .identifier_completion import identifier_tokens
+from .quiet_sql import quiet_parse_one
 
 DIALECTS = {"gp": "postgres", "ch": "clickhouse", "trino": "trino"}
 _RELATION_MARKER = "__explorer_cursor_relation__"
@@ -39,6 +41,7 @@ class RelationPosition:
     parts: tuple[str, ...]
     context: str
     ctes: tuple[str, ...] = ()
+    quoted: tuple[bool, ...] = ()
 
 
 def relation_position(text: str, cursor: int, backend: str) -> RelationPosition | None:
@@ -52,38 +55,40 @@ def relation_position(text: str, cursor: int, backend: str) -> RelationPosition 
         parsed and parsed[-1].token_type == TokenType.IDENTIFIER and parsed[-1].end + 1 == cursor
     ):
         return None
-    parts: list[str] = []
+    parts: list[tuple[str, bool]] = []
     start = cursor
     if parsed and parsed[-1].end + 1 == cursor:
         final = parsed[-1]
         if final.token_type == TokenType.DOT:
-            parts.append("")
+            parts.append(("", False))
             parsed.pop()
         else:
-            identifier = _pop_identifier(parsed, text)
+            identifier = _pop_identifier(parsed, text, dialect)
             if identifier is None:
                 return None
-            name, start = identifier
-            parts.append(name)
+            name, start, quoted = identifier
+            parts.append((name, quoted))
             if parsed and parsed[-1].token_type == TokenType.DOT:
                 parsed.pop()
             else:
                 return _relation_position(text, (start, cursor), parts, parsed, dialect)
         while parsed:
-            identifier = _pop_identifier(parsed, text)
+            identifier = _pop_identifier(parsed, text, dialect)
             if identifier is None:
                 return None
-            parts.insert(0, identifier[0])
+            parts.insert(0, (identifier[0], identifier[2]))
             if not parsed or parsed[-1].token_type != TokenType.DOT:
                 break
             parsed.pop()
-    return _relation_position(text, (start, cursor), parts or [""], parsed, dialect)
+    return _relation_position(text, (start, cursor), parts or [("", False)], parsed, dialect)
 
 
-def _pop_identifier(parsed: list[sqlglot.Token], text: str) -> tuple[str, int] | None:
+def _pop_identifier(
+    parsed: list[sqlglot.Token], text: str, dialect: str
+) -> tuple[str, int, bool] | None:
     token = parsed.pop()
     if token.token_type == TokenType.IDENTIFIER:
-        return token.text, token.start
+        return token.text, token.start, True
     if token.token_type == TokenType.STRING or not ("_" + token.text).isidentifier():
         return None
     start = token.start
@@ -94,13 +99,14 @@ def _pop_identifier(parsed: list[sqlglot.Token], text: str) -> tuple[str, int] |
         if previous.token_type != TokenType.NUMBER or not ("_" + previous.text).isidentifier():
             break
         start = parsed.pop().start
-    return text[start : token.end + 1], start
+    identifier = exp.to_identifier(text[start : token.end + 1])
+    return normalize_identifiers(identifier, dialect=dialect).name, start, False
 
 
 def _relation_position(
     text: str,
     bounds: tuple[int, int],
-    parts: list[str],
+    parts: list[tuple[str, bool]],
     parsed: list[sqlglot.Token],
     dialect: str,
 ) -> RelationPosition | None:
@@ -113,13 +119,19 @@ def _relation_position(
         if len(parts) == 1 and clause.token_type in {TokenType.FROM, TokenType.JOIN}
         else ()
     )
-    return RelationPosition(start, tuple(parts), f"{clause.text.lower()}:{clause.start}", ctes)
+    return RelationPosition(
+        start,
+        tuple(name for name, _quoted in parts),
+        f"{clause.text.lower()}:{clause.start}",
+        ctes,
+        tuple(quoted for _name, quoted in parts),
+    )
 
 
 def _visible_ctes(text: str, start: int, end: int, dialect: str) -> tuple[str, ...]:
     candidate = marked_statement(text, start, end, _RELATION_MARKER)
     try:
-        root = sqlglot.parse_one(candidate, read=dialect)
+        root = quiet_parse_one(candidate, read=dialect)
         for scope in traverse_scope(root):
             if any(table.name == _RELATION_MARKER for table in scope.tables):
                 names = []

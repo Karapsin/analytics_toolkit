@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-import sqlglot
 import sqlparse
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
@@ -13,6 +12,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 from analytics_toolkit._sql_statements import split_statements
 
 from .journal_namespace_commands import command_tokens, namespace_command
+from .quiet_sql import quiet_parse_one
 
 _DIALECTS = {"gp": "postgres", "trino": "trino", "ch": "clickhouse"}
 _MIN_SHOW_NAMESPACE_TOKENS = 4
@@ -25,7 +25,10 @@ def _show_namespace(statement: str, backend: str) -> dict[str, Any] | None:
     if len(tokens) < _MIN_SHOW_NAMESPACE_TOKENS or tokens[0].text.upper() != "SHOW":
         return None
     noun = tokens[1].text.upper()
-    if noun not in {"SCHEMAS", "TABLES", "VIEWS"} or tokens[2].text.upper() not in {"FROM", "IN"}:
+    if noun not in {"SCHEMAS", "TABLES", "VIEWS", "COLUMNS"} or tokens[2].text.upper() not in {
+        "FROM",
+        "IN",
+    }:
         return None
     stop = next(
         (
@@ -35,7 +38,10 @@ def _show_namespace(statement: str, backend: str) -> dict[str, Any] | None:
         ),
         len(statement),
     )
-    table = sqlglot.parse_one(statement[tokens[3].start : stop], read=dialect, into=exp.Table)
+    table = cast(
+        "exp.Table",
+        quiet_parse_one(statement[tokens[3].start : stop], read=dialect, into=exp.Table),
+    )
     if backend == "gp":
         table = normalize_identifiers(table, dialect=dialect)
     return {
@@ -43,9 +49,17 @@ def _show_namespace(statement: str, backend: str) -> dict[str, Any] | None:
         "parsed": True,
         "objects": [
             {
-                "kind": "catalog" if noun == "SCHEMAS" else "schema",
-                "catalog": (table.db or None) if noun != "SCHEMAS" else None,
-                "schema": None,
+                "kind": "table"
+                if noun == "COLUMNS"
+                else "catalog"
+                if noun == "SCHEMAS"
+                else "schema",
+                "catalog": (table.catalog or None)
+                if noun == "COLUMNS"
+                else (table.db or None)
+                if noun != "SCHEMAS"
+                else None,
+                "schema": (table.db or None) if noun == "COLUMNS" else None,
                 "name": table.name,
             }
         ],
@@ -154,9 +168,9 @@ def describe_sql(sql: str, backend: str) -> list[dict[str, Any]]:
                 continue
             parsed = sqlparse.parse(statement)
             item["action"] = parsed[0].get_type().lower() if parsed else "unknown"  # type: ignore[no-untyped-call]
-            expression = sqlglot.parse_one(statement, read=_DIALECTS.get(backend, backend))
+            expression = quiet_parse_one(statement, read=_DIALECTS.get(backend, backend))
             if expression is not None and not isinstance(expression, exp.Command):
-                item.update(_describe_expression(cast("exp.Expression", expression), backend))
+                item.update(_describe_expression(expression, backend))
         except Exception:  # noqa: BLE001 -- unsupported SQL must still execute and be saved.
             item["parsed"] = False
     return descriptions

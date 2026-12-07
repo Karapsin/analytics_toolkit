@@ -57,6 +57,34 @@ def test_public_replacement_retains_a_concurrently_recreated_target_generation(
     pd.testing.assert_frame_equal(frame, caller)
 
 
+def test_public_replacement_does_not_adopt_a_recreated_offside_table(
+    monkeypatch, write_sql_connections
+):
+    state = install_recreated_target(
+        monkeypatch, write_sql_connections, driver="native", role="owned-physical"
+    )
+    frame = pd.DataFrame({"id": pd.Series([201, 202, 203], dtype="uint64")})
+
+    with pytest.raises(AmbiguousSqlReplaceError, match="generation changed"):
+        sql.load_df(
+            "ch",
+            "analytics.events",
+            frame,
+            table_schema={"id": "UInt64"},
+            write_mode="replace",
+            retry_cnt=1,
+            timeout_increment=0,
+        )
+
+    assert state.recreated
+    host, name = state.offside
+    assert state.rows(host, name) == [(111,), (112,), (113,)]
+    assert not any(
+        strip_query_label(statement).startswith(("EXCHANGE ", "RENAME "))
+        for statement in state.commands
+    )
+
+
 @pytest.mark.parametrize("driver", ["http", "native"])
 def test_public_replacement_rejects_missing_original_generation_before_offside_create(
     monkeypatch, write_sql_connections, driver

@@ -263,7 +263,7 @@ def install_snapshot_scope(monkeypatch: Any, write_sql_connections: Any, *, chan
     }
     set_connections_path(write_sql_connections(configuration))
     cluster = SnapshotScopeCluster(change_scope=change_scope)
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", cluster.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", cluster.open)
     target = MemoryGreenplum()
     target.install(monkeypatch)
     return cluster, target

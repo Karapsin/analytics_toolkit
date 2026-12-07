@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
 
-from analytics_toolkit.sql.backends.utils import sql_string_literal
 from analytics_toolkit.sql.connection.errors import ClickHouseClusterTopologyError
 
 from .outage_hosts import host_connection
 from .outage_topology import query_rows
+from .replication_identity import replica_metadata
 
 if TYPE_CHECKING:
     from .outage_topology import ClusterScope, TableObject
@@ -124,16 +124,8 @@ def validate_replica_creation(
         shard_paths[host.shard], path_shards[path] = path, host.shard
         replicas.add((path, replica))
     if existing:
-        rows = query_rows(
-            scope.client,
-            "SELECT _shard_num, zookeeper_path, replica_name "  # noqa: S608 - escaped literals
-            f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, system, replicas) "
-            f"WHERE database = {sql_string_literal(database)} "
-            f"AND table = {sql_string_literal(table)}",
-            settings=scope.probe_settings,
-            text_columns=(1, 2),
-        )
-        observed = {int(row[0]): (str(row[1]), str(row[2])) for row in rows}
+        rows = replica_metadata(scope, database, table, selected=[item.host for item in existing])
+        observed = {position: (row[1], row[2]) for position, row in rows.items()}
         if any(
             observed.get(item.host.position) != identities[item.host.position] for item in existing
         ):

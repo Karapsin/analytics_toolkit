@@ -110,7 +110,7 @@ def test_trino_adapter_insert_forwarding(monkeypatch: pytest.MonkeyPatch) -> Non
     adapter = trino_adapter_module.TrinoAdapter()
     adapter._insert_dataframe_batch(object(), "target", frame)
     assert calls[0][1][3] == pd.Index(["id"])
-    assert calls[0][1][4] == [(1,)]
+    assert list(calls[0][1][4]) == [(1,)]
 
 
 def test_trino_adapter_partition_template_validation() -> None:

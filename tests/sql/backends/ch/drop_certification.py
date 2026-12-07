@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from analytics_toolkit import sql
@@ -204,13 +204,75 @@ def test_drop_certification_does_not_swallow_native_catalog_permission_failure(d
     assert attempts
 
 
-def test_drop_certification_requires_uuid_and_ddl_occupancy_to_agree(drop_context):
+@pytest.mark.parametrize(
+    "engine_rows",
+    [
+        [(1,)],
+        [(1, 123)],
+        [("bad-position", "Ordinary")],
+        [(True, "Ordinary")],
+        [(1.5, "Ordinary")],
+        [(1, "Ordinary"), (1, "Ordinary")],
+        [(2, "Ordinary")],
+    ],
+    ids=[
+        "missing-engine",
+        "nontext-engine",
+        "invalid-position",
+        "bool-position",
+        "fractional-position",
+        "duplicate",
+        "foreign-position",
+    ],
+)
+def test_zero_uuid_drop_rejects_unverifiable_database_engine_rows(drop_context, engine_rows):
+    state, connection = drop_context
+    observed = []
+
+    def corrupt_metadata(_client, statement, result):
+        query = _query(statement)
+        if _catalog_fields(query, ("_shard_num", "uuid"), _PHYSICAL):
+            result.result_rows[:] = [(1, UUID(int=0))]
+        elif _fields(query) == ("_shard_num", "engine"):
+            observed.append(statement)
+            result.result_rows[:] = deepcopy(engine_rows)
+
+    state.after_query = corrupt_metadata
+    before = state.snapshot()
+    with pytest.raises(InvalidSqlInputError, match="database engines for zero-UUID ownership"):
+        certify_explicit_drop(connection, _PHYSICAL, "storage")
+    assert observed
+    assert state.snapshot() == before
+    assert state.commands == []
+    assert all(commands == [] for commands in state.host_commands.values())
+
+
+def test_local_only_drop_rejects_verified_remote_resource_before_mutation(
+    monkeypatch, write_sql_connections
+):
+    state = install_drop_scope(
+        monkeypatch, write_sql_connections, cluster_routing={"cluster": "storage"}
+    )
+    before = state.snapshot()
+
+    with pytest.raises(InvalidSqlInputError, match="coordinator-local drops only"):
+        sql.drop_tables("ch", _PHYSICAL, ch_cluster=None)
+
+    assert state.snapshot() == before
+    assert state.commands == []
+    assert all(commands == [] for commands in state.host_commands.values())
+    assert state.opened
+    assert all(client.closed and client.close_calls == 1 for client in state.opened)
+
+
+@pytest.mark.parametrize("missing", ["one", "all"])
+def test_drop_certification_requires_uuid_and_ddl_occupancy_to_agree(drop_context, missing):
     state, connection = drop_context
     state.clusters["storage"] = (state.coordinator, state.remote)
     observed = _replace_rows(
         state,
         lambda query: _catalog_fields(query, ("_shard_num", "uuid"), _PHYSICAL),
-        lambda rows: rows[1:],
+        lambda rows: rows[1:] if missing == "one" else [],
     )
     _reject_without_mutation(state, lambda: certify_explicit_drop(connection, _PHYSICAL, "storage"))
     assert observed

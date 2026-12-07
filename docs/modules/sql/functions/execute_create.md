@@ -95,6 +95,14 @@ partitioned create and positional insert. ClickHouse distributed-pair defaults
 create the shard and facade with `EMPTY AS`, wait for DDL readiness, and then
 insert exactly once through the facade.
 
+## Notes
+
+SQL-source writes on the same `db_key` keep row payloads inside the database.
+Self-reading replacements use an owned server checkpoint and require
+`transfer_staging_schema`; missing configuration fails before target mutation,
+without falling back to Python profiling. Metadata and row counts may still
+be read by Python. See the [data movement contract](../data-movement-contract.md).
+
 ## Independent Query Batches
 
 Each list item uses its own connection. Setup statements and the final operation

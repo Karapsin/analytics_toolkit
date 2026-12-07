@@ -10,7 +10,10 @@ from analytics_toolkit.general import time_print
 from analytics_toolkit.sql.backends.retry import classify_backend_error
 from analytics_toolkit.sql.connection.refs import ensure_connection_ref
 from analytics_toolkit.sql.dml.transfer.runtime.retry import is_non_retryable_sql_error
-from analytics_toolkit.sql.execution.backend_options import preserve_recovery_artifacts
+from analytics_toolkit.sql.execution.backend_options import (
+    current_backend_operation,
+    preserve_recovery_artifacts,
+)
 from analytics_toolkit.sql.execution.retry_cleanup import cleanup_preserving_error, mark_sql_error
 from analytics_toolkit.sql.execution.retry_errors import _common_terminal_reason, _exception_chain
 
@@ -57,7 +60,11 @@ def insert_table_batch(
 ) -> int:
     backend = resolve_connection_backend(connection_type)
     adapter = get_backend_adapter(backend)
-    normalized_batch = adapter.normalize_insert_batch(batch)
+    normalized_batch = (
+        batch
+        if getattr(adapter, "normalizes_dataframe_rows_on_insert", False)
+        else adapter.normalize_insert_batch(batch)
+    )
 
     def operation(attempt: int) -> int:
         if attempt > 1:
@@ -95,6 +102,7 @@ def insert_table_batch(
             if (
                 getattr(exc, "analytics_toolkit_sql_retry_safe", True) is False
                 and not retain_ambiguous_wrapper
+                and not safe_exception_logging
             ):
                 raise
             if adapter.should_wrap_insert_error_as_ambiguous(connection, exc):
@@ -154,10 +162,11 @@ def insert_rows_batch(
 ) -> int:
     backend = resolve_connection_backend(connection_type)
     adapter = get_backend_adapter(backend)
-    row_tuples = [tuple(row) for row in rows]
-    if not row_tuples:
+    if not rows:
         return 0
-    normalized_rows = adapter.normalize_insert_rows(row_tuples)
+    # Transfer batches are already replayable. Each backend owns normalization
+    # within its existing page/block, rather than copying the source batch here.
+    normalized_rows = rows
 
     def operation(attempt: int) -> int:
         if attempt > 1:
@@ -199,6 +208,7 @@ def insert_rows_batch(
             if (
                 getattr(exc, "analytics_toolkit_sql_retry_safe", True) is False
                 and not retain_ambiguous_wrapper
+                and not safe_exception_logging
             ):
                 raise
             if adapter.should_wrap_insert_error_as_ambiguous(connection, exc):
@@ -237,9 +247,12 @@ def insert_rows_batch(
 
 
 def _has_ambiguous_insert_guard(exc: Exception, backend: str) -> bool:
-    guarded = getattr(
-        exc, "analytics_toolkit_sql_retry_safe", True
-    ) is False or preserve_recovery_artifacts(failed=True)
+    # Keep failed live writes recoverable without treating data retention as a stop guard.
+    preserve_recovery_artifacts(failed=True)
+    operation = current_backend_operation()
+    guarded = getattr(exc, "analytics_toolkit_sql_retry_safe", True) is False or (
+        operation is not None and operation.structural_replay_blocked
+    )
     if not guarded:
         return False
     # Outcome guards describe accepted writes; engine/common errors still retain

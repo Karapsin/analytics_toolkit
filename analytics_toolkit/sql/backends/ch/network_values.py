@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from analytics_toolkit.sql.backends.key_frames import converted_key_column, owned_key_frame
+
 from .timestamp_keys import dataframe_key_identity
 from .timestamp_keys import is_timestamp_key_type as _is_timestamp_key_type
 
@@ -185,8 +187,6 @@ def key_validation_frames(
     """Use declared native key equality without changing incoming payloads."""
     if not key_columns:
         return
-    import pandas as pd  # noqa: PLC0415 - construct key frames only when requested.
-
     seen: set[tuple[tuple[str, str], ...]] = set()
     for schema in schemas:
         types = schema or {}
@@ -204,15 +204,26 @@ def key_validation_frames(
             if any(contains_string_type(types[name]) for name in key_columns if name in types)
             else "utf-8"
         )
-        validation = df.loc[:, list(key_columns)].copy()
-        for name in key_columns:
-            if name not in types:
-                continue
-            identities = [
-                dataframe_key_identity(
-                    value, types[name], destination_timezone, string_encoding=encoding
-                )
-                for value in df[name]
-            ]
-            validation[name] = pd.Series(identities, index=df.index, dtype=object)
-        yield validation
+
+        def prepare(
+            name: str,
+            values: pd.Series,
+            selected_types: Mapping[str, str] = types,
+            selected_encoding: str = encoding,
+        ) -> pd.Series:
+            return converted_key_column(
+                values,
+                lambda value: (
+                    dataframe_key_identity(
+                        value,
+                        selected_types[name],
+                        destination_timezone,
+                        string_encoding=selected_encoding,
+                    )
+                    if name in selected_types
+                    else value
+                ),
+                object_dtype=name in selected_types,
+            )
+
+        yield owned_key_frame(df, key_columns, prepare)

@@ -87,7 +87,8 @@ class TimestampKeyConnection:
         self.cursors = []
         self.closed = False
 
-    def cursor(self):
+    def cursor(self, *args, **kwargs):
+        del args, kwargs
         cursor = TimestampKeyCursor(self)
         self.cursors.append(cursor)
         return cursor

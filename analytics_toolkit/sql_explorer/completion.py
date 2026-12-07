@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from contextlib import nullcontext, suppress
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
@@ -16,18 +16,17 @@ from analytics_toolkit.sql.backends.utils import sql_literal
 from analytics_toolkit.sql.connection.config import get_connection_config
 from analytics_toolkit.sql.execution.backend_options import backend_operation
 from analytics_toolkit.sql.execution.cancellation import (
-    AsyncSqlCancelled,
     SqlCancellationScope,
-    activate_cancellation_scope,
     cancel_scope_queries,
-    raise_if_cancelled,
 )
 from analytics_toolkit.sql.execution.plans import SqlOperationResult
 from analytics_toolkit.sql.metadata.column_names import table_column_names
 
+from . import completion_cache, completion_history, relation_bindings
 from .background_metadata import BackgroundMetadata, persistent_discovery
 from .column_completion import projection_suggestions
 from .completion_context import parse_completion_context
+from .completion_execution import execute_task
 from .completion_pool import CompletionCoordinatorPool, _CoordinatorPoolEntry
 from .identifier_completion import column_completion_matches
 from .journal_workers import JournalMetadataProvider, cancel_metadata
@@ -36,7 +35,6 @@ from .metadata_listing import (
     IncompleteMetadataError,
     MetadataListing,
     listing_failure,
-    listing_result,
 )
 from .metadata_providers import (
     ClickHouseCompletionProvider,
@@ -47,7 +45,7 @@ from .metadata_providers import (
 from .metadata_usage import column_in_scopes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     import pandas as pd
 
@@ -151,7 +149,7 @@ class CompletionRequest:
 
     @property
     def metadata_scope(self) -> tuple[object, ...]:
-        return self.scope[:-1] if self.kind == "table" else self.scope
+        return self.scope[:-1] if self.kind in {"table", "catalog", "schema"} else self.scope
 
     @property
     def cache_key(self) -> tuple[object, ...]:
@@ -210,6 +208,10 @@ class _CompletionTask:
     subscribers: list[_CompletionSubscriber]
     bootstrap: bool = False
     cancellation: SqlCancellationScope = field(default_factory=SqlCancellationScope)
+    accepting_subscribers: bool = True
+    refresh: bool = False
+    extracted: bool = True
+    observed_sequence: int | None = None
 
 
 def normalize_identifier_prefix(prefix: str) -> str:
@@ -251,14 +253,17 @@ def keyword_suggestions(prefix: str) -> tuple[str, ...]:
 
 
 def _metadata_frame(connection_key: str, query: str) -> pd.DataFrame:
-    result = sql.read(
-        connection_key,
-        query,
-        retry_cnt=1,
-        timeout_increment=0,
-        query_label=f"sql_explorer metadata={uuid4().hex}",
-        return_metadata=True,
-    )
+    from analytics_toolkit.sql.backends.ch.read_scope import unlimited_read_scope  # noqa: PLC0415
+
+    with unlimited_read_scope():
+        result = sql.read(
+            connection_key,
+            query,
+            retry_cnt=1,
+            timeout_increment=0,
+            query_label=f"sql_explorer metadata={uuid4().hex}",
+            return_metadata=True,
+        )
     if isinstance(result, SqlOperationResult):
         frame = cast("pd.DataFrame", result.data)
         frame.attrs["sql_explorer_metadata"] = result.metadata
@@ -301,9 +306,16 @@ class CompletionCoordinator:
     )
     _catalogs: tuple[str, ...] | None = field(default=None, init=False)
     _table_columns: dict[str, tuple[str, ...]] = field(default_factory=dict, init=False)
+    _physical_columns: dict[str, tuple[str, ...]] = field(default_factory=dict, init=False)
+    _table_bindings: dict[str, tuple[str, str, str]] = field(default_factory=dict, init=False)
     _cache_generation: int = field(default=0, init=False)
     _columns_cached_at: dict[str, float] = field(default_factory=dict, init=False)
     _schemas: dict[str | None, tuple[str, ...]] = field(default_factory=dict, init=False)
+    _acceptance_counts: dict[str, int] = field(default_factory=dict, init=False)
+    _stale_columns: set[str] = field(default_factory=set, init=False)
+    _resolved_namespace: tuple[str | None, str | None] | None = field(default=None, init=False)
+    _namespace_invalidated: bool = field(default=False, init=False)
+    _owners: set[str] | None = field(default=None, init=False)
     _request_seq: int = field(default=0, init=False)
     _in_flight: tuple[object, ...] | None = field(default=None, init=False)
     _tasks_by_scope: dict[tuple[object, ...], _CompletionTask] = field(
@@ -330,12 +342,58 @@ class CompletionCoordinator:
     def bind_discovery(self) -> None:
         if self.discovery is not None:
             self.discovery.on_snapshot = self._recover_background
+            self.discovery.on_objects = self._refresh_column_objects
+            self.discovery.on_removed = self._remove_column_objects
+
+    def _refresh_column_objects(self, objects: Sequence[tuple[str, str, str, str]]) -> None:
+        completion_history.refresh_used_columns(self, objects)
+
+    def _remove_column_objects(self, objects: Sequence[tuple[str, str, str, str]]) -> None:
+        completion_history.remove_columns(self, objects)
+
+    def _invalidate_column_objects(self, objects: Sequence[tuple[str, str, str, str]]) -> None:
+        completion_history.invalidate_column_objects(self, objects)
+
+    def _default_namespace(self) -> tuple[str | None, str | None]:
+        return completion_history.defaults(self)
+
+    def rank_suggestions(
+        self,
+        request: CompletionRequest,
+        values: Sequence[str],
+        *,
+        namespace: bool = False,
+        candidate_details: Mapping[str, tuple[str, str]] | None = None,
+    ) -> tuple[str, ...]:
+        return completion_history.rank(
+            self, request, values, namespace=namespace, candidate_details=candidate_details
+        )
+
+    def record_completion(
+        self,
+        request: CompletionRequest,
+        suggestion: str,
+        *,
+        namespace: bool = False,
+        candidate_kind: str | None = None,
+        candidate_name: str | None = None,
+    ) -> None:
+        completion_history.accept(
+            self,
+            request,
+            suggestion,
+            namespace=namespace,
+            candidate_kind=candidate_kind,
+            candidate_name=candidate_name,
+        )
 
     def _recover_background(self) -> None:
         discovery = self.discovery
         if discovery is None:
             return
+        snapshots = discovery.snapshot_copy() if hasattr(discovery, "snapshot_copy") else {}
         with self._lock:
+            completion_cache.prune_locked(self, snapshots)
             recovered = [
                 scope
                 for scope, request in self._incomplete_requests.items()
@@ -350,21 +408,25 @@ class CompletionCoordinator:
         self,
         *,
         on_error: Callable[[CompletionResult, Exception], None] | None = None,
+        on_success: Callable[[CompletionResult], None] | None = None,
+        refresh: bool = False,
     ) -> None:
-        """Eagerly queue Trino catalogs; schemas are appended after discovery."""
-        if self.backend != "trino" or self._catalogs is not None:
+        """Read only the connection's top-level namespace names."""
+        if not refresh and (self._catalogs is not None or self._schemas):
             return
         self._bootstrap_error = on_error
         self.enqueue(
             CompletionRequest(
                 self.connection_key,
                 self.backend,
-                "catalog",
+                "catalog" if self.backend == "trino" else "schema",
                 "",
                 context="startup",
             ),
             on_error=on_error,
+            on_success=on_success,
             bootstrap=True,
+            refresh=refresh,
         )
 
     def stop(self) -> None:
@@ -389,7 +451,7 @@ class CompletionCoordinator:
             and (self.discovery is None or self.discovery.is_stopped)
         )
 
-    def enqueue(
+    def enqueue(  # noqa: PLR0913 -- preserve subscriber/cancellation inputs plus explicit activation refresh.
         self,
         request: CompletionRequest,
         *,
@@ -397,19 +459,22 @@ class CompletionCoordinator:
         on_error: Callable[[CompletionResult, Exception], None] | None = None,
         bootstrap: bool = False,
         owner_id: str | None = None,
+        refresh: bool = False,
     ) -> int:
         on_success = on_success or (lambda _result: None)
         on_error = on_error or (lambda _result, _exc: None)
         request_id = self._next_id()
         with self._lock:
-            if self._stopping:
-                message = "Metadata coordinator is stopped; reacquire the connection."
+            if self._stopping or (
+                owner_id is not None and self._owners is not None and owner_id not in self._owners
+            ):
+                message = completion_cache.inactive_message(self)
                 raise _StoppedCoordinatorError(message)
         if request.kind == "keyword":
             on_success(CompletionResult(request, request_id, keyword_suggestions(request.prefix)))
             return request_id
 
-        cached = self.cached(request)
+        cached = None if refresh else self.cached(request)
         if cached is not None:
             on_success(CompletionResult(request, request_id, cached))
             return request_id
@@ -417,66 +482,65 @@ class CompletionCoordinator:
         scope = request.cache_key
         subscriber = _CompletionSubscriber(request, owner_id, request_id, on_success, on_error)
         with self._lock:
-            existing = self._tasks_by_scope.get(scope)
-            if existing is None and request.kind == "table":
-                existing = next(
-                    (
-                        task
-                        for task in self._tasks_by_scope.values()
-                        if task.request.metadata_scope == request.metadata_scope
-                        and request.prefix.casefold().startswith(task.request.prefix.casefold())
-                        and not task.cancellation.cancelled
-                    ),
-                    None,
-                )
+            if self._stopping or (
+                owner_id is not None and self._owners is not None and owner_id not in self._owners
+            ):
+                message = completion_cache.inactive_message(self)
+                raise _StoppedCoordinatorError(message)
+            cached = None if refresh else completion_cache.cached_locked(self, request)
+            existing = (
+                None if cached is not None else completion_cache.pending_locked(self, request)
+            )
             if existing is not None and not existing.cancellation.cancelled:
                 existing.subscribers.append(subscriber)
                 return request_id
-            self._queued_scopes.add(scope)
-            task = _CompletionTask(request, request_id, [subscriber], bootstrap)
-            self._queue.append(task)
-            self._tasks_by_scope[scope] = task
+            if cached is None:
+                self._queued_scopes.add(scope)
+                task = _CompletionTask(
+                    request, request_id, [subscriber], bootstrap, refresh=refresh
+                )
+                self._queue.append(task)
+                self._tasks_by_scope[scope] = task
+        if cached is not None:
+            on_success(CompletionResult(request, request_id, cached))
+            return request_id
         self._wake.set()
         return request_id
 
     def cached(self, request: CompletionRequest) -> tuple[str, ...] | None:
+        if (
+            request.kind == "table"
+            and request.schema is None
+            and completion_history.requires_default_resolution(self)
+        ):
+            return None
         with self._lock:
             if self._stopping:
                 return None
         if self.discovery is not None and request.kind != "column":
-            values = self.discovery.cached(request.kind, request.catalog, request.schema)
+            defaults = self._default_namespace()
+            values = self.discovery.cached(
+                request.kind,
+                request.catalog or (defaults[0] if request.kind == "table" else None),
+                request.schema or (defaults[1] if request.kind == "table" else None),
+            )
             if values is not None:
                 return filter_suggestions(values, request.prefix)
         with self._lock:
-            entry = self._cache.get(request.cache_key)
-            if entry is None and request.kind == "table":
-                entry = next(
-                    (
-                        value
-                        for key, value in self._cache.items()
-                        if key[:-1] == request.metadata_scope
-                        and request.prefix.casefold().startswith(str(key[-1]))
-                        and monotonic() - value.created_at < METADATA_CACHE_SECONDS
-                    ),
-                    None,
-                )
-        if entry is None or monotonic() - entry.created_at >= METADATA_CACHE_SECONDS:
-            return None
-        if request.kind == "column":
-            return tuple(
-                value
-                for value in entry.values  # noqa: PD011 -- dataclass tuple, not a dataframe.
-                if column_completion_matches(value, request.prefix, request.backend)
-            )
-        return filter_suggestions(entry.values, request.prefix)
+            return completion_cache.cached_locked(self, request)
 
     def invalidate_tables(self, *, rediscover: bool = True) -> None:
         """Discard table discovery and column snapshots after user DDL."""
         with self._lock:
+            for task in self._tasks_by_scope.values():
+                self._cancel_task(task)
             self._cache.clear()
             self._incomplete_scopes.clear()
             self._incomplete_requests.clear()
             self._table_columns.clear()
+            self._physical_columns.clear()
+            self._table_bindings.clear()
+            self._resolved_namespace = None
             self._columns_cached_at.clear()
             self._cache_generation += 1
         if rediscover and self.discovery is not None:
@@ -486,47 +550,37 @@ class CompletionCoordinator:
         """Invalidate only namespaces and columns affected by successful DDL."""
         affected = {key for key, reason in scopes.items() if reason == "ddl"}
         with self._lock:
+            completion_cache.invalidate_namespace_bindings_locked(self, affected)
+            if any(kind in {"catalog", "schema"} for kind, _catalog, _schema in affected):
+                self._resolved_namespace = None
+                self._namespace_invalidated = True
             self._cache = {
                 key: value
                 for key, value in self._cache.items()
                 if key[2] != "column" and (key[2], key[3] or "", key[5] or "") not in affected
             }
             for table in tuple(self._table_columns):
+                if not relation_bindings.parsed_table(self, table).db:
+                    continue
                 if column_in_scopes(table, self.backend, affected):
                     self._table_columns.pop(table, None)
                     self._columns_cached_at.pop(table, None)
             self._cache_generation += 1
 
-    def _columns_for_table(self, table: str) -> tuple[str, ...]:
+    def register_owner(self, owner_id: str) -> None:
         with self._lock:
-            cached = (
-                self._table_columns.get(table)
-                if monotonic() - self._columns_cached_at.get(table, 0) < METADATA_CACHE_SECONDS
-                else None
-            )
-            generation = self._cache_generation
-        if cached is None:
-            context = (
-                self.journal.action(
-                    self.connection_key,
-                    self.backend,
-                    "metadata",
-                    context={"kind": "column", "table": table},
-                )
-                if self.journal
-                else nullcontext()
-            )
-            with context, backend_operation() as operation:
-                cached = table_column_names(self.connection_key, table)
-                if operation.partial:
-                    message = "Column metadata is incomplete; retaining the last complete names."
-                    raise IncompleteMetadataError(message)
-            raise_if_cancelled()
-            with self._lock:
-                if generation == self._cache_generation:
-                    self._table_columns[table] = cached
-                    self._columns_cached_at[table] = monotonic()
-        return cached
+            if self._owners is None:
+                self._owners = set()
+            self._owners.add(owner_id)
+
+    def revoke_owner(self, owner_id: str) -> None:
+        with self._lock:
+            if self._owners is not None:
+                self._owners.discard(owner_id)
+        self.remove_owner(owner_id)
+
+    def _columns_for_table(self, table: str) -> tuple[str, ...]:
+        return relation_bindings.columns(self, table)
 
     def known_catalogs(self) -> tuple[str, ...] | None:
         return self._namespace_values("catalog", None)
@@ -539,14 +593,9 @@ class CompletionCoordinator:
             values = self.discovery.cached(kind, catalog)
             if values is not None:
                 return values
-        now = monotonic()
         with self._lock:
             for key, entry in self._cache.items():
-                if (
-                    entry.kind == kind
-                    and key[3] == catalog
-                    and now - entry.created_at < METADATA_CACHE_SECONDS
-                ):
+                if entry.kind == kind and key[3] == catalog:
                     return entry.values  # noqa: PD011 -- tuple-valued cache entry, not a dataframe.
         return None
 
@@ -633,7 +682,7 @@ class CompletionCoordinator:
             self._request_seq += 1
             return self._request_seq
 
-    def _worker(self) -> None:  # noqa: C901 -- keeps queue state changes in one worker loop.
+    def _worker(self) -> None:
         while True:
             self._wake.wait()
             task = self._take_task()
@@ -642,30 +691,7 @@ class CompletionCoordinator:
                     return
                 continue
             try:
-                with self._lock:
-                    generation = self._cache_generation
-                with activate_cancellation_scope(task.cancellation):
-                    raise_if_cancelled()
-                    raw_values = self._run(task.request)
-                    raise_if_cancelled()
-                listing = listing_result(raw_values)
-                values = (
-                    tuple(sorted(set(raw_values), key=str.casefold))
-                    if task.request.kind == "column"
-                    else normalize_completion_values(raw_values)
-                )
-            except AsyncSqlCancelled:
-                continue
-            except Exception as exc:  # noqa: BLE001 -- isolated metadata notice.
-                self._publish_error(task, generation, exc)
-            else:
-                with self._lock:
-                    if generation != self._cache_generation or task.cancellation.cancelled:
-                        continue
-                if not listing.complete:
-                    self._publish_partial(task, generation)
-                    continue
-                self._publish_result(task, values, generation)
+                execute_task(self, task)
             finally:
                 with self._lock:
                     self._in_flight = None
@@ -686,8 +712,8 @@ class CompletionCoordinator:
                 or self._stopping
             ):
                 return
-            self._incomplete_scopes.add(task.request.metadata_scope)
-            self._incomplete_requests[task.request.metadata_scope] = task.request
+            completion_cache.remember_incomplete_locked(self, task.request)
+            task.accepting_subscribers = False
             subscribers = tuple(task.subscribers)
             self._schedule_recovery(task.request)
         for subscriber in subscribers:
@@ -704,16 +730,16 @@ class CompletionCoordinator:
                 or self._stopping
             ):
                 return
-            self._incomplete_scopes.add(task.request.metadata_scope)
-            self._incomplete_requests[task.request.metadata_scope] = task.request
+            completion_cache.remember_incomplete_locked(self, task.request)
             # Keep certified names for a bounded retry window.
             for key, entry in tuple(self._cache.items()):
                 if key[:-1] == task.request.metadata_scope:
                     self._cache[key] = CompletionCacheEntry(entry.kind, entry.values)
+            task.accepting_subscribers = False
             subscribers = tuple(task.subscribers)
             self._schedule_recovery(task.request)
         for subscriber in subscribers:
-            previous = self.cached(subscriber.request)
+            previous = completion_cache.previous_values(self, subscriber.request)
             if previous is not None:
                 subscriber.on_success(
                     CompletionResult(subscriber.request, subscriber.request_id, previous)
@@ -743,17 +769,15 @@ class CompletionCoordinator:
             self._store_result_locked(task.request, values)
             self._incomplete_scopes.discard(task.request.metadata_scope)
             self._incomplete_requests.pop(task.request.metadata_scope, None)
+            task.accepting_subscribers = False
             subscribers = tuple(task.subscribers)
+        from .completion_execution import persist_result  # noqa: PLC0415 -- publication boundary.
+
+        values = persist_result(self, task, values)
         for subscriber in subscribers:
             subscriber.on_success(
                 CompletionResult(subscriber.request, subscriber.request_id, values)
             )
-        if task.bootstrap and task.request.kind == "catalog":
-            try:
-                for catalog in values:
-                    self.enqueue_schemas(catalog=catalog, on_error=self._bootstrap_error)
-            except _StoppedCoordinatorError:
-                return
 
     def _take_task(self) -> _CompletionTask | None:
         with self._lock:
@@ -780,7 +804,13 @@ class CompletionCoordinator:
             self._store_result_locked(request, values)
 
     def _store_result_locked(self, request: CompletionRequest, values: tuple[str, ...]) -> None:
-        self._cache[request.cache_key] = CompletionCacheEntry(request.kind, values)
+        cache_request = replace(request, prefix="") if request.kind == "table" else request
+        self._cache[cache_request.cache_key] = CompletionCacheEntry(request.kind, values)
+        if request.kind == "column":
+            # Derived projections are distinct from persistent table metadata.
+            projections = [key for key in self._cache if key[2] == "column"]
+            for key in projections[:-64]:
+                self._cache.pop(key, None)
         if request.kind == "catalog":
             self._catalogs = values
         elif request.kind == "schema":
@@ -801,11 +831,25 @@ class CompletionCoordinator:
                 catalog=request.catalog,
             )
         if request.kind == "table":
+            resolve_default = (
+                request.schema is None and completion_history.requires_default_resolution(self)
+            )
+            if request.schema is None and not completion_history.resolve_namespace(self):
+                message = "Current metadata namespace is unavailable."
+                raise IncompleteMetadataError(message)
+            if resolve_default and self.discovery is not None:
+                saved = self.discovery.cached(
+                    request.kind,
+                    request.catalog or self._default_namespace()[0],
+                    request.schema or self._default_namespace()[1],
+                )
+                if saved is not None:
+                    return MetadataListing(saved, extracted=False)
             return provider.list_tables(
                 connection_key=request.connection_key,
-                prefix=request.prefix,
-                schema=request.schema,
-                catalog=request.catalog,
+                prefix="",
+                schema=request.schema or self._default_namespace()[1],
+                catalog=request.catalog or self._default_namespace()[0],
             )
         return keyword_suggestions(request.prefix)
 
@@ -826,6 +870,8 @@ __all__ = [
     "MetadataProvider",
     "TrinoCompletionProvider",
     "_CoordinatorPoolEntry",
+    "backend_operation",
+    "column_completion_matches",
     "filter_suggestions",
     "get_connection_config",
     "journal_context",
@@ -835,4 +881,5 @@ __all__ = [
     "parse_completion_context",
     "persistent_discovery",
     "provider_for_backend",
+    "table_column_names",
 ]

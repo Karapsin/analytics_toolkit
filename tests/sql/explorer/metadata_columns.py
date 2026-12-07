@@ -36,6 +36,19 @@ def test_column_metadata_cursor_close_cannot_replace_the_query_outcome(monkeypat
     )
     connection = SimpleNamespace(cursor=lambda: cursor, close=lambda: closed.append("connection"))
     monkeypatch.setattr(column_names, "get_sql_connection", lambda key: connection)
+    adapter = column_names.get_backend_adapter("gp")
+
+    def fallback(*args, **kwargs):
+        raise primary
+
+    monkeypatch.setattr(
+        column_names,
+        "get_backend_adapter",
+        lambda backend: SimpleNamespace(
+            get_table_column_names=adapter.get_table_column_names,
+            get_table_column_types=fallback,
+        ),
+    )
     coordinator = CompletionCoordinator("gp", "gp", provider=FakeProvider())
     ready = Event()
     request = CompletionRequest(
@@ -54,7 +67,7 @@ def test_column_metadata_cursor_close_cannot_replace_the_query_outcome(monkeypat
         else:
             assert results == []
             assert errors == [primary]
-        assert closed == ["cursor", "connection"]
+        assert closed == ["cursor", "connection"] + (["connection"] if failure else [])
     finally:
         coordinator.stop()
         _wait_for(lambda: coordinator.is_stopped)

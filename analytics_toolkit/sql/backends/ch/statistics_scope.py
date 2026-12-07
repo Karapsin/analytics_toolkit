@@ -5,18 +5,17 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
-from analytics_toolkit.sql.connection.errors import ClickHouseClusterTopologyError
-
-from .dialect import sql_string_literal
 from .outage_context import STATISTICS_TARGETS
-from .outage_topology import query_rows
-from .replication_identity import certify_replication_identity, require_replica_layout
+from .replication_identity import (
+    certify_replication_identity,
+    replica_metadata,
+    require_replica_layout,
+)
 
 if TYPE_CHECKING:
     from .outage_session import OutageSession
 
 _MAX_PROOFS = 128
-_REPLICA_FIELDS = 6
 
 
 def preflight_statistics_targets(session: OutageSession) -> None:
@@ -29,20 +28,7 @@ def preflight_statistics_targets(session: OutageSession) -> None:
             ("replicated", "shared")
         )
         if objects and objects[0].engine.lower().startswith("replicated"):
-            rows = query_rows(
-                scope.client,
-                "SELECT _shard_num, zookeeper_path, replica_name, is_readonly, "  # noqa: S608 - identities rendered as escaped literals.
-                "is_session_expired, zookeeper_name "
-                f"FROM clusterAllReplicas({sql_string_literal(scope.cluster)}, system, replicas) "
-                f"WHERE database = {sql_string_literal(database)} "
-                f"AND table = {sql_string_literal(table)}",
-                settings=scope.probe_settings,
-                text_columns=(1, 2, 5),
-            )
-            replicas = {int(row[0]): row for row in rows if len(row) >= _REPLICA_FIELDS}
-            if len(replicas) != len(rows):
-                message = "Incomplete or duplicate replica metadata for logical statistics."
-                raise ClickHouseClusterTopologyError(message)
+            replicas = replica_metadata(scope, database, table, selected=selected)
             require_replica_layout(selected, replicas, f"{database}.{table}")
             selected = [host for host in selected if not bool(replicas[host.position][4])]
             _certify_cached(session, scope, objects, selected, replicas, database, table)

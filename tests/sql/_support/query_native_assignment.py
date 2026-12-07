@@ -4,22 +4,31 @@ from __future__ import annotations
 
 import importlib
 import ipaddress
+import json
 from copy import deepcopy
+from pathlib import Path
 
+from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends.models import SourceColumn
-from analytics_toolkit.sql.dml import query_native_assignment
+from analytics_toolkit.sql.dml import query_native_assignment, query_native_checkpoint
 from analytics_toolkit.sql.dml.transfer.flow import adaptive_input, attempt
 from analytics_toolkit.sql.dml.transfer.runtime import retry as transfer_retry
 from analytics_toolkit.sql.dml.transfer.runtime.models import RowBatch
 from sqlglot import Dialect, exp, parse_one
 
 from tests.conftest import DEFAULT_SQL_CONNECTIONS
-from tests.sql._support.created_gp_relations import locked_relation, relation_catalog_result
+from tests.sql._support.created_gp_relations import (
+    is_relation_catalog_query,
+    locked_relation,
+    relation_catalog_result,
+)
 from tests.sql._support.gp_description import description_column, native_catalog_row
 from tests.sql._support.gp_temporal_values import TemporalCursor
 from tests.sql._support.load_column_state import ExistingColumnStore
+from tests.sql._support.native_snapshot_protocol import snapshot_catalog_row
 from tests.sql._support.query_snapshot_sql import (
     expand_snapshot_stars,
+    from_clause,
     is_zero_limit_query,
     ordinal_snapshot_rows,
 )
@@ -84,6 +93,10 @@ class QueryNativeDatabase(NativeTransferDatabase):
         return statement
 
     def execute(self, connection, statement, params=None):
+        snapshot = snapshot_catalog_row(statement, self.tables, self.identity, backend="gp")
+        if snapshot is not None:
+            self.result_types = ["TEXT"] * len(snapshot)
+            return [snapshot], ["snapshot"] * len(snapshot)
         if "FROM pg_catalog.pg_type t WHERE t.oid = %s" in statement:
             self.commands.append(statement)
             self.result_types = ["TEXT", "INTEGER", "INTEGER"]
@@ -134,7 +147,7 @@ class QueryNativeDatabase(NativeTransferDatabase):
             ):
                 self.query_inspections.append(tree.sql(dialect="postgres"))
                 return [], self.query_names(tree)
-            source = tree.args["from_"].this
+            source = from_clause(tree).this
             is_probe = tree.find(exp.Table) is not None and any(
                 table.name in {"source_rows", "events"} for table in tree.find_all(exp.Table)
             )
@@ -165,7 +178,7 @@ class QueryNativeDatabase(NativeTransferDatabase):
             return self.query_names(tree.this)
         if not isinstance(tree.expressions[0], exp.Star):
             return [item.alias_or_name for item in tree.expressions]
-        source = tree.args["from_"].this
+        source = from_clause(tree).this
         return (
             self.query_names(source)
             if isinstance(source, exp.Subquery)
@@ -176,7 +189,7 @@ class QueryNativeDatabase(NativeTransferDatabase):
         tree = expand_snapshot_stars(self, tree)
         if isinstance(tree, exp.Subquery):
             return self.query_types(tree.this)
-        source = tree.args["from_"].this
+        source = from_clause(tree).this
         if isinstance(source, exp.Subquery):
             source_schema = dict(
                 zip(
@@ -226,9 +239,11 @@ class QueryNativeCursor(TemporalCursor):
             description_column(name, native_type)
             for (name, *_rest), native_type in zip(self.description or [], database.result_types)
         ]
+        if is_relation_catalog_query(text):
+            return
         tree = parse_one(database._ddl_schema_prefix(text), read="postgres")
         if database.snapshot_header_rename and isinstance(tree, exp.Select):
-            source = tree.args.get("from_")
+            source = from_clause(tree)
             if (
                 source is not None
                 and isinstance(source.this, exp.Subquery)
@@ -254,14 +269,22 @@ class QueryNativeConnection(NativeTransferConnection):
         super().__init__(database)
         self.alias = alias
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         return QueryNativeCursor(self)
 
     def close(self):
         self.database.closed.append(self)
 
 
-def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True):
+def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True, staging=True):
+    if staging:
+        path = Path(".connections")
+        configurations = json.loads(path.read_text())
+        configurations["gp"]["transfer_staging_schema"] = (
+            configurations["gp"].get("transfer_staging_schema") or "sandbox"
+        )
+        set_connections_path(path)
+        path.write_text(json.dumps(configurations))
     database = QueryNativeDatabase(rows, native_type=native_type, exists=exists)
     databases = {"gp": database, "gp_sandbox": database, "ch": database}
 
@@ -280,7 +303,14 @@ def install_query_native(monkeypatch, rows, *, native_type="TEXT", exists=True):
             selected.python_selected_rows.append(decoded)
             yield RowBatch(columns, [decoded])
 
-    for module in (create, adaptive_input, attempt, transfer_retry, query_native_assignment):
+    for module in (
+        create,
+        adaptive_input,
+        attempt,
+        transfer_retry,
+        query_native_assignment,
+        query_native_checkpoint,
+    ):
         monkeypatch.setattr(module, "get_sql_connection", connect)
     monkeypatch.setattr(adaptive_input, "iter_source_batches", read)
     monkeypatch.setattr(attempt, "iter_source_batches", read)

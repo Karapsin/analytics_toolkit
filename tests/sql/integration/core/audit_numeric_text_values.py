@@ -249,13 +249,16 @@ def test_finite_numeric_text_loads_preserve_exact_values_and_reject_invalid_last
             ("small_float", "private-invalid-numeric"),
             ("small_float", "3.5e38"),
             ("wide_float", "1e309"),
-            ("wide_float", "NaN"),
-            ("wide_float", "Infinity"),
             ("amount", "private-invalid-numeric"),
             ("amount", f"{10**29}.000000000"),
             ("amount", "1.0000000001"),
-            ("amount", "NaN"),
         ]
+        if backend == "ch":
+            invalid_cases.extend(
+                [("wide_float", "NaN"), ("wide_float", "Infinity"), ("amount", "NaN")]
+            )
+        elif backend == "trino":
+            invalid_cases.append(("amount", "NaN"))
         for column, bad in invalid_cases:
             invalid = incoming.copy(deep=True)
             invalid.loc[len(invalid) - 1, column] = bad

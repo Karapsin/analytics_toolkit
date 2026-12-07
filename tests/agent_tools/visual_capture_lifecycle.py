@@ -103,16 +103,43 @@ def test_state_lost_during_final_drain_blocks_export(
     app = FakeCaptureApp(lambda _attempt: None)
     monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
     monkeypatch.setattr(capture, "_scene_ready", lambda _app: app.pauses == 1)
-    monkeypatch.setattr(
-        capture, "_write_evidence", lambda *_args: pytest.fail("unready validation")
-    )
+
+    def diagnostic_geometry(_app: object, _scene: str, fresh: Path, _manifest: Path) -> None:
+        assert fresh != evidence
+        fresh.write_text('{"ok": false, "assertions": {"state": false}}', encoding="utf-8")
+
+    monkeypatch.setattr(capture, "_write_evidence", diagnostic_geometry)
+    monkeypatch.setattr(capture, "_capture_frame", lambda *_args: pytest.fail("unready frame"))
     monkeypatch.setattr(capture, "_write_png", lambda *_args: pytest.fail("unready export"))
-    with pytest.raises(RuntimeError, match="not ready"):
+    with pytest.raises(RuntimeError, match="timed out"):
         asyncio.run(
             capture.capture_scene("save-changes", evidence, tmp_path / "manifest", tmp_path / "png")
         )
-    assert app.pauses == 2
+    assert app.pauses == 101
     assert not evidence.exists()
+
+
+def test_transient_readiness_loss_during_drain_waits_for_the_settled_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    evidence = tmp_path / "geometry.json"
+    evidence.write_text('{"ok": true}', encoding="utf-8")
+    app = FakeCaptureApp(lambda _attempt: None)
+    exported = []
+    monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
+    monkeypatch.setattr(capture, "_scene_ready", lambda _app: app.pauses != 2)
+    monkeypatch.setattr(capture, "_fresh_geometry_ready", lambda *_args: True)
+
+    def export(*_args: object) -> None:
+        assert app.pauses == 4
+        assert capture._scene_ready(app)
+        exported.append(True)
+
+    monkeypatch.setattr(capture, "_capture_frame", export)
+    asyncio.run(
+        capture.capture_scene("editor-ready", evidence, tmp_path / "manifest", tmp_path / "png")
+    )
+    assert exported == [True]
 
 
 def test_bounded_wait_accepts_settled_geometry_and_exports_once(
@@ -128,12 +155,42 @@ def test_bounded_wait_accepts_settled_geometry_and_exports_once(
     exported = []
     monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
     monkeypatch.setattr(capture, "_scene_ready", lambda _app: app.pauses >= 3)
+    monkeypatch.setattr(capture, "_fresh_geometry_ready", lambda *_args: True)
     monkeypatch.setattr(capture, "_capture_frame", lambda *_args: exported.append(True))
     asyncio.run(
         capture.capture_scene("save-changes", evidence, tmp_path / "manifest", tmp_path / "png")
     )
     assert app.pauses == 4
     assert exported == [True]
+
+
+@pytest.mark.parametrize("first_failure", ["geometry", "missing", "teardown"])
+def test_capture_retries_when_fresh_geometry_lags_a_retained_pass(
+    monkeypatch, tmp_path, first_failure
+):
+    evidence = tmp_path / "geometry.json"
+    evidence.write_text('{"ok": true}', encoding="utf-8")
+    app = FakeCaptureApp(lambda _attempt: None)
+    exported, observed = [], []
+    monkeypatch.setattr(capture, "create_scene", lambda *_args: app)
+    monkeypatch.setattr(capture, "_scene_ready", lambda _app: True)
+
+    def fresh(_app, _scene, path, _manifest):
+        assert path != evidence
+        observed.append(app.pauses)
+        if app.pauses == 2 and first_failure != "geometry":
+            message = "layout is not mounted yet"
+            error = capture.NoMatches if first_failure == "missing" else capture.ScreenStackError
+            raise error(message)
+        path.write_text(json.dumps({"ok": app.pauses >= 4}), encoding="utf-8")
+
+    monkeypatch.setattr(capture, "_write_evidence", fresh)
+    monkeypatch.setattr(capture, "_capture_frame", lambda *_args: exported.append(app.pauses))
+    asyncio.run(
+        capture.capture_scene("editor-ready", evidence, tmp_path / "manifest", tmp_path / "png")
+    )
+    assert observed == [2, 4]
+    assert exported == [4]
 
 
 @pytest.mark.parametrize(

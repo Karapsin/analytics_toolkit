@@ -11,7 +11,7 @@ from typing import Any
 
 from .errors import SqlExplorerConfigurationError
 
-SETTINGS_VERSION = 4
+SETTINGS_VERSION = 5
 DEFAULT_RUN_BINDING = "ctrl+enter"
 _FUNCTION_KEY_RE = re.compile(r"f(?:[1-9]|1[0-2])\Z")
 _MODIFIED_KEY_RE = re.compile(r"(?:ctrl|alt)\+(?:enter|[a-z])\Z")
@@ -67,6 +67,7 @@ class ExplorerSettings:
     horizontal_size: int | None = None
     vertical_size: int | None = None
     keyboard_mode: bool = False
+    aggressive_autocomplete: bool = True
 
 
 @dataclass(frozen=True)
@@ -157,7 +158,7 @@ def _settings_from_mapping(raw: Any) -> ExplorerSettings:
         message = "settings must contain a JSON object"
         raise TypeError(message)
     version = raw.get("version")
-    if version not in {1, 2, 3, SETTINGS_VERSION}:
+    if version not in {1, 2, 3, 4, SETTINGS_VERSION}:
         message = f"unsupported settings version {raw.get('version')!r}"
         raise ValueError(message)
     confirm_mutations = raw.get("confirm_mutations")
@@ -184,6 +185,10 @@ def _settings_from_mapping(raw: Any) -> ExplorerSettings:
     if not isinstance(keyboard_mode, bool):
         message = "keyboard_mode must be a boolean"
         raise TypeError(message)
+    aggressive_autocomplete = raw.get("aggressive_autocomplete", True)
+    if not isinstance(aggressive_autocomplete, bool):
+        message = "aggressive_autocomplete must be a boolean"
+        raise TypeError(message)
     return ExplorerSettings(
         run_binding=normalize_run_binding(run_binding),
         confirm_mutations=confirm_mutations,
@@ -192,6 +197,7 @@ def _settings_from_mapping(raw: Any) -> ExplorerSettings:
         horizontal_size=sizes[0],
         vertical_size=sizes[1],
         keyboard_mode=keyboard_mode,
+        aggressive_autocomplete=aggressive_autocomplete,
     )
 
 

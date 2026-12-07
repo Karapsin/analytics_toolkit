@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
+from analytics_toolkit.general import set_connections_path
 from analytics_toolkit.sql.backends.calendar_ticks import days_from_civil
 from analytics_toolkit.sql.core.exact_values import ExactTemporal
 
@@ -16,6 +20,14 @@ del _install_fixture
 def _target(monkeypatch, install, *, before="memory", after=None):
     wide = ExactTemporal(days_from_civil(10000, 1, 1) * 86400 * 10**9 + 1, 9, wall_time=True)
     state = install("trino", rows=((None,), (wide,)), native_type="TIMESTAMP(12)")
+    # This suite certifies Python transport/storage encoding; native same-key
+    # assignment is covered by the owned checkpoint and native domain suites.
+    path = Path(".connections")
+    configurations = json.loads(path.read_text())
+    configurations["trino_source"] = {**configurations["trino"], "transfer_staging_schema": None}
+    configurations["trino"]["transfer_staging_schema"] = None
+    path.write_text(json.dumps(configurations))
+    set_connections_path(path)
     state.metadata = []
 
     class Cursor:
@@ -61,9 +73,10 @@ def _target(monkeypatch, install, *, before="memory", after=None):
 
 def _run():
     return create.create_table_from_sql(
-        "trino",
+        "trino_source",
         "target_catalog.sandbox.events",
         "SELECT id FROM sandbox.source",
+        table_db="trino",
         table_schema={"id": "TIMESTAMP(9)"},
         drop_target_if_exists=True,
         retry_cnt=1,

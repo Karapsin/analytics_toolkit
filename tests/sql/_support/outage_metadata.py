@@ -139,6 +139,7 @@ def _replica_records(client, origins):
             definition = _table_definition(table)
             records.append(
                 {
+                    **_instance(host, port),
                     "_shard_num": position,
                     "database": definition["database"],
                     "table": definition["name"],
@@ -164,7 +165,7 @@ def _keeper_records(client, origins):
     replicas = _replica_records(client, available)
     domains = getattr(client.cluster, "keeper_domains", {})
     records = []
-    for position, observer, _port in origins:
+    for position, observer, observer_port in origins:
         for replica in replicas:
             owner = replica["replica_name"]
             if domains.get(observer, "shared") != domains.get(owner, "shared"):
@@ -176,6 +177,7 @@ def _keeper_records(client, origins):
             )
             records.append(
                 {
+                    **_instance(observer, observer_port),
                     "_shard_num": position,
                     "name": "is_active",
                     "value": f"UUID_'{identity}'",
@@ -282,6 +284,9 @@ def _metadata_records(client, statement, table, origins, settings):
 def metadata_rows(client, statement, *, settings=None):
     if not isinstance(statement, exp.Select):
         return None
+    routed = _view_metadata_rows(client, statement, settings)
+    if routed is not None:
+        return routed
     fields = tuple(_field_name(item).casefold() for item in statement.expressions)
     source = statement.args.get("from_")
     if source is None:
@@ -294,9 +299,45 @@ def metadata_rows(client, statement, *, settings=None):
         name = next(iter(_cluster_names(statement)))
         return list(_members(client, name))
     records = _metadata_records(client, statement, table, _origins(client, source), settings)
-    if records is None:
+    return None if records is None else _project_rows(statement, records)
+
+
+def _view_metadata_rows(client, statement, settings):
+    source = statement.args.get("from_")
+    function = (
+        source.this.this if source is not None and isinstance(source.this, exp.Table) else None
+    )
+    if not isinstance(function, exp.Anonymous) or function.name.casefold() != "clusterallreplicas":
         return None
-    return _project_rows(statement, records)
+    args = function.expressions
+    if (
+        len(args) != 2
+        or not isinstance(args[1], exp.Anonymous)
+        or args[1].name.casefold() != "view"
+    ):
+        return None
+    inner = args[1].expressions[0]
+    selected = _system_source(inner.args["from_"].this)
+    if selected is None:
+        return None
+    _source, table, _remote = selected
+    remote = exp.Table(
+        this=exp.Anonymous(
+            this=function.name,
+            expressions=[args[0].copy(), exp.Literal.string("system"), exp.Literal.string(table)],
+        )
+    )
+    records = _metadata_records(client, inner, table, _origins(client, remote), settings)
+    where = inner.args.get("where")
+    projected = [
+        {
+            "_shard_num": record["_shard_num"],
+            **{item.alias_or_name: _project(item, record) for item in inner.expressions},
+        }
+        for record in records
+        if where is None or _matches(where.this, record)
+    ]
+    return _project_rows(statement, projected)
 
 
 def _local_identity(client, fields):

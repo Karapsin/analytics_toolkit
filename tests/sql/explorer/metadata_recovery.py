@@ -9,10 +9,13 @@ from analytics_toolkit.sql.execution.cancellation import AsyncSqlCancelled
 from analytics_toolkit.sql_explorer import background_metadata as module
 from analytics_toolkit.sql_explorer.background_metadata import BackgroundMetadata
 from analytics_toolkit.sql_explorer.completion import CompletionCoordinator, CompletionRequest
+from analytics_toolkit.sql_explorer.form_metadata import form_mutation_statements
 from analytics_toolkit.sql_explorer.journal import QueryJournal
+from analytics_toolkit.sql_explorer.journal_metadata import describe_sql
 from analytics_toolkit.sql_explorer.journal_workers import JournalMetadataProvider
 from analytics_toolkit.sql_explorer.metadata_ledger import MetadataLedger
 from analytics_toolkit.sql_explorer.metadata_store import MetadataStore
+from analytics_toolkit.sql_explorer.metadata_usage import event_usage
 
 from tests.sql._support.completion import FakeProvider, _wait_for
 
@@ -73,7 +76,8 @@ def test_history_read_failure_is_optional(tmp_path, monkeypatch, with_journal):
         )
         discovery._consume_history()
         if journal:
-            assert "busy" in journal.take_warning()
+            assert journal.take_warning() is None
+            assert "busy" in (journal.directory / "metadata-diagnostics.jsonl").read_text()
     finally:
         discovery.stop()
         _wait_for(lambda: discovery.is_stopped)
@@ -81,13 +85,13 @@ def test_history_read_failure_is_optional(tmp_path, monkeypatch, with_journal):
 
 def test_history_pages_invalidate_dropped_schema_and_table_columns(tmp_path, monkeypatch):
     journal = QueryJournal(tmp_path)
-    for statement in ("DROP TABLE sales.orders", "DROP SCHEMA sales"):
-        with journal.action("gp", "gp", "user", user_sql=statement):
-            pass
     monkeypatch.setattr(module, "HISTORY_PAGE_SIZE", 1)
     discovery = BackgroundMetadata(
         "gp", "gp", FakeProvider(), None, journal=journal, on_error=lambda error: None
     )
+    for statement in ("DROP TABLE sales.orders", "DROP SCHEMA sales"):
+        with journal.action("gp", "gp", "user", user_sql=statement):
+            pass
     invalidations = []
     discovery.on_ddl = invalidations.append
     try:
@@ -209,6 +213,7 @@ def test_late_ddl_during_fetch_rejects_stale_result(monkeypatch):
         count += 1
         if count == 2:
             discovery.ledger.consume(1, 1, {("schema", "", ""): "ddl"}, [])
+            discovery._pending_scopes.add(("schema", "", ""))
 
     monkeypatch.setattr(discovery, "_consume_history", history)
     try:
@@ -226,21 +231,124 @@ def test_completion_listener_failure_does_not_lose_history(tmp_path):
     journal.subscribe("gp", Mock(side_effect=RuntimeError("observer failed")))
     with journal.action("gp", "gp", "user", user_sql="select 1"):
         pass
-    assert "observer failed" in journal.take_warning()
+    assert journal.take_warning() is None
+    assert "observer failed" in (journal.directory / "metadata-diagnostics.jsonl").read_text()
     assert len(journal.store("gp").completed_since(0)) == 1
 
 
 def test_form_creation_feed_uses_completed_mutations_only(tmp_path):
     journal = QueryJournal(tmp_path)
-    with journal.action("gp", "gp", "create_table") as action:
-        for statement in ("SELECT * FROM source.orders", "CREATE TABLE sales.orders (id INT)"):
+    with journal.action(
+        "gp",
+        "gp",
+        "create_table",
+        context={"table_name": "sales.orders", "metadata": {"schema": "sales"}},
+    ) as action:
+        for statement in (
+            "SELECT * FROM source.orders",
+            "CREATE TABLE private_checkpoint.stage (id INT)",
+            "INSERT INTO private_checkpoint.stage SELECT * FROM sales.orders",
+            "CREATE TABLE sales.orders (id INT)",
+            "INSERT INTO sales.orders SELECT * FROM private_checkpoint.stage",
+            "ALTER TABLE sales.orders ADD COLUMN priority INTEGER",
+            "DROP TABLE private_checkpoint.stage",
+            "CREATE SCHEMA private_checkpoint_namespace",
+        ):
             with action.submission(statement):
                 pass
         message = "failed"
-        with pytest.raises(ValueError, match="failed"), action.submission("DROP TABLE sales.keep"):
+        with pytest.raises(ValueError, match="failed"), action.submission(
+            "DROP TABLE sales.orders"
+        ):
             raise ValueError(message)
     events = journal.store("gp").completed_since(0)
-    assert [statement["action"] for statement in events[0]["statements"]] == ["create"]
+    assert [statement["action"] for statement in events[0]["statements"]] == [
+        "create",
+        "insert",
+        "alter",
+    ]
+    target = {"kind": "table", "catalog": None, "schema": "sales", "name": "orders"}
+    assert all(statement["objects"] == [target] for statement in events[0]["statements"])
+    scopes, objects = event_usage(
+        events[0],
+        {("schema", "", ""): ("sales",)},
+        {},
+        lambda *args: pytest.fail("explicit target must not require remote resolution"),
+    )
+    assert set(scopes) == {("table", "", "sales")}
+    assert set(objects) == {("table", "", "sales", "orders")}
+
+
+@pytest.mark.parametrize(
+    ("backend", "target", "metadata", "sql"),
+    [
+        ("gp", "SALES.ORDERS", {}, "CREATE TABLE sales.orders (id INT)"),
+        ("gp", '"Sales"."Orders"', {}, 'CREATE TABLE "Sales"."Orders" (id INT)'),
+        ("gp", "orders", {"schema": "sales"}, "CREATE TABLE sales.orders (id INT)"),
+        ("ch", "orders", {"database": "data"}, "CREATE TABLE data.orders (id Int64)"),
+        (
+            "trino",
+            "sales.orders",
+            {"catalog": "iceberg"},
+            "CREATE TABLE iceberg.sales.orders (id INT)",
+        ),
+        (
+            "trino",
+            '"Ice.Cat"."Sales"."Orders"',
+            {},
+            'CREATE TABLE "Ice.Cat"."Sales"."Orders" (id INT)',
+        ),
+    ],
+)
+def test_form_feed_target_honors_sql_identity_and_known_defaults(backend, target, metadata, sql):
+    statements = describe_sql(sql, backend)
+    event = {"backend": backend, "context": {"table_name": target, "metadata": metadata}}
+    assert form_mutation_statements(event, statements) == statements
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        ["old context"],
+        {},
+        {"table_name": None},
+        {"table_name": " "},
+        {"table_name": "orders"},
+        {"table_name": "sales.orders", "metadata": None},
+        {"table_name": ")"},
+        {"table_name": "UNNEST(ARRAY[1])"},
+        {"table_name": "sales.orders alias"},
+        {"table_name": '""'},
+    ],
+)
+def test_legacy_or_unresolved_form_target_does_not_infer_internal_namespaces(context):
+    event = {"backend": "gp", "context": context}
+    statements = describe_sql("CREATE TABLE private_checkpoint.orders (id INT)", "gp")
+    assert form_mutation_statements(event, statements) == []
+
+
+@pytest.mark.parametrize("obj", ["old malformed descriptor", {"kind": "table", "name": 17}])
+def test_malformed_form_objects_are_ignored_without_inferred_namespace(obj):
+    event = {"backend": "gp", "context": {"table_name": "sales.orders"}}
+    assert form_mutation_statements(event, [{"action": "insert", "objects": [obj]}]) == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DROP TABLE sales.orders",
+        "ALTER TABLE sales.staging RENAME TO orders",
+        "CREATE TABLE sales.orders AS SELECT * FROM private_checkpoint.stage",
+    ],
+)
+def test_visible_form_mutation_keeps_only_the_entered_relation(sql):
+    event = {"backend": "gp", "context": {"table_name": "sales.orders"}}
+    statements = form_mutation_statements(event, describe_sql(sql, "gp"))
+    assert len(statements) == 1
+    assert statements[0]["objects"] == [
+        {"kind": "table", "catalog": None, "schema": "sales", "name": "orders"}
+    ]
 
 
 def test_journal_read_never_creates_missing_file_and_rechecks_version(tmp_path, monkeypatch):

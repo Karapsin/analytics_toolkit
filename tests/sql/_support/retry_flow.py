@@ -30,6 +30,7 @@ class SourceConversionError(Exception):
 class FailingSourceCursor:
     def __init__(self, error: Exception) -> None:
         self.error = error
+        self.description = [("id", 23, None, None, None, None, None)]
         self.execute_calls = 0
         self.close_calls = 0
 
@@ -48,7 +49,7 @@ class FailingSourceConnection:
         self.cursor_obj = FailingSourceCursor(error)
         self.rollback_calls = 0
 
-    def cursor(self) -> FailingSourceCursor:
+    def cursor(self, **_kwargs) -> FailingSourceCursor:
         return self.cursor_obj
 
     def rollback(self) -> None:
@@ -112,6 +113,8 @@ def arrange_stage_insert_failure(
 
 
 def record_source_replacements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # The fake source returns decoded integers, without a psycopg2 C cursor.
+    monkeypatch.setattr("psycopg2.extensions.register_type", lambda *_args: None)
     replacements: list[str] = []
     monkeypatch.setattr(
         source_module,

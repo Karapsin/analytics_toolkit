@@ -9,6 +9,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
+from analytics_toolkit.sql.backends.trino.bindings import parameterized_values
 from analytics_toolkit.sql.backends.trino.parameters import normalize_value
 from analytics_toolkit.sql.connection.get_sql_connection import get_sql_connection
 from analytics_toolkit.sql.core.exact_values import ExactClock
@@ -42,9 +43,13 @@ def _clock_parts(value: Any) -> tuple[int, int | None]:
 def _cast(cursor: Any, value: Any, native: str, native_control: str) -> tuple[Any, Any]:
     # The control uses independent native TIME literals, never the normalized
     # parameter text. Both casts share one query's session-start timezone.
+    expression, parameters = parameterized_values(
+        ["clock"], [(normalize_value(value, native),)], {"clock": native}
+    )
     cursor.execute(
-        f"/* {_label()} */ SELECT CAST(? AS {native}), CAST({native_control} AS {native})",
-        [normalize_value(value, native)],
+        f"/* {_label()} */ SELECT actual, CAST({native_control} AS {native}) "
+        f"FROM (VALUES {expression}) AS witness(actual)",
+        parameters,
     )
     rows = cursor.fetchall()
     assert len(rows) == 1

@@ -16,7 +16,7 @@ coverage stage is the canonical Python 3.14 test run and enforces 90% branch
 coverage, plus the stricter committed statement and branch ratchets in
 `release_routines/coverage_targets.json`. Artifact smoke tests run next on Python
 3.14. Static tooling retains its pinned Python 3.11 runtime. The full Python
-3.9 through 3.14 compatibility matrix and Python 3.9 minimum-dependency environment
+3.10 through 3.14 compatibility matrix and Python 3.10 minimum-dependency environment
 run after dev merges and during release validation, outside the dev merge gate. The matrix
 also runs offline DataLens conformance on Python 3.10 with SDK 3.1.0 and 3.2.0.
 The post-merge Python matrix comes from `release_routines/python_support.json`;
@@ -26,8 +26,8 @@ dependencies cannot install on a newer minor. See `docs/PYTHON_SUPPORT.md` befor
 changing supported Python versions.
 The matrix defaults to three parallel tox workers; set `PRECOMMIT_PARALLELISM` to a
 positive integer to tune local resource use. The minimum environment must also
-pass `pip check`. Runtime validation starts at Python 3.9; package support metadata
-and static syntax targets retain the public Python 3.8 floor.
+pass `pip check`. Runtime validation, package metadata, and static syntax targets all start at
+Python 3.10. The permanent support floor also caps the rolling seven/eight-minor window.
 
 Each successful managed stage writes a private receipt below `.rag_index/`.
 Interrupted or failed runs may reuse a stage for 24 hours only when the working

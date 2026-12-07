@@ -140,14 +140,16 @@ def source_key_validation_frame(
     """Keep intrinsic aware instants distinct before authoritative schema discovery."""
     if not key_columns:
         return df
-    import pandas as pd  # noqa: PLC0415 -- object identities do not coerce caller values.
+    from analytics_toolkit.sql.backends.key_frames import (  # noqa: PLC0415 -- shared final-buffer producer.
+        converted_key_column,
+    )
 
     frame = df
     for name in key_columns:
-        original = list(df[name])
-        values = [_source_key_value(value) for value in original]
-        if any(value is not before for value, before in zip(values, original)):
+        source = df[name]
+        column = converted_key_column(source, _source_key_value, copy_unchanged=False)
+        if column is not source:
             if frame is df:
                 frame = df.copy(deep=False)
-            frame[name] = pd.Series(values, index=df.index, dtype=object)
+            frame[name] = column
     return frame

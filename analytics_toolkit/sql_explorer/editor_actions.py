@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlglot
 from sqlparse import tokens
 
 from analytics_toolkit._sql_statements import sql_tokens
@@ -11,6 +12,12 @@ PAIRS = {"(": ")", "[": "]", "{": "}", "'": "'", '"': '"', "`": "`"}
 
 def code_context(text: str, offset: int) -> bool:
     """Whether insertion is outside a SQL comment or quoted token."""
+    # The PostgreSQL lexer recognizes dollar delimiters, including unfinished
+    # tagged strings which cannot be repaired by a generic quote suffix.
+    try:
+        sqlglot.tokenize(text[:offset], read="postgres")
+    except sqlglot.errors.TokenError:
+        return False
     cursor = 0
     # Complete unfinished lexical constructs solely for token classification.
     # This also recognizes an unclosed comment/string around an end-of-buffer caret.

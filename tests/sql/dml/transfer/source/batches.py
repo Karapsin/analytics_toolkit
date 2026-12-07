@@ -100,7 +100,7 @@ class FakeDbapiConnection:
     def __init__(self, cursor: FakeDbapiCursor) -> None:
         self.cursor_obj = cursor
 
-    def cursor(self) -> FakeDbapiCursor:
+    def cursor(self, **_kwargs) -> FakeDbapiCursor:
         return self.cursor_obj
 
 

@@ -70,7 +70,13 @@ def _binary_client(transport: str) -> Any:
                 block.columns_with_types,
             )
 
+        def execute_iter(_query: str, **_kwargs: Any) -> Any:
+            block = exact_block_stream(BinaryNativeSource(_binary()), raw.connection.context).read()
+            raw.packet_generator = lambda: iter([SimpleNamespace(block=block)])
+            return raw.iter_receive_result(with_column_types=True)
+
         raw.execute = execute
+        raw.execute_iter = execute_iter
         return client
     from clickhouse_connect.driver.transform import NativeTransform  # noqa: PLC0415
 
@@ -81,6 +87,9 @@ def _binary_client(transport: str) -> Any:
         def query(self, _query: str, **kwargs: Any) -> Any:
             context = http_query_context(column_oriented=kwargs.get("column_oriented", False))
             return self._transform.parse_response(http_source(_binary()), context)
+
+        def query_column_block_stream(self, query: str, **_kwargs: Any) -> Any:
+            return self.query(query, column_oriented=True).column_block_stream
 
     return ExactHTTPClient(Raw())
 

@@ -155,6 +155,9 @@ def exact_http_type(
     from clickhouse_connect.datatypes.temporal import DateTime, DateTime64  # noqa: PLC0415
 
     datatype = copy(datatype)
+    from .http_bigint import install_python_integer_writer  # noqa: PLC0415
+
+    install_python_integer_writer(datatype)
     if isinstance(datatype, Float):
         datatype._atk_float_finalizer = getattr(  # noqa: SLF001 -- retain SDK format/context behavior.
             datatype,
@@ -199,6 +202,9 @@ def exact_http_type(
 
 
 class ExactHTTPTransform:
+    # The synchronous SDK can consume the exact encoder without queuing blocks.
+    threaded_insert = False
+
     def __init__(self, original: Any, *, default_timezone: Any = None) -> None:
         self._original = original
         self._default_timezone = default_timezone
@@ -280,7 +286,7 @@ class ExactHTTPTransform:
         initial = block()
         if initial is None:
             owned_source.close()
-            return QueryResult([])
+            return QueryResult([], iter(()), (), (), context.column_oriented, owned_source)
 
         def blocks() -> Any:
             yield initial
@@ -351,12 +357,22 @@ class ExactHTTPClient:
             result.column_names, result.result_columns, row_count=result.row_count
         )
 
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        from .column_stream import http_columns  # noqa: PLC0415 -- optional HTTP SDK.
+
+        return http_columns(self._client, sql, **kwargs)
+
     def insert_df(self, table: str, df: Any, column_names: Any = None, **kwargs: Any) -> Any:
         # InsertContext's dataframe path asks DateTime64 for a NumPy dtype even
         # for object columns. Row values avoid that unsupported-scale path.
+        from .validation_rows import dataframe_rows  # noqa: PLC0415 -- shared lazy row geometry.
+
+        rows = dataframe_rows(df)
+        for _ in rows:
+            pass
         return self._client.insert(
             table,
-            list(df.itertuples(index=False, name=None)),
+            rows,
             column_names=list(df.columns) if column_names is None else column_names,
             **kwargs,
         )

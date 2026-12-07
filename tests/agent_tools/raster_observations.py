@@ -238,14 +238,14 @@ def test_binding_separates_reviewed_history_from_execution_and_hashes_replayed_b
     monkeypatch.setenv("RASTER_SOURCE_HEAD", "actual-candidate")
     monkeypatch.setenv("GITHUB_RUN_ID", "new-run")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
-    monkeypatch.setenv("RASTER_PROFILE", "py39-min")
+    monkeypatch.setenv("RASTER_PROFILE", "py310-min")
     monkeypatch.delenv("GITHUB_WORKFLOW_SHA", raising=False)
     before = raster_transport.source_binding()
     assert before["github"]["GITHUB_SHA"] == "actual-workflow-checkout"
     assert before["github"]["RASTER_SOURCE_HEAD"] == "actual-candidate"
     assert before["github"]["GITHUB_RUN_ID"] == "new-run"
     assert before["github"]["GITHUB_RUN_ATTEMPT"] == "2"
-    assert before["github"]["RASTER_PROFILE"] == "py39-min"
+    assert before["github"]["RASTER_PROFILE"] == "py310-min"
     assert before["github"]["GITHUB_WORKFLOW_SHA"] == "unavailable"
     assert before["plan_sha256"] == (
         "a55bf7b312a52313013a3dc4022f66541ebf53db1441215f687f1caddb048783"
@@ -320,7 +320,7 @@ def test_artifact_admission_preserves_caps_and_reports_original_omitted_identiti
     assert "incomplete" in omitted[0]["status"]
 
 
-@pytest.mark.parametrize("profile", ["py39-latest", "py39-min"])
+@pytest.mark.parametrize("profile", ["py310-latest", "py310-min"])
 def test_probe_keeps_strict_failure_and_collects_remaining_environment_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
 ) -> None:
@@ -362,8 +362,8 @@ def test_probe_keeps_strict_failure_and_collects_remaining_environment_evidence(
     install = arguments["install"]
     assert install[-1] == str(output.resolve() / "distribution/renderer.whl")
     assert "Pillow>=10,<13" in install
-    if profile == "py39-min":
-        assert install[install.index("-c") + 1] == "constraints/py39-min.txt"
+    if profile == "py310-min":
+        assert install[install.index("-c") + 1] == "constraints/py310-min.txt"
         assert "pytest==8.3.5" in install
     else:
         assert "-c" not in install

@@ -54,6 +54,7 @@ def test_relaunch_reuses_completed_snapshots_without_rescanning(tmp_path: Path) 
     for _ in range(2):
         discovery = BackgroundMetadata("gp", "gp", provider, store, on_error=errors.append)
         assert discovery.cached("table", schema="public") == ("old",)
+        assert discovery._discover(0) is True  # Refresh top-level names on activation.
         assert discovery._discover(0) is False
         assert not provider.started.is_set()
     assert errors == []
@@ -64,6 +65,8 @@ def test_interactive_worker_runs_while_background_is_blocked(tmp_path: Path) -> 
     discovery = BackgroundMetadata("gp", "gp", provider, None, on_error=lambda exc: None)
     coordinator = CompletionCoordinator("gp", "gp", provider=FakeProvider(), discovery=discovery)
     finished = Event()
+    discovery.ledger.ensure([("table", "", "public")])
+    discovery._pending_scopes.add(("table", "", "public"))
     discovery.start()
     try:
         assert provider.started.wait(2)
@@ -88,6 +91,7 @@ def test_failed_refresh_and_invalidation_retain_saved_names(tmp_path: Path) -> N
     errors: list[Exception] = []
     discovery = BackgroundMetadata("gp", "gp", provider, store, on_error=errors.append)
     discovery.ledger.consume(1, time() + 1, {("table", "", "public"): "ddl"}, [])
+    discovery._pending_scopes.add(("table", "", "public"))
     discovery.start()
     try:
         _wait_for(lambda: len(errors) == 1)
@@ -114,8 +118,16 @@ def test_complete_namespace_removes_dropped_schemas_and_catalogs(tmp_path: Path)
         provider,
         store,
         default_catalog="iceberg",
+        context={"catalog": "iceberg", "schema": "public"},
         on_error=errors.append,
     )
+    demanded = [
+        ("schema", "iceberg", ""),
+        ("table", "iceberg", "public"),
+        ("table", "hive", "empty"),
+    ]
+    discovery.ledger.ensure(demanded)
+    discovery._pending_scopes.update(demanded)
     discovery.start()
     try:
         _wait_for(
@@ -176,6 +188,9 @@ def test_failed_schema_listing_retains_snapshot_and_continues_other_catalogs(
     errors: list[Exception] = []
     discovery = BackgroundMetadata("trino", "trino", provider, store, on_error=errors.append)
     discovery.ledger.consume(1, time() + 1, {("schema", "hive", ""): "ddl"}, [])
+    demanded = [("schema", "hive", ""), ("table", "iceberg", "public")]
+    discovery.ledger.ensure(demanded)
+    discovery._pending_scopes.update(demanded)
     discovery.start()
     try:
         _wait_for(
@@ -269,8 +284,11 @@ def test_unqualified_snapshots_preserve_exact_case_sensitive_identities(tmp_path
             ("table", "", "second"): ("orders", "Alpha"),
         }
     )
-    discovery = BackgroundMetadata("gp", "gp", Provider(), store, on_error=lambda exc: None)
-    assert discovery.cached("table") == ("Alpha", "Orders", "orders", "zebra")
+    discovery = BackgroundMetadata(
+        "gp", "gp", Provider(), store, on_error=lambda exc: None, context={"schema": "first"}
+    )
+    assert discovery.cached("table") == ("Orders", "zebra")
+    assert discovery.cached("table", schema="second") == ("orders", "Alpha")
 
 
 def test_connection_fingerprint_changes_and_does_not_store_credentials(
@@ -301,7 +319,8 @@ def test_pool_shares_background_worker_and_stops_on_last_release(
     try:
         first = pool.acquire("gp", "gp", "one")
         assert pool.acquire("GP", "gp", "two") is first
-        _wait_for(lambda: first.discovery.cached("table", schema="empty") == ())
+        _wait_for(lambda: first.discovery.cached("schema") == ("empty", "public"))
+        assert first.discovery.cached("table", schema="empty") is None
         pool.release("one")
         assert pool.coordinator_for("gp") is first
         pool.release("two")
@@ -343,6 +362,9 @@ def test_corrupt_store_and_unwritable_save_keep_in_memory_discovery(
 
     monkeypatch.setattr(store, "save", fail_save)
     monkeypatch.setattr(store, "update", fail_save)
+    demanded = [("table", "", "empty"), ("table", "", "public")]
+    discovery.ledger.ensure(demanded)
+    discovery._pending_scopes.update(demanded)
     discovery.start()
     try:
         _wait_for(

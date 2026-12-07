@@ -88,7 +88,7 @@ def _install(monkeypatch, write_sql_connections, transport, *, foreign=False, me
     source = MemoryGreenplum()
     source.tables["db.source"] = pd.DataFrame(_SOURCE_ROWS, columns=["id"])
     source.install(monkeypatch)
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return source, state
 
 

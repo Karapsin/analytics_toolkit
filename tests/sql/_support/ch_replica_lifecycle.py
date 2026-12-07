@@ -225,6 +225,7 @@ class ReplicaLifecycleState(DropScopeState):
                         database, relation = table.split(".", 1)
                         rows.append(
                             {
+                                **self._host_record(observer),
                                 "_shard_num": position,
                                 "database": database,
                                 "table": relation,
@@ -240,6 +241,7 @@ class ReplicaLifecycleState(DropScopeState):
                     ):
                         rows.append(
                             {
+                                **self._host_record(observer),
                                 "_shard_num": position,
                                 "path": f"{path}/replicas/{replica}",
                                 "name": "is_active",
@@ -287,5 +289,5 @@ class ReplicaLifecycleConnection(LifecycleConnection):
 def install_replica_lifecycle(monkeypatch, write_sql_connections, *, driver):
     install_lifecycle(monkeypatch, write_sql_connections, driver=driver)
     state = ReplicaLifecycleState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return state

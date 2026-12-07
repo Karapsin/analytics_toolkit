@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from copy import deepcopy
 
 from psycopg2 import DataError
@@ -58,10 +59,14 @@ class TimestampDatabase(RelationIdentityDatabase, DateDatabase):
         assert native.startswith("TIMESTAMP")
         assert "WITH TIME ZONE" not in native
         try:
-            assigned = dt.datetime.fromisoformat(value) if isinstance(value, str) else value
+            if isinstance(value, str):
+                # Normalize the fractional width before Python 3.10's ISO parser.
+                value = re.sub(r"\.(\d+)", lambda match: f".{match[1][:6]:0<6}", value, count=1)
+                value = dt.datetime.fromisoformat(value)
         except ValueError as error:
             message = "Native timestamp input rejected."
             raise _TimestampInputError(message) from error
+        assigned = value
         assert isinstance(assigned, dt.datetime)
         assert assigned.tzinfo is None
         precision = int(native.partition("(")[2].partition(")")[0]) if "(" in native else 6

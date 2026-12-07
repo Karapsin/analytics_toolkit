@@ -102,7 +102,7 @@ def _assert_exact(table: pa.Table) -> None:
         [
             {
                 "event id": str(UUID(int=1)),
-                "at": "2024-01-01T00:00:00.123456789+00:00",
+                "at": "2024-01-01 00:00:00.123456789 UTC",
                 "amount": Decimal("12345678901234567890.123456789"),
             }
         ],
@@ -124,7 +124,7 @@ def _assert_exact(table: pa.Table) -> None:
         None,
         {
             "_field_0": str(UUID(int=4)),
-            "_field_1": ["2024-01-01T00:00:00.000001+00:00"],
+            "_field_1": ["2024-01-01 00:00:00.000001 UTC"],
             "_field_2": [("n", 2**53 + 1)],
         },
     ]
@@ -319,7 +319,7 @@ def test_nested_high_precision_timestamps_use_exact_text_without_changing_destin
     data = io.BytesIO()
     pq.write_table(table, data)
     assert pq.read_table(pa.BufferReader(data.getvalue())).column("value").to_pylist() == [
-        [{"moment": "2024-01-01T00:00:00.000001000" + ("+00:00" if aware else "")}],
+        [{"moment": "2024-01-01 00:00:00.000001000" + (" UTC" if aware else "")}],
         None,
     ]
     # Actual finalization casts the VARCHAR stage fields back into the native
@@ -337,6 +337,11 @@ def test_explicit_lower_temporal_precision_retains_deliberate_conversion() -> No
         pa, RowBatch(["value"], [([value],)]), column_types={"value": "ARRAY(TIMESTAMP(6))"}
     )
     assert table.column("value").to_pylist() == [[value.to_pydatetime(warn=False)]]
+
+
+def test_resolved_timestamp_stage_preserves_preformatted_trino_value() -> None:
+    value = "2024-01-01 00:00:00.123456 UTC"
+    assert parquet_scalar(value, "TIMESTAMP(6) WITH TIME ZONE") == value
 
 
 @pytest.mark.parametrize(

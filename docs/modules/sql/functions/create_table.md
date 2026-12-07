@@ -143,6 +143,12 @@ rows = sql.create_table(
 
 ## Notes
 
+- SQL-source writes on the same `db_key` keep row payloads inside the database.
+  Self-reading replacements use an owned server checkpoint and require
+  `transfer_staging_schema`; missing configuration fails before target mutation,
+  without falling back to Python profiling. Metadata and row counts may still
+  be read by Python. See the [data movement contract](../data-movement-contract.md).
+
 - The default is a plain `CREATE TABLE`. An existing target is rejected before
   population, including SQL sources. Choose `drop_if_exists=True` to replace it
   or `if_not_exists=True` to skip both creation and population.
@@ -199,12 +205,12 @@ rows = sql.create_table(
 - `only_generate_sql=True` with `sql` inspects source query metadata but does not create, drop, or insert data.
 - Scripts run setup on the source connection, then use the final `SELECT`
   (including CTE queries). With `insert_data=False`, only its schema is needed.
-  With `insert_data=True`, the final query is materialized once per attempt in
-  the source's `transfer_staging_schema`; both schema inspection and insertion
-  read that stage. Single-query inputs keep their existing execution paths.
-- Script retries rerun setup on a fresh connection and create a fresh stage.
-  Setup statements should tolerate replay. The operation removes its own source
-  stage on success or failure; it does not remove user-created setup tables.
+  With `insert_data=True`, the final query is materialized in the source's
+  `transfer_staging_schema` for schema inspection and insertion.
+- A publication retry can reuse a certified source checkpoint without rerunning
+  setup. Before source certification, retries can rerun setup on a fresh
+  connection, so setup statements should tolerate replay. The operation cleans
+  up its own source stage and leaves user-created setup tables in place.
   Failure to clean up the stage stops retries and reports an error.
 - `dry_run=True` and `return_sql=True` show ordered script plans without executing
   setup or inspecting the database. Stage names in these plans are placeholders.

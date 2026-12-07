@@ -25,6 +25,7 @@ def _execute_pair():
         drop_if_exists=True,
         ch_distributed_table=True,
         ch_engine="MergeTree",
+        ch_sharding_key="rand()",
         ch_shard_on_cluster="storage",
         ch_distributed_cluster="storage",
         ch_distributed_on_cluster=None,
@@ -56,6 +57,10 @@ def test_execute_create_pair_replace_preserves_foreign_local_physical_table(
     assert state.rows(state.coordinator, _PHYSICAL) == state.foreign_rows
     assert state.rows(state.remote, _PHYSICAL) == [(201,)]
     assert state.rows(state.coordinator, _TARGET) == [(201,)]
+    facade_create = next(
+        statement for statement in state.commands if "ENGINE=Distributed" in statement
+    )
+    assert "rand()" in facade_create
     _assert_closed_once(state)
 
 

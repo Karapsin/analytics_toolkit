@@ -34,7 +34,9 @@ def test_cancelled_connection_open_preserves_cancellation_when_close_fails(
             raise original_error
 
     monkeypatch.setattr(scope, "raise_if_cancelled", check_cancellation)
-    monkeypatch.setattr(connection_module.get_backend(backend), "open_connection", open_connection)
+    monkeypatch.setitem(
+        vars(connection_module.get_backend(backend)), "open_connection", open_connection
+    )
 
     def open_selected_connection() -> Any:
         if per_host:

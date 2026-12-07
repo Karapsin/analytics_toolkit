@@ -32,16 +32,23 @@ def _airflow_connection_uris(
     clickhouse_driver: str,
     include_greenplum: bool,
 ) -> dict[str, str]:
+    trino_port = int(os.environ.get("SQL_INTEGRATION_TRINO_PORT", "18080"))
+    native = clickhouse_driver == "native"
+    ch_port = (
+        int(os.environ.get("SQL_INTEGRATION_CLICKHOUSE_NATIVE_PORT", "19000"))
+        if native
+        else int(os.environ.get("SQL_INTEGRATION_CLICKHOUSE_PORT", "18123"))
+    )
+    ch_options = "?driver=native" if native else ""
     uris = {
-        "airflow_trino": "http://integration@127.0.0.1:18080/iceberg",
-        "airflow_ch": (
-            "http://integration:integration@127.0.0.1:19000/integration?driver=native"
-            if clickhouse_driver == "native"
-            else "http://integration:integration@127.0.0.1:18123/integration"
-        ),
+        "airflow_trino": f"http://integration@127.0.0.1:{trino_port}/iceberg",
+        "airflow_ch": f"http://integration:integration@127.0.0.1:{ch_port}/integration{ch_options}",
     }
     if include_greenplum:
-        uris["airflow_gp"] = "postgresql://gpadmin:integration@127.0.0.1:15432/analytics_toolkit"
+        gp_port = int(os.environ.get("SQL_INTEGRATION_GREENPLUM_PORT", "15432"))
+        uris["airflow_gp"] = (
+            f"postgresql://gpadmin:integration@127.0.0.1:{gp_port}/analytics_toolkit"
+        )
     return uris
 
 

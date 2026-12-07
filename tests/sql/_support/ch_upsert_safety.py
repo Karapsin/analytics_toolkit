@@ -188,12 +188,15 @@ class UpsertSafetyConnection(LifecycleConnection):
         if name == "system.zookeeper":
             return [
                 {
+                    **self.state._host_record(observer),
+                    "_shard_num": position,
                     "path": f"/clickhouse/tables/analytics/events_shard/1/replicas/{host}",
                     "name": "is_active",
                     "zookeeperName": "default",
                     "value": f"UUID_'{self.state.server_identities[host][0]}'",
                     "ephemeralOwner": index + 1,
                 }
+                for position, observer in enumerate(hosts, 1)
                 for index, host in enumerate(self.state.clusters["storage"])
             ]
         records = super()._metadata(name, hosts)
@@ -211,6 +214,9 @@ class UpsertSafetyConnection(LifecycleConnection):
         return records
 
     def _select(self, select):
+        target = select.args.get("from_")
+        if target is not None and self._view_source(target.this) is not None:
+            return super()._select(select)
         sources = list(select.find_all(exp.Table))
         if not sources or any(
             self._reference(source)[1].startswith("system.") for source in sources

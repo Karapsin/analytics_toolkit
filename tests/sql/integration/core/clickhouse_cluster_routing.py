@@ -242,6 +242,79 @@ def test_clickhouse_cluster_routed_replace_rebuilds_schema_and_handles_empty_sou
         )
         assert int(artifacts.iloc[0, 0]) == 0
 
+        # A zero-row truncate must retain the existing physical/facade pair,
+        # including columns omitted from the incoming projection and their DDL.
+        assert (
+            sql.load_df(
+                alias,
+                target,
+                source_rows,
+                write_mode="replace",
+                table_schema={"id": "Int64", "payload": "String", "offer_code": "String"},
+                partition_by="id % 2",
+                order_by="id",
+            )
+            == 2
+        )
+        _add_column_omitted_from_empty_transfer(target)
+        metadata_query = (
+            "SELECT hostName() AS host, name, toString(uuid) AS uuid, create_table_query "
+            "FROM clusterAllReplicas('integration_replicated_cluster', system, tables) "
+            f"WHERE database = '{database}' AND name IN ('{relation}', '{relation}_shard') "
+            "ORDER BY host, name"
+        )
+        before = sql.read(alias, metadata_query).to_dict("records")
+        assert len(before) == 4
+        assert len({row["host"] for row in before}) == 2
+        assert {row["name"] for row in before} == {relation, f"{relation}_shard"}
+        assert all("retained_value" in row["create_table_query"] for row in before)
+        assert all("DEFAULT 'retained'" in row["create_table_query"] for row in before)
+        assert all(
+            "preserve empty truncate column metadata" in row["create_table_query"] for row in before
+        )
+        assert all(
+            "PARTITION BY" in row["create_table_query"]
+            for row in before
+            if row["name"].endswith("_shard")
+        )
+        assert (
+            sql.transfer(
+                "trino_values",
+                alias,
+                from_sql=f"SELECT id, payload, offer_code FROM {source} WHERE 1 = 0",
+                to_table=target,
+                write_mode="truncate_insert",
+                table_schema={"id": "Int64", "payload": "String", "offer_code": "String"},
+                retry_cnt=1,
+                full_retry_cnt=1,
+            )
+            == 0
+        )
+        assert sql.read(alias, metadata_query).to_dict("records") == before
+        info = sql.table_info(alias, target, include_row_count=True)
+        assert info.exists
+        assert info.row_count == 0
+        assert info.columns["retained_value"] == "Nullable(String)"
+        physical_rows = sql.read(
+            alias,
+            "SELECT count() FROM clusterAllReplicas("
+            f"'integration_replicated_cluster', '{database}', '{relation}_shard')",
+        )
+        assert int(physical_rows.iloc[0, 0]) == 0
+
+
+def _add_column_omitted_from_empty_transfer(target: str) -> None:
+    # Fixture setup uses the direct alias while the two definitions are briefly
+    # different. Routed operations on the seeded pair still verify both layouts.
+    for table in (f"{target}_shard", target):
+        sql.execute(
+            "ch",
+            f"ALTER TABLE {table} ON CLUSTER integration_replicated_cluster "
+            "ADD COLUMN IF NOT EXISTS retained_value Nullable(String) DEFAULT 'retained' "
+            "COMMENT 'preserve empty truncate column metadata'",
+            retry_cnt=1,
+        )
+
 
 @pytest.mark.sql_scenario("clickhouse.cluster_routing.incomplete_pair_fallback")
 def test_clickhouse_cluster_routing_falls_back_for_incomplete_managed_pair(

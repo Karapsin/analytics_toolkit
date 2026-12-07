@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from analytics_toolkit.sql_explorer.app import SqlExplorerApp
@@ -15,11 +16,13 @@ from tests.sql._support.explorer import FakeSession
 def test_uncached_table_completion_accepts_any_prefix(prefix: str, matches: bool) -> None:
     class Provider(FakeProvider):
         def list_tables(self, **kwargs):
-            values = super().list_tables(**kwargs)
-            return values if matches else ()
+            super().list_tables(**kwargs)
+            return ("orders_archive_one", "orders_archive_two") if matches else ()
 
     async def exercise() -> None:
-        app = SqlExplorerApp(FakeSession())
+        session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
+        app = SqlExplorerApp(session)
         provider = Provider()
         coordinator = CompletionCoordinator("gp", "gp", provider=provider)
         try:
@@ -32,7 +35,7 @@ def test_uncached_table_completion_accepts_any_prefix(prefix: str, matches: bool
                 await pilot.press("ctrl+space")
                 _wait_for(lambda: len(provider.table_calls) == 1)
                 await pilot.pause()
-                assert provider.table_calls == [(prefix, "public", None)]
+                assert provider.table_calls == [("", "public", None)]
                 assert app.active_workspace.completion_menu.is_open is matches
                 assert app.active_workspace.completion_loading_notice is None
         finally:

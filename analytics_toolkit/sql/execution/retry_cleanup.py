@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.general import time_print
@@ -54,4 +54,5 @@ def cleanup_preserving_error(
                 notes = list(getattr(error, "__notes__", ()))
                 notes.append(message)
                 error.__dict__["__notes__"] = notes
-        time_print(message, level="warning", phase=phase)
+        with suppress(Exception):
+            time_print(message, level="warning", phase=phase)

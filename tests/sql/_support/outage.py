@@ -12,6 +12,7 @@ import pandas as pd
 from analytics_toolkit.sql.backends.ch.outage_client import OutageClient
 from analytics_toolkit.sql.backends.ch.outage_context import INTERNAL_IO
 from analytics_toolkit.sql.backends.ch.routing import _RoutingClickHouse
+from analytics_toolkit.sql.backends.models import ReadColumnResult
 from sqlglot import exp, parse_one
 
 from tests.sql._support.outage_grouping import count_result
@@ -500,6 +501,16 @@ class Client:
 
     def query_df_stream(self, sql: str, **kwargs: Any) -> Any:
         return nullcontext(iter([self.query_df(sql, **kwargs)]))
+
+    def query_column_stream(self, sql: str, **kwargs: Any) -> Any:
+        result = self.query(sql, **kwargs)
+        header = ReadColumnResult(result.column_names, tuple([] for _ in result.column_names), 0)
+        payload = ReadColumnResult(
+            result.column_names,
+            tuple(list(column) for column in result.result_columns),
+            result.row_count,
+        )
+        return nullcontext(iter([header, payload]))
 
     def command(self, sql: str, **kwargs: Any) -> Any:
         self._validate_settings(kwargs.get("settings") or {})

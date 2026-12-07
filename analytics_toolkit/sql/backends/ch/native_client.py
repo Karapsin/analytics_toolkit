@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import AbstractContextManager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from analytics_toolkit.sql.ddl.identifiers import _parse_table_name, quote_identifier
 from analytics_toolkit.sql.dml.io.dataframes import dataframe_from_columns
@@ -11,7 +11,7 @@ from .native_codec import install_exact_native_codec
 from .temporal_context import native_context_timezone, timezone_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from types import TracebackType
 
     import pandas as pd
@@ -30,7 +30,7 @@ _STREAM_BATCH_SIZE = 65_536
 class NativeQueryResult:
     def __init__(
         self,
-        data: Sequence[Sequence[Any]],
+        data: Iterable[Sequence[Any]],
         columns_with_types: Sequence[tuple[str, str]],
         *,
         column_oriented: bool,
@@ -68,9 +68,10 @@ class NativeQueryResult:
 
     @property
     def row_count(self) -> int:
+        data = cast("Sequence[Sequence[Any]]", self._data)
         if self._column_oriented:
-            return len(self._data[0]) if self._data else 0
-        return len(self._data)
+            return len(data[0]) if data else 0
+        return len(data)
 
 
 class _NativeDataFrameStream(_NativeStreamContext):
@@ -162,15 +163,22 @@ class NativeClickHouseClient:
         sql: str,
         settings: Mapping[str, Any] | None = None,
     ) -> Any:
-        connection = getattr(self._client, "connection", None)
-        for current in [connection, *getattr(self._client, "connections", ())]:
-            if current is not None:
-                current._atk_written_rows_known = False  # noqa: SLF001
+        self._reset_written_rows()
         result = (
             self._client.execute(sql)
             if settings is None
             else self._client.execute(sql, settings=dict(settings))
         )
+        acknowledgement = self.last_command_result()
+        return acknowledgement if acknowledgement is not None else result
+
+    def _reset_written_rows(self) -> None:
+        connection = getattr(self._client, "connection", None)
+        for current in [connection, *getattr(self._client, "connections", ())]:
+            if current is not None:
+                current._atk_written_rows_known = False  # noqa: SLF001
+
+    def last_command_result(self) -> dict[str, int] | None:
         progress = getattr(getattr(self._client, "last_query", None), "progress", None)
         written_rows = getattr(progress, "written_rows", None)
         connection = getattr(self._client, "connection", None)
@@ -182,7 +190,7 @@ class NativeClickHouseClient:
             and count_known
         ):
             return {"written_rows": written_rows}
-        return result
+        return None
 
     def query(
         self,
@@ -215,6 +223,12 @@ class NativeClickHouseClient:
     ) -> AbstractContextManager[Iterator[pd.DataFrame]]:
         return _NativeDataFrameStream(self._client, sql, settings)
 
+    def query_column_stream(self, sql: str, *, settings: Any = None) -> Any:
+        from .column_stream import native_columns  # noqa: PLC0415 -- native transport cycle.
+
+        self._reset_written_rows()
+        return native_columns(self._client, sql, settings=settings)
+
     def insert_df(
         self,
         table: str,
@@ -223,7 +237,10 @@ class NativeClickHouseClient:
         settings: Mapping[str, Any] | None = None,
     ) -> Any:
         query = _insert_query(table, column_names)
-        rows = list(df.itertuples(index=False, name=None))
+        if _requires_dataframe_iteration_check(df):
+            for _ in df.itertuples(index=False, name=None):
+                pass
+        rows = (row for row in df.itertuples(index=False, name=None))
         kwargs = {"settings": dict(settings)} if settings else {}
         return self._client.execute(query, rows, **kwargs)
 
@@ -238,26 +255,34 @@ class NativeClickHouseClient:
         if column_type_names is not None and len(column_type_names) != len(column_names):
             message = "column_type_names must match column_names."
             raise ValueError(message)
-        if column_type_names is not None:
-            from .insert import normalize_typed_row  # noqa: PLC0415
+        from .native_insert_rows import driver_rows  # noqa: PLC0415 -- native codec initialization.
 
-            types = dict(zip(column_names, column_type_names))
-            data = [normalize_typed_row(column_names, row, types) for row in data]
-        data, string_settings = _prepare_binary_string_insert(
-            self._client,
-            data,
-            column_type_names,
+        rows = driver_rows(
+            self._client, data, column_names, column_type_names, _as_insert_bytes, settings=settings
         )
-        execution_settings = dict(settings or {})
-        execution_settings.update(string_settings or {})
-        kwargs = {"settings": execution_settings} if execution_settings else {}
-        return self._client.execute(_insert_query(table, column_names), data, **kwargs)
+        kwargs = {"settings": dict(settings)} if settings else {}
+        return self._client.execute(_insert_query(table, column_names), rows, **kwargs)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._client.disconnect_connection()
+
+
+def _requires_dataframe_iteration_check(frame: Any) -> bool:
+    """Keep custom iterator failures before submission without scanning plain frames."""
+    import numpy as np  # noqa: PLC0415 -- selected dataframe insert path only.
+    import pandas as pd  # noqa: PLC0415 -- selected dataframe insert path only.
+
+    if type(frame) is not pd.DataFrame or "itertuples" in vars(frame):
+        return True
+    # NumPy-backed pandas blocks only expose existing scalar references here.
+    # An extension array can run arbitrary decoding during iteration, so retain
+    # the historical preflight for that path. Unknown pandas storage also falls
+    # back without depending on a particular manager implementation.
+    arrays = getattr(vars(frame).get("_mgr"), "arrays", None)
+    return arrays is None or any(type(array) is not np.ndarray for array in arrays)
 
 
 def _rows_dataframe(columns: Sequence[str], rows: Sequence[Sequence[Any]]) -> pd.DataFrame:

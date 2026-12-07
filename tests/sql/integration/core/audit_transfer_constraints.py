@@ -6,13 +6,15 @@ import os
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 import sqlparse
 from analytics_toolkit import sql
-from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends import dbapi, get_backend_adapter
+from analytics_toolkit.sql.backends import safe_replace as transactional_replace
 from sqlglot import exp, parse_one
 
 from tests.sql.integration._support.backends import (
@@ -50,8 +52,16 @@ def _references(statement: exp.Expression, identity: tuple[str, str, str]) -> bo
 
 
 def _mutates_table(statement: str, identity: tuple[str, str, str], dialect: Any) -> bool:
-    kinds = {item.get_type() for item in sqlparse.parse(statement)}
-    if not kinds & {"INSERT", "DELETE", "UPDATE", "DROP", "TRUNCATE", "ALTER"}:
+    statements = sqlparse.parse(statement)
+    kinds = {item.get_type() for item in statements}
+    leading_keywords = {
+        token.normalized
+        for item in statements
+        if (token := item.token_first(skip_cm=True)) is not None
+    }
+    if not (
+        kinds & {"INSERT", "DELETE", "UPDATE", "DROP", "ALTER"} or "TRUNCATE" in leading_keywords
+    ):
         return False
     parsed = parse_one(statement, read=dialect)
     destinations = parsed.expressions if isinstance(parsed, exp.TruncateTable) else [parsed.this]
@@ -78,6 +88,43 @@ class _Observed:
         assert self.live_reads == []
 
 
+class _ObservedCursor:
+    def __init__(self, cursor: Any, observe: Any) -> None:
+        self._cursor = cursor
+        self._observe = observe
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def execute(self, statement: str, *args: Any, **kwargs: Any) -> Any:
+        self._observe(statement)
+        return self._cursor.execute(statement, *args, **kwargs)
+
+
+def _observe_target_mutations(
+    operations: Any,
+    adapter: Any,
+    target_identity: tuple[str, str, str],
+    observed: _Observed,
+) -> None:
+    def observe_statement(statement: str) -> None:
+        if _mutates_table(statement, target_identity, adapter.sqlglot_dialect):
+            observed.live_mutations.append(statement)
+
+    @contextmanager
+    def record_cursor(scope: Any, connection: Any) -> Iterator[Any]:
+        with scope(connection) as cursor:
+            yield _ObservedCursor(cursor, observe_statement)
+
+    operations.setattr(dbapi, "cursor_scope", partial(record_cursor, dbapi.cursor_scope))
+    if adapter.backend == "gp":
+        operations.setattr(
+            transactional_replace,
+            "cursor_scope",
+            partial(record_cursor, transactional_replace.cursor_scope),
+        )
+
+
 @contextmanager
 def _observe_transfer(
     monkeypatch: pytest.MonkeyPatch,
@@ -89,12 +136,12 @@ def _observe_transfer(
     source_dialect, target_dialect = source_adapter.sqlglot_dialect, target_adapter.sqlglot_dialect
     source_identity = _identity(parse_one(source, into=exp.Table, read=source_dialect))
     target_identity = _identity(parse_one(target, into=exp.Table, read=target_dialect))
-    source_command, source_read, source_stream = (
+    source_command, source_read, source_stream, source_columns = (
         source_adapter.execute_command,
         source_adapter.read_columns,
         source_adapter.iter_source_batches,
+        source_adapter.iter_read_columns,
     )
-    target_command = target_adapter.execute_command
     observed = _Observed()
 
     def record_source_command(connection: Any, statement: str) -> Any:
@@ -103,8 +150,8 @@ def _observe_transfer(
             observed.materializations.append(statement)
         return source_command(connection, statement)
 
-    def record_source_read(connection: Any, query: str, **kwargs: Any) -> Any:
-        observed.reads.append(query)
+    def observe_source_query(query: str, queries: list[str]) -> None:
+        queries.append(query)
         parsed = parse_one(query, read=source_dialect)
         zero_limit = any(str(limit.expression) == "0" for limit in parsed.find_all(exp.Limit))
         if (
@@ -113,25 +160,25 @@ def _observe_transfer(
             and _references(parsed, source_identity)
         ):
             observed.live_reads.append(query)
+
+    def record_source_read(connection: Any, query: str, **kwargs: Any) -> Any:
+        observe_source_query(query, observed.reads)
         return source_read(connection, query, **kwargs)
 
     def record_source_stream(**kwargs: Any) -> Iterator[Any]:
-        query = kwargs["query"]
-        observed.streams.append(query)
-        if _references(parse_one(query, read=source_dialect), source_identity):
-            observed.live_reads.append(query)
+        observe_source_query(kwargs["query"], observed.streams)
         yield from source_stream(**kwargs)
 
-    def record_target_command(connection: Any, statement: str) -> Any:
-        if _mutates_table(statement, target_identity, target_dialect):
-            observed.live_mutations.append(statement)
-        return target_command(connection, statement)
+    def record_column_stream(connection: Any, query: str) -> Iterator[Any]:
+        observe_source_query(query, observed.streams)
+        yield from source_columns(connection, query)
 
     with monkeypatch.context() as operations:
         operations.setattr(source_adapter, "execute_command", record_source_command)
         operations.setattr(source_adapter, "read_columns", record_source_read)
         operations.setattr(source_adapter, "iter_source_batches", record_source_stream)
-        operations.setattr(target_adapter, "execute_command", record_target_command)
+        operations.setattr(source_adapter, "iter_read_columns", record_column_stream)
+        _observe_target_mutations(operations, target_adapter, target_identity, observed)
         yield observed
 
 
@@ -200,9 +247,13 @@ def test_transfer_not_null_validation_precedes_live_target_mutation(
         query_label=_label("transfer-not-null-source-seed"),
     )
     defaulted = ", defaulted_value BIGINT NOT NULL DEFAULT 7" if backend == "gp" else ""
-    properties = " DISTRIBUTED BY (row_id)" if backend == "gp" else ""
-    if mode == "upsert":
-        properties = " WITH (partitioning = ARRAY['event_date'])"
+    properties = (
+        " DISTRIBUTED BY (row_id)"
+        if backend == "gp"
+        else " WITH (partitioning = ARRAY['event_date'])"
+        if mode == "upsert"
+        else " WITH (partitioning = ARRAY['event_date'], sorted_by = ARRAY['row_id'])"
+    )
     sql.execute(
         target_alias,
         f"CREATE TABLE {target} (row_id BIGINT NOT NULL, event_date DATE NOT NULL, "
@@ -280,6 +331,8 @@ def test_transfer_not_null_validation_precedes_live_target_mutation(
         expected = [seeded[0], expected[0], seeded[2], expected[1], seeded[3]]
     assert _target_rows(target_alias, target, backend) == expected
 
+    retained_ddl = _prepare_trino_empty_truncate_metadata(backend, mode, target_alias, target)
+
     sql.execute(
         source_alias,
         f"TRUNCATE TABLE {source}",
@@ -302,3 +355,42 @@ def test_transfer_not_null_validation_precedes_live_target_mutation(
         else:
             assert observed.live_mutations
     assert _target_rows(target_alias, target, backend) == (expected if mode == "upsert" else [])
+    _assert_trino_empty_truncate_metadata(target_alias, target, retained_ddl)
+
+
+def _prepare_trino_empty_truncate_metadata(
+    backend: str, mode: str, alias: str, target: str
+) -> str | None:
+    if (backend, mode) != ("trino", "truncate_insert"):
+        return None
+    sql.execute(
+        alias,
+        f"ALTER TABLE {target} ADD COLUMN retained_value BIGINT "
+        "COMMENT 'preserve target-only nullable column'",
+        retry_cnt=1,
+        query_label=_label("transfer-empty-retained-column"),
+    )
+    sql.execute(
+        alias,
+        f"COMMENT ON TABLE {target} IS 'preserve empty truncate table metadata'",
+        retry_cnt=1,
+        query_label=_label("transfer-empty-retained-comment"),
+    )
+    ddl = str(sql.read(alias, f"SHOW CREATE TABLE {target}").iloc[0, 0])
+    assert "retained_value" in ddl
+    assert "preserve target-only nullable column" in ddl
+    assert "preserve empty truncate table metadata" in ddl
+    assert "NOT NULL" in ddl
+    assert "partitioning" in ddl
+    assert "sorted_by" in ddl
+    return ddl
+
+
+def _assert_trino_empty_truncate_metadata(alias: str, target: str, ddl: str | None) -> None:
+    if ddl is None:
+        return
+    assert str(sql.read(alias, f"SHOW CREATE TABLE {target}").iloc[0, 0]) == ddl
+    info = sql.table_info(alias, target, include_row_count=True)
+    assert info.exists
+    assert info.row_count == 0
+    assert info.columns["retained_value"].lower() == "bigint"

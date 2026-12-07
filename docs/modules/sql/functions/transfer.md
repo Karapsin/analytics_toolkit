@@ -135,6 +135,8 @@ The staged and replacement row counts
 must match before cutover, and the final storage row count is checked afterward.
 Replicated replacement tables are synchronized across the storage cluster before
 validation so a count cannot read a replica that has not received the staged data.
+The final count reads one replica per replicated shard and counts independent
+storage instances separately.
 A failed final check rolls back the cutover. If rollback also fails, replacement
 artifacts are preserved for recovery.
 Cutover rollback reverses only acknowledged statements; a command with uncertain

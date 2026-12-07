@@ -23,6 +23,7 @@ def _workspace() -> SimpleNamespace:
     return SimpleNamespace(
         editor=SimpleNamespace(
             is_mounted=True,
+            has_focus=True,
             cursor_count=1,
             selection=SimpleNamespace(is_empty=True),
             cursor_location=(20, 0),
@@ -44,10 +45,15 @@ def _workspace() -> SimpleNamespace:
     )
 
 
+def _app(workspace: SimpleNamespace) -> SimpleNamespace:
+    screen = SimpleNamespace(content_region=Region(0, 0, 80, 20))
+    return SimpleNamespace(screen=screen, screen_stack=[screen], active_workspace=workspace)
+
+
 @pytest.mark.parametrize("cause", ["offscreen", "insufficient_height"])
 def test_completion_position_recovers_after_layout_becomes_valid(cause: str) -> None:
     workspace = _workspace()
-    app = SimpleNamespace(screen=SimpleNamespace(content_region=Region(0, 0, 80, 20)))
+    app = _app(workspace)
     position = SqlExplorerCompletionCommandsMixin._position_completion
     if cause == "insufficient_height":
         workspace.editor.cursor_location = (0, 0)
@@ -110,7 +116,7 @@ def test_position_does_not_reopen_dismissed_or_ineligible_completion(blocked: st
         workspace.editor.cursor_count = 2
     else:
         workspace.editor.selection.is_empty = False
-    app = SimpleNamespace(screen=SimpleNamespace(content_region=Region(0, 0, 80, 20)))
+    app = _app(workspace)
     SqlExplorerCompletionCommandsMixin._position_completion(app, workspace)
     assert not menu.is_open
 
@@ -119,10 +125,7 @@ def test_idle_repositions_retained_suggestions_even_while_popup_is_hidden() -> N
     workspace = _workspace()
     workspace.completion_menu.styles.display = "none"
     workspace.editor.cursor_location = (0, 0)
-    app = SimpleNamespace(
-        screen=SimpleNamespace(content_region=Region(0, 0, 80, 20)),
-        active_workspace=workspace,
-    )
+    app = _app(workspace)
     app._position_completion = lambda target: (
         SqlExplorerCompletionCommandsMixin._position_completion(app, target)
     )

@@ -5,6 +5,11 @@ from __future__ import annotations
 from sqlglot import exp
 
 
+def from_clause(tree):
+    """Return the FROM expression with either supported SQLGlot spelling."""
+    return tree.args.get("from_") or tree.args.get("from")
+
+
 def is_zero_limit_query(tree):
     limit = tree.args.get("limit") if isinstance(tree, exp.Select) else None
     return (
@@ -20,7 +25,7 @@ def expand_snapshot_stars(database, tree):
         return tree
     if not any(isinstance(item, exp.Star) for item in tree.expressions):
         return tree
-    source = tree.args["from_"].this
+    source = from_clause(tree).this
     names = (
         database.query_names(source)
         if isinstance(source, exp.Subquery)

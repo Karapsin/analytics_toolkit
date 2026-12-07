@@ -133,7 +133,7 @@ def test_persisted_unqualified_clickhouse_completion_uses_current_database() -> 
         _wait_for(lambda: discovery.is_stopped)
 
 
-def test_partial_catalog_never_prunes_complete_snapshot_and_recovers_without_usage(
+def test_partial_catalog_never_prunes_complete_snapshot_and_recovers_on_new_demand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Provider(FakeProvider):
@@ -172,6 +172,8 @@ def test_partial_catalog_never_prunes_complete_snapshot_and_recovers_without_usa
         assert not discovery._discover(0)
         provider.complete = True
         now[0] += 60
+        discovery.ledger.request_retry([("schema", "", "")])
+        discovery._pending_scopes.add(("schema", "", ""))
         assert discovery._discover(0)
         assert discovery.cached("schema") == ("current",)
         assert ("table", "", "remote") not in store.load()
@@ -213,7 +215,9 @@ def test_interactive_partial_result_keeps_previous_complete_names() -> None:
         entry = coordinator._cache[request.cache_key]
         coordinator._cache[request.cache_key] = replace(entry, created_at=entry.created_at - 61)
         coordinator.enqueue(
-            request, on_error=lambda result, error: (errors.append(error), ready.set())
+            request,
+            refresh=True,
+            on_error=lambda result, error: (errors.append(error), ready.set()),
         )
         assert ready.wait(2)
         assert isinstance(errors[0], IncompleteMetadataError)
@@ -252,9 +256,9 @@ def test_incomplete_notice_clears_only_after_all_partial_scopes_recover() -> Non
             workspace = app.active_workspace
             coordinator.metadata_incomplete = True
             app._receive_metadata_error(workspace.tab_id, IncompleteMetadataError("partial"))
-            assert workspace.metadata_incomplete_notice
+            assert not workspace.metadata_incomplete_notice
             app._receive_metadata_complete(workspace.tab_id)
-            assert workspace.metadata_incomplete_notice
+            assert not workspace.metadata_incomplete_notice
             coordinator.metadata_incomplete = False
             app._receive_metadata_complete(workspace.tab_id)
             assert not workspace.metadata_incomplete_notice
@@ -276,8 +280,15 @@ def test_clickhouse_current_database_is_resolved_before_cached_table_use() -> No
         discovery._snapshots[("table", "", "other")] = ("remote",)
         assert discovery.cached("table") is None
         assert discovery._discover(0)
-        assert discovery.cached("table") == ("local",)
-        assert discovery.context["database"] == "current"
+        assert discovery.cached("table") is None
+        coordinator = CompletionCoordinator("ch", "ch", provider=Provider(), discovery=discovery)
+        assert coordinator._run(CompletionRequest("ch", "ch", "table", "")) == ("local",)
+        assert discovery.cached("table") is None
+        assert coordinator.cached(CompletionRequest("ch", "ch", "table", "")) == ("local",)
+        assert "database" not in discovery.context
+        assert coordinator._resolved_namespace == ("", "current")
+        coordinator.stop()
+        _wait_for(lambda: coordinator.is_stopped)
     finally:
         discovery.stop()
         _wait_for(lambda: discovery.is_stopped)
@@ -302,20 +313,24 @@ def test_partial_columns_retain_certified_names_until_complete_refresh(
     errored, ready = Event(), Event()
     try:
         coordinator._table_columns["t"] = ("certified",)
+        coordinator._physical_columns['["", "default", "t"]'] = ("certified",)
         coordinator._columns_cached_at["t"] = 0
+        coordinator._stale_columns.add('["", "default", "t"]')
         coordinator._store_result(request, ("certified",))
         entry = coordinator._cache[request.cache_key]
         coordinator._cache[request.cache_key] = replace(entry, created_at=entry.created_at - 61)
-        coordinator.enqueue(request, on_error=lambda *args: errored.set())
+        coordinator.enqueue(request, refresh=True, on_error=lambda *args: errored.set())
         assert errored.wait(2)
         assert coordinator.metadata_incomplete
-        assert coordinator.cached(request) == ("certified",)
+        assert coordinator.cached(request) is None  # Active use must retry the stale source.
+        entry = coordinator._cache[request.cache_key]
+        assert entry.values == ("certified",)  # noqa: PD011 - metadata tuple, not a Series.
         assert coordinator._table_columns["t"] == ("certified",)
         partial[0] = False
         entry = coordinator._cache[request.cache_key]
         coordinator._cache[request.cache_key] = replace(entry, created_at=entry.created_at - 61)
         _wait_for(lambda: coordinator.snapshot()[2] is False)
-        coordinator.enqueue(request, on_success=lambda *args: ready.set())
+        coordinator.enqueue(request, refresh=True, on_success=lambda *args: ready.set())
         assert ready.wait(2)
         assert coordinator.cached(request) == ("recovered",)
         assert not coordinator.metadata_incomplete
@@ -329,7 +344,9 @@ def test_partial_first_listing_preserves_unrelated_cache_and_reports_incompleten
         def list_tables(self, **kwargs: object) -> MetadataListing:
             return MetadataListing(("partial",), complete=False)
 
-    discovery = BackgroundMetadata("ch", "ch", Provider(), None, on_error=lambda error: None)
+    discovery = BackgroundMetadata(
+        "ch", "ch", Provider(), None, on_error=lambda error: None, context={"database": "default"}
+    )
     coordinator = CompletionCoordinator("ch", "ch", provider=Provider(), discovery=discovery)
     request = CompletionRequest("ch", "ch", "table", "")
     unrelated = CompletionRequest("ch", "ch", "schema", "")

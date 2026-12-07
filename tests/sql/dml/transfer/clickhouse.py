@@ -87,7 +87,7 @@ class FakeSourceConnection:
         self.cursors: list[FakeSourceCursor] = []
         self.close_calls = 0
 
-    def cursor(self) -> FakeSourceCursor:
+    def cursor(self, **_kwargs: Any) -> FakeSourceCursor:
         cursor = FakeSourceCursor(self._rows.copy(), self._description)
         self.cursors.append(cursor)
         return cursor

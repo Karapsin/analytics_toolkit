@@ -162,6 +162,8 @@ def _test_environment(
     clickhouse_driver: str,
 ) -> dict[str, str]:
     environment = os.environ.copy()
+    minio_port = int(environment.get("SQL_INTEGRATION_MINIO_PORT", "19001"))
+    minio_endpoint = f"http://127.0.0.1:{minio_port}"
     environment.update(
         {
             "ANALYTICS_TOOLKIT_RUN_INTEGRATION": "1",
@@ -175,8 +177,8 @@ def _test_environment(
             "AWS_ACCESS_KEY_ID": "integration",
             "AWS_SECRET_ACCESS_KEY": "integration-secret",
             "AWS_DEFAULT_REGION": "us-east-1",
-            "AWS_ENDPOINT_URL": "http://127.0.0.1:19001",
-            "AWS_ENDPOINT_URL_S3": "http://127.0.0.1:19001",
+            "AWS_ENDPOINT_URL": minio_endpoint,
+            "AWS_ENDPOINT_URL_S3": minio_endpoint,
         }
     )
     if fault_group:

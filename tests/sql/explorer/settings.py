@@ -27,7 +27,7 @@ def test_missing_settings_use_safe_defaults(tmp_path: Path) -> None:
     assert loaded.warning is None
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_old_settings_migrate_to_current_version(tmp_path: Path, version: int) -> None:
     path = tmp_path / "settings.json"
     path.write_text(
@@ -38,8 +38,9 @@ def test_old_settings_migrate_to_current_version(tmp_path: Path, version: int) -
     loaded = load_settings(path)
 
     assert loaded.warning is None
-    assert loaded.settings.version == 4
+    assert loaded.settings.version == 5
     assert loaded.settings.connections_path is None
+    assert loaded.settings.aggressive_autocomplete
 
 
 def test_settings_round_trip_atomically_with_private_permissions(tmp_path: Path) -> None:
@@ -48,7 +49,7 @@ def test_settings_round_trip_atomically_with_private_permissions(tmp_path: Path)
 
     assert save_settings(expected, path) == path
     assert load_settings(path).settings == expected
-    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 4
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 5
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
 
@@ -80,6 +81,8 @@ def test_shortcut_aliases_are_normalized(value: str, expected: str) -> None:
         '{"version": 99, "run_binding": "f5", "confirm_mutations": true}',
         '{"version": 1, "run_binding": 5, "confirm_mutations": true}',
         '{"version": 1, "run_binding": "f5", "confirm_mutations": "yes"}',
+        '{"version": 5, "run_binding": "f5", "confirm_mutations": true, '
+        '"aggressive_autocomplete": 1}',
     ],
 )
 def test_invalid_settings_are_ignored_with_warning(tmp_path: Path, payload: str) -> None:

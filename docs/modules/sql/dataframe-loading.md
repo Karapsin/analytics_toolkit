@@ -242,8 +242,7 @@ ClickHouse timestamp columns without an explicit timezone use the actual
 client/server write policy. The operation resolves and freezes that policy for
 validation and retries without rewriting the column's SQL type. An explicit
 column timezone takes precedence. Named zones use IANA `ZoneInfo` rules,
-including future daylight-saving transitions; packaged `tzdata` and the
-Python 3.8 backport provide portable support. Unknown timezone context is never
+including future daylight-saving transitions; packaged `tzdata` provides portable support on every supported Python version. Unknown timezone context is never
 assumed to be UTC; dry-run plans mark required live resolution as pending.
 
 Naive datetime and date values denote local wall time in the selected policy;
@@ -256,6 +255,17 @@ raw temporal values retain their physical instant and are never shifted twice.
 
 Greenplum upsert deletes matching keys from the target using the stage table
 and then inserts the staged rows.
+
+Greenplum and Trino insert encoding iterates DataFrame rows lazily and prepares
+only the current insert page. Greenplum keeps all pages in the existing batch
+transaction and rolls them back together on encoding or execution failure.
+Required complete-input validation and the caller's DataFrame remain unchanged.
+ClickHouse keeps its existing transport submission and retry boundaries. A bounded
+first pass validates all normalization before submission, then replayable row
+views prepare values for the driver's existing insert blocks without retaining
+another normalized frame or row list. Native binary String wire selection scans
+the replayable source and validates encoding before the original insert. Both
+transports preserve their original SDK block geometry and single insert operation.
 
 ## Progress and Results
 

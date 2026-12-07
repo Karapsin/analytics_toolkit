@@ -32,7 +32,7 @@ def _install(monkeypatch, write_sql_connections, *, bare=False):
             with internal_io():
                 return open_connection(config, **kwargs)
 
-        monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", open_raw)
+        monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", open_raw)
     return state
 
 
@@ -115,6 +115,7 @@ def test_execute_create_unqualified_remote_skip_uses_actual_current_database(
         result = _skip_unqualified(policy=policy)
 
     assert result.rows == 0
+    assert result.data is None
     assert result.metadata.statement_count == 0
     assert result.metadata.inserted_rows == 0
     assert result.metadata.affected_rows == 0

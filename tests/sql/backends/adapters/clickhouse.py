@@ -27,6 +27,7 @@ from tests.sql._support.adapters import (
 )
 from tests.sql._support.assertions import strip_query_label
 from tests.sql._support.ch_drop_scope import install_drop_scope
+from tests.sql._support.read_columns import column_stream
 
 
 def test_clickhouse_adapter_execute_and_read_failures_report_last_sql(
@@ -51,6 +52,15 @@ def test_clickhouse_adapter_execute_and_read_failures_report_last_sql(
         def query(self, sql: str, *, column_oriented: bool) -> pd.DataFrame:
             assert column_oriented is True
             raise read_error
+
+        def query_column_stream(self, sql: str) -> Any:
+            if sql == "SELECT 2":
+                raise command_error
+            if sql != "SELECT 1":
+                return self.query(sql, column_oriented=True)
+            return column_stream(
+                SimpleNamespace(column_names=("id",), result_columns=([],), row_count=0)
+            )
 
     with pytest.raises(RuntimeError, match="command failed"):
         adapter.execute_sql(
@@ -429,11 +439,11 @@ def test_clickhouse_insert_legacy_collections_types_and_null_edges() -> None:
         pd.DataFrame({"id": [1.0, None]}),
         {"id": "Nullable(Int64)"},
     )
-    assert inserted[0]["data"] == [(1,), (None,)]
+    assert list(inserted[0]["data"]) == [(1,), (None,)]
     http_inserts: list[dict[str, Any]] = []
     http = SimpleNamespace(
         is_native_transport=False,
-        insert_df=lambda **kwargs: http_inserts.append(kwargs),
+        insert=lambda **kwargs: http_inserts.append(kwargs),
     )
     ch_insert_backend_module.insert_dataframe_batch(
         http,
@@ -446,9 +456,7 @@ def test_clickhouse_insert_legacy_collections_types_and_null_edges() -> None:
         ),
         {"raw": "String", "mutable": "Nullable(String)"},
     )
-    assert http_inserts[0]["df"].to_dict("records") == [
-        {"raw": b"\x00\xff", "mutable": b"\x01\x80"}
-    ]
+    assert list(http_inserts[0]["data"]) == [(b"\x00\xff", b"\x01\x80")]
     assert ch_insert_backend_module._is_null_like(None) is True
     assert ch_insert_backend_module._is_null_like([1, 2]) is False
 

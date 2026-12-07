@@ -113,7 +113,7 @@ class MetadataLedger:
         self.ensure(keys)
         with self.transaction() as connection:
             connection.executemany(
-                "UPDATE scan_state SET failures=MAX(failures,1) WHERE identity=? "
+                "UPDATE scan_state SET failures=MAX(failures,1),retry_at=0 WHERE identity=? "
                 "AND kind=? AND catalog=? AND schema_name=?",
                 [(self.identity, *key) for key in keys],
             )
@@ -124,6 +124,49 @@ class MetadataLedger:
                 "SELECT sequence FROM journal_checkpoint WHERE identity=?", (self.identity,)
             ).fetchone()
             return int(row[0]) if row else 0
+
+    def initialize_checkpoint(self, sequence: int) -> int:
+        """Skip history once; later owners must resume unfinished current-session work."""
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO journal_checkpoint VALUES (?,?)", (self.identity, sequence)
+            )
+        return self.checkpoint()
+
+    def has_checkpoint(self) -> bool:
+        with self.transaction() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM journal_checkpoint WHERE identity=?", (self.identity,)
+                ).fetchone()
+                is not None
+            )
+
+    def pending_user_scopes(self) -> set[SnapshotKey]:
+        with self.transaction() as connection:
+            return {
+                (row[0], row[1], row[2])
+                for row in connection.execute(
+                    "SELECT kind,catalog,schema_name FROM scan_state WHERE identity=? "
+                    "AND used_sequence>covered_sequence AND (failures=0 OR retry_at=0)",
+                    (self.identity,),
+                )
+            }
+
+    def scope_revisions(self, keys: Sequence[SnapshotKey]) -> tuple[int, ...]:
+        with self.transaction() as connection:
+            return tuple(
+                int(row[0])
+                if (
+                    row := connection.execute(
+                        "SELECT used_sequence FROM scan_state WHERE identity=? AND kind=? "
+                        "AND catalog=? AND schema_name=?",
+                        (self.identity, *key),
+                    ).fetchone()
+                )
+                else 0
+                for key in keys
+            )
 
     def consume(
         self,
@@ -153,7 +196,7 @@ class MetadataLedger:
                 )
                 connection.execute(
                     "UPDATE scan_state SET last_query_at=MAX(last_query_at,?), "
-                    "used_sequence=MAX(used_sequence,?), "
+                    "used_sequence=MAX(used_sequence,?), retry_at=0, "
                     "urgent_sequence=CASE WHEN ?!='' THEN ? ELSE urgent_sequence END, "
                     "reason=CASE WHEN ?!='' THEN ? ELSE reason END "
                     "WHERE identity=? AND kind=? AND catalog=? AND schema_name=? "
@@ -182,16 +225,20 @@ class MetadataLedger:
             )
             return True
 
-    def claim(self, now: float) -> ScanTicket | None:
+    def claim(self, now: float, *, keys: Sequence[SnapshotKey] | None = None) -> ScanTicket | None:
+        if keys == ():
+            return None
         with self.transaction() as connection:
+            restricted = self._restrict_scopes(connection, keys)
             row = connection.execute(
-                "SELECT * FROM scan_state WHERE identity=? AND lease_until<=? AND retry_at<=? "
+                "SELECT * FROM scan_state WHERE identity=? AND lease_until<=? AND retry_at<=? "  # noqa: S608 -- appended scope predicates contain only placeholders.
                 "AND (scanned_at IS NULL OR failures>0 OR urgent_sequence>covered_sequence "
-                "OR (used_sequence>covered_sequence AND scanned_at+?<=?)) "
-                "ORDER BY (urgent_sequence>covered_sequence) DESC, "
+                "OR used_sequence>covered_sequence) "
+                + restricted
+                + "ORDER BY (urgent_sequence>covered_sequence) DESC, "
                 "CASE kind WHEN 'catalog' THEN 0 WHEN 'schema' THEN 1 ELSE 2 END, "
                 "catalog,schema_name LIMIT 1",
-                (self.identity, now, now, REFRESH_SECONDS, now),
+                (self.identity, now, now),
             ).fetchone()
             if row is None:
                 return None
@@ -211,16 +258,86 @@ class MetadataLedger:
                 (now + LEASE_SECONDS, self.identity, *ticket.key, ticket.owner),
             )
 
+    def owns(self, ticket: ScanTicket) -> bool:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT owner FROM scan_state WHERE identity=? AND kind=? "
+                "AND catalog=? AND schema_name=?",
+                (self.identity, *ticket.key),
+            ).fetchone()
+            return row is not None and row[0] == ticket.owner
+
+    def pending_delay(self, keys: Sequence[SnapshotKey], now: float) -> float | None:
+        """Wait only for an active request's lease/backoff, never for cache age."""
+        if not keys:
+            return None
+        with self.transaction() as connection:
+            restricted = self._restrict_scopes(connection, keys)
+            rows = connection.execute(
+                "SELECT lease_until,retry_at FROM scan_state WHERE identity=? "  # noqa: S608 -- static scope join only.
+                + restricted
+                + " AND (scanned_at IS NULL OR failures>0 OR used_sequence>covered_sequence "
+                "OR urgent_sequence>covered_sequence)",
+                (self.identity,),
+            ).fetchall()
+        return min(5.0, max(0.01, min(max(row) for row in rows) - now)) if rows else None
+
+    @staticmethod
+    def _restrict_scopes(connection: sqlite3.Connection, keys: Sequence[SnapshotKey] | None) -> str:
+        if keys is None:
+            return ""
+        connection.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS active_scopes "
+            "(kind TEXT,catalog TEXT,schema_name TEXT,PRIMARY KEY(kind,catalog,schema_name))"
+        )
+        connection.execute("DELETE FROM active_scopes")
+        connection.executemany("INSERT OR IGNORE INTO active_scopes VALUES (?,?,?)", keys)
+        return (
+            " AND EXISTS (SELECT 1 FROM active_scopes scope WHERE scope.kind=scan_state.kind "
+            "AND scope.catalog=scan_state.catalog AND scope.schema_name=scan_state.schema_name) "
+        )
+
+    def observed(
+        self,
+        key: SnapshotKey,
+        names: tuple[str, ...],
+        now: float,
+        *,
+        expected_sequence: int | None = None,
+    ) -> bool:
+        """Certify an interactive listing and retire any older in-flight claim."""
+        self.ensure([key])
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT used_sequence FROM scan_state WHERE identity=? AND kind=? "
+                "AND catalog=? AND schema_name=?",
+                (self.identity, *key),
+            ).fetchone()
+            if row is None or (expected_sequence is not None and row[0] > expected_sequence):
+                return False
+            if self.store is not None:
+                self.store.write_snapshot(connection, key, names, now)
+            connection.execute(
+                "UPDATE scan_state SET scanned_at=?,covered_sequence=used_sequence,failures=0,"
+                "retry_at=0,reason='',owner=NULL,lease_until=0 WHERE identity=? AND kind=? "
+                "AND catalog=? AND schema_name=?",
+                (now, self.identity, *key),
+            )
+            self._record_names(connection, key, names)
+            self._prune_states(connection, key, names)
+            return True
+
     def finish(self, ticket: ScanTicket, names: tuple[str, ...], now: float) -> bool:
         with self.transaction() as connection:
             row = connection.execute(
-                "SELECT urgent_sequence,owner FROM scan_state WHERE identity=? AND kind=? "
+                "SELECT urgent_sequence,used_sequence,owner FROM scan_state "
+                "WHERE identity=? AND kind=? "
                 "AND catalog=? AND schema_name=?",
                 (self.identity, *ticket.key),
             ).fetchone()
             if row is None or row["owner"] != ticket.owner:
                 return False
-            if row["urgent_sequence"] > ticket.sequence:
+            if max(row["urgent_sequence"], row["used_sequence"]) > ticket.sequence:
                 self._release(connection, ticket)
                 return False
             if self.store:
@@ -231,33 +348,38 @@ class MetadataLedger:
                 "AND schema_name=?",
                 (now, ticket.sequence, self.identity, *ticket.key),
             )
-            kind, catalog, _schema = ticket.key
             self._record_names(connection, ticket.key, names)
-            # Remove stale descendant schedules together with their snapshots.
-            if kind in {"catalog", "schema"}:
-                children = connection.execute(
-                    "SELECT kind,catalog,schema_name,scanned_at FROM scan_state WHERE identity=?",
-                    (self.identity,),
-                ).fetchall()
-                removed = [
-                    (self.identity, *child[:3])
-                    for child in children
-                    if (
-                        (kind == "catalog" and child[0] != "catalog" and child[1] not in names)
-                        or (
-                            kind == "schema"
-                            and child[0] == "table"
-                            and child[1] == catalog
-                            and child[2] not in names
-                        )
-                    )
-                ]
-                connection.executemany(
-                    "DELETE FROM scan_state WHERE identity=? AND kind=? AND catalog=? AND "
-                    "schema_name=?",
-                    removed,
-                )
+            self._prune_states(connection, ticket.key, names)
             return True
+
+    def _prune_states(
+        self, connection: sqlite3.Connection, key: SnapshotKey, names: tuple[str, ...]
+    ) -> None:
+        kind, catalog, _schema = key
+        # Remove stale descendant schedules together with their snapshots.
+        if kind in {"catalog", "schema"}:
+            children = connection.execute(
+                "SELECT kind,catalog,schema_name,scanned_at FROM scan_state WHERE identity=?",
+                (self.identity,),
+            ).fetchall()
+            removed = [
+                (self.identity, *child[:3])
+                for child in children
+                if (
+                    (kind == "catalog" and child[0] != "catalog" and child[1] not in names)
+                    or (
+                        kind == "schema"
+                        and child[0] == "table"
+                        and child[1] == catalog
+                        and child[2] not in names
+                    )
+                )
+            ]
+            connection.executemany(
+                "DELETE FROM scan_state WHERE identity=? AND kind=? AND catalog=? AND "
+                "schema_name=?",
+                removed,
+            )
 
     def _record_names(
         self, connection: sqlite3.Connection, key: SnapshotKey, names: Sequence[str]

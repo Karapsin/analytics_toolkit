@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol
@@ -38,9 +39,11 @@ def observed_connection(connection: Any) -> Any:
 class _ObservedConnection:
     _sql_observed = True
 
-    def __init__(self, target: Any, observer: SqlObserver) -> None:
+    def __init__(self, target: Any, observer: SqlObserver, *, named_cursor: bool = False) -> None:
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_observer", observer)
+        object.__setattr__(self, "_named_cursor", named_cursor)
+        object.__setattr__(self, "_pending_submission", None)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._target, name)
@@ -63,7 +66,10 @@ class _ObservedConnection:
         return iter(self._target)
 
     def cursor(self, *args: Any, **kwargs: Any) -> _ObservedConnection:
-        return _ObservedConnection(self._target.cursor(*args, **kwargs), self._observer)
+        named = bool(kwargs.get("name") or (args and args[0]))
+        return _ObservedConnection(
+            self._target.cursor(*args, **kwargs), self._observer, named_cursor=named
+        )
 
     def _run(self, method: str, *args: Any, **kwargs: Any) -> Any:
         statement = args[0] if args else kwargs.get("query", kwargs.get("sql", ""))
@@ -72,7 +78,40 @@ class _ObservedConnection:
         return self if result is self._target else result
 
     def execute(self, *args: Any, **kwargs: Any) -> Any:
+        if self._named_cursor:
+            statement = args[0] if args else kwargs.get("query", kwargs.get("sql", ""))
+            manager = self._observer.submission(str(statement))
+            manager.__enter__()
+            object.__setattr__(self, "_pending_submission", manager)
+            try:
+                result = self._target.execute(*args, **kwargs)
+            except BaseException:
+                self._finish_submission(*sys.exc_info())
+                raise
+            return self if result is self._target else result
         return self._run("execute", *args, **kwargs)
+
+    def _finish_submission(self, *error: Any) -> None:
+        manager = self._pending_submission
+        object.__setattr__(self, "_pending_submission", None)
+        if manager is not None:
+            manager.__exit__(*error)
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            rows = self._target.fetchmany(*args, **kwargs)
+        except BaseException:
+            self._finish_submission(*sys.exc_info())
+            raise
+        if not rows and (args[0] if args else kwargs.get("size")) != 0:
+            self._finish_submission(None, None, None)
+        return rows
+
+    def close(self) -> None:
+        try:
+            self._target.close()
+        finally:
+            self._finish_submission(*sys.exc_info())
 
     def query(self, *args: Any, **kwargs: Any) -> Any:
         return self._run("query", *args, **kwargs)
@@ -82,3 +121,9 @@ class _ObservedConnection:
 
     def command(self, *args: Any, **kwargs: Any) -> Any:
         return self._run("command", *args, **kwargs)
+
+    @contextmanager
+    def query_column_stream(self, statement: str, **kwargs: Any) -> Iterator[Any]:
+        stream = self._target.query_column_stream(statement, **kwargs)
+        with self._observer.submission(statement), stream as batches:
+            yield batches

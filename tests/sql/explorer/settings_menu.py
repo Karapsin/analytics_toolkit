@@ -66,6 +66,7 @@ def test_settings_save_applies_all_preferences(tmp_path: Path) -> None:
             screen.query_one("#settings-run-binding", Input).value = " F9 "
             screen.query_one("#settings-confirm", Checkbox).value = False
             screen.query_one("#settings-keyboard", Checkbox).value = True
+            screen.query_one("#settings-autocomplete", Checkbox).value = False
             screen.query_one("#settings-orientation", Select).value = "vertical"
             screen.query_one("#settings-horizontal-size", Input).value = "12"
             screen.query_one("#settings-vertical-size", Input).value = "48"
@@ -74,6 +75,7 @@ def test_settings_save_applies_all_preferences(tmp_path: Path) -> None:
                 run_binding="f9",
                 confirm_mutations=False,
                 keyboard_mode=True,
+                aggressive_autocomplete=False,
                 results_orientation="vertical",
                 horizontal_size=12,
                 vertical_size=48,
@@ -210,6 +212,43 @@ def test_invalid_values_leave_form_open_without_partial_save(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("terminal_size", [(120, 45), (65, 24)])
+def test_validation_keeps_wrapped_connections_action_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_size: tuple[int, int]
+) -> None:
+    connection_path = tmp_path / ("nested-configuration-" * 8) / ".connections"
+    monkeypatch.setattr(settings_commands, "get_connections_path_override", lambda: connection_path)
+
+    async def exercise() -> None:
+        session = FakeSession()
+        session.settings_path = tmp_path / "settings.json"
+        app = SqlExplorerApp(session)
+        async with app.run_test(size=terminal_size) as pilot:
+            screen = await _open(app, pilot)
+            shortcut = screen.query_one("#settings-run-binding", Input)
+            shortcut.value = "invalid"
+            await _press(screen, pilot, "save")
+            await pilot.pause()
+            fields = screen.query_one("#settings-fields")
+            connections = screen.query_one("#settings-connections", Button)
+            assert connections.region.y >= fields.region.y
+            assert connections.region.bottom <= fields.region.bottom
+            assert str(screen.query_one("#settings-connections-path", Static).renderable) == str(
+                connection_path
+            )
+            assert app.focused is screen.query_one("#settings-save", Button)
+            assert shortcut.region.y >= fields.region.y
+            assert shortcut.region.bottom <= connections.region.y
+            shortcut.focus()
+            await pilot.pause()
+            assert shortcut.region.y >= fields.region.y
+            assert shortcut.region.bottom <= fields.region.bottom
+            assert app.session.settings == ExplorerSettings()
+            assert not session.settings_path.exists()
+
+    asyncio.run(exercise())
+
+
 def test_failed_save_can_retry_without_changing_live_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -272,14 +311,16 @@ def test_keyboard_navigation_and_connections_action(
             await pilot.press("tab")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("space", "tab")
-            assert app.focused is screen.query_one("#settings-keyboard")
+            assert app.focused is screen.query_one("#settings-autocomplete")
             await pilot.press("up")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("down")
-            assert app.focused is screen.query_one("#settings-keyboard")
+            assert app.focused is screen.query_one("#settings-autocomplete")
             await pilot.press("shift+tab")
             assert app.focused is screen.query_one("#settings-confirm")
             await pilot.press("down", "tab")
+            assert app.focused is screen.query_one("#settings-keyboard")
+            await pilot.press("tab")
             assert app.focused is screen.query_one("#settings-orientation")
             await pilot.press("enter", "down", "enter")
             assert screen.query_one("#settings-orientation", Select).value == "vertical"

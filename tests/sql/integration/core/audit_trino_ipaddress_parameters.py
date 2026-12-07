@@ -142,5 +142,5 @@ FROM keys
         rows = cursor.fetchall()
 
     assert [tuple(row) for row in rows] == [
-        (True, True, True, True, 2, 2, "row(address ipaddress, label char(2))")
+        (True, True, True, True, 2, 2, 'row("address" ipaddress, "label" char(2))')
     ]

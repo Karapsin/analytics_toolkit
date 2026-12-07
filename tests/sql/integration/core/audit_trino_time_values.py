@@ -151,7 +151,6 @@ def test_trino_time_values_preserve_precision_and_stage_only_incoming_columns(
                 existing,
                 incoming,
                 write_mode="truncate_insert",
-                use_parquet_staging=True,
                 retry_cnt=1,
                 query_label=_label("trino-time-parquet-reject"),
             )
@@ -170,7 +169,6 @@ def test_trino_time_values_preserve_precision_and_stage_only_incoming_columns(
                 incoming,
                 write_mode=mode,
                 table_schema=schema,
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-time-native-load"),
             ) == len(incoming)
@@ -186,7 +184,6 @@ def test_trino_time_values_preserve_precision_and_stage_only_incoming_columns(
                 rounded_input,
                 table_schema={"row_id": "BIGINT", "payload": "TIME(3)"},
                 write_mode="truncate_insert",
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-time-round"),
             )
@@ -200,7 +197,6 @@ def test_trino_time_values_preserve_precision_and_stage_only_incoming_columns(
                 existing,
                 pd.DataFrame({"row_id": [7, 8]}),
                 write_mode="append",
-                use_parquet_staging=True,
                 retry_cnt=1,
                 query_label=_label("trino-time-parquet-subset"),
             )
@@ -282,7 +278,6 @@ def test_trino_time_map_keys_are_certified_before_clearing_existing_rows(
                 table,
                 pd.DataFrame({"row_id": [100], "payload": pd.Series([colliding], dtype=object)}),
                 write_mode="truncate_insert",
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-time-map-reject"),
             )
@@ -297,7 +292,6 @@ def test_trino_time_map_keys_are_certified_before_clearing_existing_rows(
                 incoming,
                 table_schema={"row_id": "BIGINT", "payload": "MAP(TIME(3), VARCHAR)"},
                 write_mode="truncate_insert",
-                use_parquet_staging=False,
                 retry_cnt=1,
                 query_label=_label("trino-time-map-distinct"),
             )

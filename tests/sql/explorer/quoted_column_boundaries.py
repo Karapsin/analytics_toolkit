@@ -1,8 +1,9 @@
-"""Unavailable quoted completion consumes Tab without rewriting SQL identity."""
+"""Quoted completion preserves identities and discovers only eligible scopes."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 import sqlglot
@@ -18,16 +19,26 @@ from tests.sql._support.explorer import FakeSession
 from tests.sql._support.quoted_column_metadata import ColumnMetadataProbe
 
 
+def _accept_column_choice(workspace, original, quoted_name):
+    if quoted_name == "label":
+        return original.replace('"label"', "label")
+    assert workspace.completion_menu.suggestions == ('"where"', "wherever")
+    choice = '"where"' if quoted_name == "where" else "wherever"
+    workspace.completion_menu.highlighted = workspace.completion_menu.suggestions.index(choice)
+    workspace.completion_menu.action_accept()
+    return original.replace(f'"{quoted_name}"', choice)
+
+
 @pytest.mark.parametrize(
-    ("query", "quoted_name", "warm_cache", "key"),
+    ("query", "warm_cache", "key", "available"),
     [
-        ('SELECT "where"|, id FROM t', "where", False, "tab"),
-        ('SELECT "where|",id FROM t', "where", True, "tab"),
-        ('SELECT "where|ver" FROM t', "wherever", False, "tab"),
-        ('SELECT id AS "where"| FROM t', "where", False, "tab"),
-        ('SELECT "where"|', "where", False, "tab"),
-        ('SELECT "label|", id FROM t', "label", False, "tab"),
-        ('    SELECT "where|",id FROM t', "where", False, "shift+tab"),
+        ('SELECT "where"|, id FROM t', False, "tab", True),
+        ('SELECT "where|",id FROM t', True, "tab", True),
+        ('SELECT "where|ver" FROM t', False, "tab", True),
+        ('SELECT id AS "where"| FROM t', False, "tab", False),
+        ('SELECT "where"|', False, "tab", False),
+        ('SELECT "label|", id FROM t', False, "tab", True),
+        ('    SELECT "where|",id FROM t', False, "shift+tab", True),
     ],
     ids=[
         "comma",
@@ -39,21 +50,32 @@ from tests.sql._support.quoted_column_metadata import ColumnMetadataProbe
         "shift-tab",
     ],
 )
-def test_quoted_column_boundaries_preserve_unavailable_identifier_completion(
-    monkeypatch, query, quoted_name, warm_cache, key
+def test_quoted_column_boundaries_preserve_identifier_completion_scope(
+    monkeypatch, query, warm_cache, key, available
 ):
     probe = ColumnMetadataProbe()
     monkeypatch.setattr(column_names, "get_sql_connection", probe.connect)
     cursor = query.index("|")
     original = query.replace("|", "")
+    quoted_name = next(
+        identifier.name
+        for identifier in sqlglot.parse_one(original, read="postgres").find_all(exp.Identifier)
+        if identifier.args.get("quoted")
+    )
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             workspace = app.active_workspace
             editor = workspace.editor
             assert isinstance(workspace.completion, CompletionCoordinator)
+            monkeypatch.setattr(
+                workspace.completion.provider,
+                "resolve_reference",
+                lambda *_args, **_kwargs: ("", "public"),
+            )
             editor.focus()
             if warm_cache:
                 editor.text = "SELECT warm FROM t"
@@ -70,15 +92,28 @@ def test_quoted_column_boundaries_preserve_unavailable_identifier_completion(
             await pilot.press(key)
             await pilot.pause()
 
-            assert editor.text == original
-            assert editor.cursor_location == (0, cursor)
+            if available:
+                assert probe.fetched.wait(2)
+                await pilot.pause()
+                probe.assert_finished()
+                if warm_cache:
+                    assert probe.snapshot() == baseline
+                if quoted_name != "label":
+                    assert editor.text == original
+                    assert editor.cursor_location == (0, cursor)
+                expected = _accept_column_choice(workspace, original, quoted_name)
+                await pilot.pause()
+                assert editor.text == expected
+                assert editor.cursor_location == (
+                    0,
+                    expected.index(quoted_name) + len(quoted_name) + (quoted_name == "where"),
+                )
+            else:
+                assert editor.text == original
+                assert editor.cursor_location == (0, cursor)
+                assert probe.snapshot() == baseline
             parsed = sqlglot.parse_one(editor.text, read="postgres")
-            assert [
-                identifier.name
-                for identifier in parsed.find_all(exp.Identifier)
-                if identifier.args.get("quoted")
-            ] == [quoted_name]
-            assert probe.snapshot() == baseline
+            assert parsed.expressions[0].alias_or_name == quoted_name
             assert not workspace.completion_menu.is_open
             assert session.executed == []
 
@@ -91,6 +126,7 @@ def test_quoted_column_boundaries_refuse_a_stale_keyword_menu_acceptance(monkeyp
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             workspace = app.active_workspace
@@ -143,6 +179,7 @@ def test_quoted_column_boundaries_keep_unquoted_keyword_and_indent_behavior(
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             editor = app.active_workspace.editor

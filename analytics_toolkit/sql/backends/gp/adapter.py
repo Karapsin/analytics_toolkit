@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 from analytics_toolkit.sql.execution.cursor_cleanup import cursor_scope
 
@@ -20,6 +21,12 @@ from . import operations as _operations
 from . import partitions as _partitions
 from . import stage as _stage
 from .connectivity import validate_connection
+from .discarded_results import execute_and_discard
+from .source_stream import open_adapter_source_cursor, open_read_cursor
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 
 _GP_OID_TYPES = {
     16: "boolean",
@@ -73,9 +80,12 @@ GP_IDENTIFIER_MAX_BYTES = _stage.GP_IDENTIFIER_MAX_BYTES
 
 
 class GreenplumAdapter(DbApiBackendAdapter):
+    open_source_cursor = open_adapter_source_cursor
+    open_read_cursor = open_read_cursor
     prepare_dataframe_payload = _json_values.prepare_dataframe_payload
     load_execution_preview_requires_schema = True
     accepts_unparameterized_decimal_floats = True
+    normalizes_dataframe_rows_on_insert = True
 
     def canonical_native_type(self, native_type: str) -> str:
         from .type_identity import canonical_builtin_type  # noqa: PLC0415 -- backend grammar.
@@ -391,7 +401,7 @@ class GreenplumAdapter(DbApiBackendAdapter):
     ) -> Any:
         from analytics_toolkit.general import time_print
 
-        from ...dml.io.execute_read import _read_dbapi_cursor
+        from ...dml.io.execute_read import _read_connection_result
         from ...dml.io.execute_sql import (
             _iterate_statements_with_progress,
             _maybe_print_query,
@@ -409,7 +419,11 @@ class GreenplumAdapter(DbApiBackendAdapter):
                 if setup_statements and not gp_break_query:
                     setup_sql = ";\n".join(setup_statements)
                     _maybe_print_query(setup_sql, print_queries, split_preview=False)
-                    run_timed_query(self.backend, lambda: cursor.execute(setup_sql), phase="setup")
+                    run_timed_query(
+                        self.backend,
+                        lambda: execute_and_discard(connection, cursor, setup_sql),
+                        phase="setup",
+                    )
                 else:
                     for statement in _iterate_statements_with_progress(
                         setup_statements,
@@ -419,18 +433,18 @@ class GreenplumAdapter(DbApiBackendAdapter):
                         _maybe_print_query(statement, print_queries, split_preview=True)
                         run_timed_query(
                             self.backend,
-                            lambda statement=statement: cursor.execute(statement),
+                            partial(execute_and_discard, connection, cursor, statement),
                             phase="setup",
                         )
                         if gp_commit_each_statement:
                             connection.commit()
                             should_commit_at_end = False
 
-                result = _read_dbapi_cursor(
-                    cursor,
+                result = _read_connection_result(
+                    connection,
                     statements[-1],
                     self.backend,
-                    print_queries,
+                    print_queries=print_queries,
                 )
                 if should_commit_at_end:
                     connection.commit()
@@ -444,7 +458,7 @@ class GreenplumAdapter(DbApiBackendAdapter):
 
     def normalize_insert_rows(
         self,
-        rows: Sequence[Sequence[Any]],
+        rows: Iterable[Sequence[Any]],
     ) -> list[tuple[Any, ...]]:
         return _insert.normalize_insert_rows(self, rows)
 
@@ -538,7 +552,7 @@ class GreenplumAdapter(DbApiBackendAdapter):
         connection: Any,
         table_name: str,
         columns: Sequence[str],
-        rows: Sequence[Sequence[Any]],
+        rows: Iterable[Sequence[Any]],
         *,
         target_column_types: dict[str, str] | None,
         trino_insert_chunk_size: int | None,
@@ -575,7 +589,7 @@ class GreenplumAdapter(DbApiBackendAdapter):
         query_label: str | None = None,
         on_progress: Callable[[int], None] | None = None,
     ) -> None:
-        rows = list(batch.itertuples(index=False, name=None))
+        rows = batch.itertuples(index=False, name=None)
         self._insert_rows(
             connection,
             table_name,
@@ -592,7 +606,7 @@ class GreenplumAdapter(DbApiBackendAdapter):
         connection: Any,
         table_name: str,
         columns: Sequence[str],
-        rows: Sequence[Sequence[Any]],
+        rows: Iterable[Sequence[Any]],
         *,
         target_column_types: dict[str, str] | None = None,
         gp_insert_chunk_size: int | None = None,

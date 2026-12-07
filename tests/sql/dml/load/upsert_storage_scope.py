@@ -291,7 +291,7 @@ def test_outage_checkpoint_replay_respects_verified_local_or_selected_cluster_sc
         cluster_routing=ChClusterRouting("caller_a") if routed else None,
     )
     adapter = get_backend_adapter("ch")
-    monkeypatch.setattr(adapter, "open_connection", cluster.open)
+    monkeypatch.setitem(vars(adapter), "open_connection", cluster.open)
     client = OutageClient(Client(cluster, "h1"), config)
     options = TransferOptions(
         from_db_key="gp",

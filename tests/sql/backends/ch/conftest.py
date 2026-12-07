@@ -51,5 +51,5 @@ def outage(monkeypatch: pytest.MonkeyPatch, write_sql_connections: Any) -> Any:
         return cluster
 
     configure()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", cluster.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", cluster.open)
     return cluster, configure

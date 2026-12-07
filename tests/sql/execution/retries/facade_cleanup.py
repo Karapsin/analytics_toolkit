@@ -18,7 +18,7 @@ def test_facade_preserves_established_outcome_when_connection_close_fails(
         primary_error = KeyboardInterrupt()
     else:
         primary_error = None
-    connection, calls = arrange_facade_cleanup(monkeypatch, operation, primary_error)
+    connections, calls = arrange_facade_cleanup(monkeypatch, operation, primary_error)
 
     if primary_error is not None:
         with pytest.raises(type(primary_error)) as caught:
@@ -39,5 +39,8 @@ def test_facade_preserves_established_outcome_when_connection_close_fails(
         else:
             assert result is None
 
-    assert calls == [operation]
-    assert connection.close_calls == 1
+    attempts = 2 if operation == "column_names" and outcome == "failure" else 1
+    assert calls == [operation] * attempts
+    assert len(connections) == attempts
+    assert len({id(connection) for connection in connections}) == attempts
+    assert [connection.close_calls for connection in connections] == [1] * attempts

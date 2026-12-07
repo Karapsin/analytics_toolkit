@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 from copy import deepcopy
 from types import SimpleNamespace
@@ -16,6 +17,8 @@ from sqlglot import exp, parse_one
 from sqlglot.tokens import TokenType
 
 from tests.sql._support.assertions import strip_query_label
+from tests.sql._support.ch_native_casts import native_cast
+from tests.sql._support.native_snapshot_protocol import is_snapshot_statement, snapshot_values
 from tests.sql._support.reconfigure_conversion_scope import _name, _scope_sql
 from tests.sql._support.reconfigure_pair_scope import PairScopeClient
 
@@ -136,6 +139,9 @@ class _Connection:
                 }
             ], []
         target = source.this
+        routed = self._view_source(target)
+        if routed is not None:
+            return routed, []
         if isinstance(target, exp.Subquery):
             result = self._select(target.this)
             return [dict(zip(result.column_names, row)) for row in result.result_rows], list(
@@ -151,6 +157,33 @@ class _Connection:
             columns = list(value.schema)
             rows.extend(dict(zip(columns, row)) for row in self.state._read(host, name))
         return rows, columns
+
+    def _view_source(self, target):
+        function = target.this if isinstance(target, exp.Table) else None
+        if (
+            not isinstance(function, exp.Anonymous)
+            or function.name.casefold() != "clusterallreplicas"
+        ):
+            return None
+        args = function.expressions
+        if (
+            len(args) != 2
+            or not isinstance(args[1], exp.Anonymous)
+            or args[1].name.casefold() != "view"
+        ):
+            return None
+        inner = args[1].expressions[0]
+        source = inner.args["from_"].this
+        records = self._metadata(_name(source), self.state.clusters[str(args[0].this)])
+        where = inner.args.get("where")
+        return [
+            {
+                "_shard_num": record["_shard_num"],
+                **{item.alias_or_name: _value(item, record) for item in inner.expressions},
+            }
+            for record in records
+            if where is None or _value(where.this, record)
+        ]
 
     def _select(self, select):
         if isinstance(select, exp.Subquery):
@@ -188,6 +221,12 @@ class _Connection:
             name = _name(body[len("EXISTS TABLE ") :])
             return _Result([(int(name in self.state.host_tables[self.host]),)], ["result"])
         tree = parse_one(body, read=ClickHouseDialect)
+        if is_snapshot_statement(body):
+            source = (tree.args.get("from_") or tree.args["from"]).this
+            hosts, name = self._reference(source)
+            table = self.state.host_tables[hosts[0]][name]
+            rows = [row for host in hosts for row in self.state.rows(host, name)]
+            return _Result([snapshot_values("ch", rows, table.schema)], ["snapshot"] * 3)
         if isinstance(tree, exp.Describe):
             hosts, name = self._reference(tree.this)
             value = self.state.host_tables[hosts[0]][name]
@@ -292,6 +331,8 @@ class _Connection:
         for host in hosts:
             if name in self.state.host_tables[host] and tree.args.get("exists"):
                 continue
+            if tree.args.get("replace"):
+                self.state.host_tables[host].pop(name, None)
             self.state._create(host, tree)
 
     def _drop_tables(self, tree, hosts):
@@ -359,10 +400,14 @@ def _parse_command(statement):
 
 
 def _selected_rows(select, records, source_names):
-    expressions = select.expressions
+    expressions = [
+        expanded
+        for item in select.expressions
+        for expanded in (
+            [exp.column(name) for name in source_names] if isinstance(item, exp.Star) else [item]
+        )
+    ]
     names = [item.alias_or_name or item.sql(dialect=ClickHouseDialect) for item in expressions]
-    if any(isinstance(item, exp.Star) for item in expressions):
-        return source_names, [tuple(record[name] for name in source_names) for record in records]
     if not any(item.find(exp.AggFunc) is not None for item in expressions):
         return names, [tuple(_value(item, record) for item in expressions) for record in records]
     group = select.args.get("group")
@@ -396,12 +441,19 @@ def _predicate(expression, record):
         return _value(expression.this, record) and _value(expression.expression, record)
     if isinstance(expression, exp.Or):
         return _value(expression.this, record) or _value(expression.expression, record)
-    if isinstance(expression, exp.EQ):
-        return _value(expression.this, record) == _value(expression.expression, record)
     if isinstance(expression, exp.In):
         return _value(expression.this, record) in [
             _value(item, record) for item in expression.expressions
         ]
+    for kind, compare in (
+        (exp.EQ, operator.eq),
+        (exp.GTE, operator.ge),
+        (exp.GT, operator.gt),
+        (exp.LTE, operator.le),
+        (exp.LT, operator.lt),
+    ):
+        if isinstance(expression, kind):
+            return compare(_value(expression.this, record), _value(expression.expression, record))
     return _text_predicate(expression, record)
 
 
@@ -425,9 +477,36 @@ def _text_predicate(expression, record):
     return _UNKNOWN
 
 
+def _control_value(expression, record):
+    if isinstance(expression, exp.Neg):
+        return -_value(expression.this, record)
+    if isinstance(expression, exp.Cast):
+        return native_cast(
+            _value(expression.this, record),
+            expression.args["to"].sql(dialect=ClickHouseDialect),
+        )
+    if isinstance(expression, exp.Case):
+        return _case_value(expression, record)
+    if isinstance(expression, exp.Is):
+        return _value(expression.this, record) is _value(expression.expression, record)
+    if isinstance(expression, exp.Not):
+        return not _value(expression.this, record)
+    return _UNKNOWN
+
+
+def _case_value(expression, record):
+    for condition in expression.args.get("ifs", ()):
+        if _value(condition.this, record):
+            return _value(condition.args["true"], record)
+    return _value(expression.args["default"], record)
+
+
 def _value(expression, record):
-    if isinstance(expression, (exp.Alias, exp.Paren, exp.Cast)):
+    if isinstance(expression, (exp.Alias, exp.Paren)):
         return _value(expression.this, record)
+    control = _control_value(expression, record)
+    if control is not _UNKNOWN:
+        return control
     scalar = _literal_value(expression)
     if scalar is not _UNKNOWN:
         return scalar

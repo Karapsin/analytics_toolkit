@@ -123,5 +123,5 @@ def install_execute_create_scope(monkeypatch, write_sql_connections, *, local_po
 
     install_drop_scope(monkeypatch, write_complete_defaults)
     state = ExecuteCreateScopeState()
-    monkeypatch.setattr(get_backend_adapter("ch"), "open_connection", state.open)
+    monkeypatch.setitem(vars(get_backend_adapter("ch")), "open_connection", state.open)
     return state

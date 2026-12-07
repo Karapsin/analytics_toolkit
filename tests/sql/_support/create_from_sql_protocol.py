@@ -13,6 +13,7 @@ from tests.sql._support.ch_drop_scope import DropScopeState
 from tests.sql._support.ch_lifecycle import LifecycleConnection
 from tests.sql._support.create_from_sql import FakeDbapiConnection, FakeDbapiCursor
 from tests.sql._support.created_gp_relations import relation_catalog_result
+from tests.sql._support.native_snapshot_protocol import snapshot_catalog_row
 
 
 class CatalogCursor(FakeDbapiCursor):
@@ -35,6 +36,22 @@ class CatalogCursor(FakeDbapiCursor):
 
     def _session_query(self, text, params):
         connection = self.connection
+        snapshot = snapshot_catalog_row(
+            text,
+            connection.tables,
+            connection.identity,
+            backend="trino" if connection.alias == "trino" else "gp",
+        )
+        if snapshot is not None:
+            self.rows = [snapshot]
+            self.description = [("snapshot", 25, None, None, None, None)] * len(snapshot)
+            return True
+        if text.strip().startswith("SHOW CREATE TABLE "):
+            statement = text.strip()[len("SHOW CREATE TABLE ") :]
+            table = parse_one(statement, read="trino", into=exp.Table)
+            self.rows = [(connection.tables[connection.identity(table)].ddl,)]
+            self.description = [("Create Table", 25, None, None, None, None)]
+            return True
         if text.strip() == "SELECT to_regclass(%s)":
             table = parse_one(f"SELECT * FROM {params[0]}", read="postgres").args["from_"].this
             self.rows = [(params[0] if connection.identity(table) in connection.tables else None,)]
@@ -63,7 +80,9 @@ class CatalogCursor(FakeDbapiCursor):
                 for column in columns
                 if isinstance(column, exp.ColumnDef)
             }
-            connection.tables[connection.identity(target)] = SimpleNamespace(schema=schema, rows=[])
+            connection.tables[connection.identity(target)] = SimpleNamespace(
+                schema=schema, rows=[], ddl=tree.sql(dialect="trino")
+            )
             self.rows, self.description = [], None
         elif isinstance(tree, exp.Drop):
             for target in tree.args.get("tables") or [tree.this]:
@@ -139,7 +158,7 @@ class CatalogConnection(FakeDbapiConnection):
     def identity(table):
         return table.db or "public", table.name
 
-    def cursor(self):
+    def cursor(self, **_kwargs):
         cursor = CatalogCursor(self)
         self.cursors.append(cursor)
         return cursor

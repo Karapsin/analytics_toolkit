@@ -19,6 +19,7 @@ class ReadSqlOptions:
     output_type: ReadOutputType = "df"
     to_excel: str | None = None
     to_csv: str | None = None
+    export_only: bool = False
 
 
 @dataclass(frozen=True)

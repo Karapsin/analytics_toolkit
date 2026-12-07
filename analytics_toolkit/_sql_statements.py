@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import sqlparse
 from sqlparse import tokens
+from sqlparse.engine import FilterStack
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -15,7 +16,10 @@ if TYPE_CHECKING:
 
 def sql_tokens(source: str) -> list[Token]:
     result: list[Token] = []
-    for statement in sqlparse.parse(source):
+    # Statement boundaries need the lexer, not recursive expression grouping.
+    # Keep arbitrarily deep valid backend expressions out of sqlparse's AST.
+    make_stack = cast("Callable[[], Any]", FilterStack)
+    for statement in make_stack().run(source):
         # Older sqlparse releases leave flatten untyped; newer ones annotate it.
         flatten: Callable[[], Iterable[Token]] = statement.flatten
         result.extend(flatten())

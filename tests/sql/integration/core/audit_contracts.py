@@ -96,12 +96,14 @@ def test_clickhouse_exact_values_roundtrip(alias: str, resource_registry: Resour
     assert list(actual.iloc[0]["items"]) == [2**53 + 1, 2**63 - 1]
     duplicate_labels = sql.read(
         alias,
-        "SELECT tuple('data', 'String') AS duplicate, toUInt64(18446744073709551615) AS duplicate",
+        "SELECT duplicate, unsigned, duplicate FROM ("
+        "SELECT tuple('data', 'String') AS duplicate, toUInt64(18446744073709551615) AS unsigned)",
         query_label=_label("duplicate-labels"),
     )
-    assert list(duplicate_labels.columns) == ["duplicate", "duplicate"]
+    assert list(duplicate_labels.columns) == ["duplicate", "unsigned", "duplicate"]
     assert duplicate_labels.iloc[0, 0] == ("data", "String")
     assert duplicate_labels.iloc[0, 1] == 2**64 - 1
+    assert duplicate_labels.iloc[0, 2] == ("data", "String")
 
 
 @pytest.mark.parametrize(
@@ -369,7 +371,7 @@ def test_clickhouse_query_creation_respects_local_layout_and_existing_target(
         )
         == 100
     )
-    with pytest.raises(sql.ClickHouseClusterTopologyError, match=r"(?i)companion|already exists"):
+    with pytest.raises(InvalidSqlInputError, match=r"Destination already contains .*_shard"):
         sql.ch_reconfigure_table(
             alias,
             target,

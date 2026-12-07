@@ -17,7 +17,7 @@ from .type_resolution import validate_profile
 from .value_profiles import ColumnProfile
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from .type_resolution import ResolvedColumn
 
@@ -28,6 +28,7 @@ def validate_converted_rows(
     *,
     backend: str,
     destination_timezone: str | None = None,
+    on_converted: Callable[[int, Any], None] | None = None,
 ) -> list[ColumnProfile]:
     if any(
         resolution.native_assignment_required
@@ -53,10 +54,12 @@ def validate_converted_rows(
         if len(row) != len(resolutions):
             message = "Converted input row does not match the resolved schema."
             raise ValueError(message)
-        for profile, resolution, value in zip(profiles, resolutions, row):
+        for index, (profile, resolution, value) in enumerate(zip(profiles, resolutions, row)):
             converted = resolution.convert(value)
             validate_transport_value(converted, resolution.target_type, backend)
             profile.add(converted)
+            if on_converted is not None:
+                on_converted(index, converted)
     for profile, resolution in zip(profiles, resolutions):
         if resolution.native_assignment_required and requires_native_assignment(
             resolution.target_type, backend

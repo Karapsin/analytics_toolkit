@@ -75,6 +75,17 @@ def _geometry_ready(evidence: Path) -> bool:
     return evidence.is_file() and json.loads(evidence.read_text(encoding="utf-8"))["ok"] is True
 
 
+def _fresh_geometry_ready(app: App[object], scene: str, manifest: Path) -> bool:
+    """Observe this frame without inheriting a retained earlier geometry pass."""
+    with TemporaryDirectory(prefix="sql-visual-ready-") as directory:
+        evidence = Path(directory) / "geometry.json"
+        try:
+            _write_evidence(app, scene, evidence, manifest)
+        except (NoMatches, ScreenStackError):
+            return False
+        return _geometry_ready(evidence)
+
+
 def _scene_ready(app: App[object]) -> bool:
     return not isinstance(app, VisualExplorerApp) or (
         app.creation_scene_ready and app._scene_state_ready()  # noqa: SLF001
@@ -195,7 +206,12 @@ async def capture_scene(scene: str, evidence: Path, manifest: Path, screenshot: 
         for _attempt in range(100):
             await pilot.pause(0.1)
             if _scene_ready(app) and _geometry_ready(evidence):
-                break
+                # A debounced popup or queued layout can start while draining
+                # an apparently settled editor. Keep that transition inside
+                # the bounded wait, and export only its settled final state.
+                await pilot.pause()
+                if _scene_ready(app) and _fresh_geometry_ready(app, scene, manifest):
+                    break
         else:
             details = _timeout_diagnostics(app, scene, evidence, manifest)
             _write_timeout_diagnostics(evidence, details)
@@ -205,8 +221,6 @@ async def capture_scene(scene: str, evidence: Path, manifest: Path, screenshot: 
                 f"readiness_diagnostics={diagnostics}"
             )
             raise RuntimeError(message)
-        # Drain queued editor/layout events, then validate the frame being exported.
-        await pilot.pause()
         _capture_frame(app, scene, evidence, manifest, screenshot)
 
 

@@ -5,10 +5,14 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from threading import Event, Lock
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 from uuid import uuid4
 
 from analytics_toolkit.general import time_print
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 
 _INTERRUPT_CLEANUP_TIMEOUT_SECONDS = 10.0
 _CANCELLATION_POLL_SECONDS = 0.1
@@ -27,6 +31,7 @@ class SqlCancellationScope:
         self._lock = Lock()
         self._aliases: set[str] = set()
         self._executors: set[ThreadPoolExecutor] = set()
+        self._cancel_callbacks: set[Callable[[], None]] = set()
 
     @property
     def cancelled(self) -> bool:
@@ -47,6 +52,24 @@ class SqlCancellationScope:
             self._aliases.add(connection_key)
         if self.parent is not None:
             self.parent.register_alias(connection_key)
+
+    @property
+    def cancel_callbacks(self) -> tuple[Callable[[], None], ...]:
+        with self._lock:
+            return tuple(self._cancel_callbacks)
+
+    def register_cancel_callback(self, callback: Callable[[], None]) -> None:
+        """Register driver cancellation; execution belongs to the cancellation worker."""
+        with self._lock:
+            self._cancel_callbacks.add(callback)
+        if self.parent is not None:
+            self.parent.register_cancel_callback(callback)
+
+    def unregister_cancel_callback(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            self._cancel_callbacks.discard(callback)
+        if self.parent is not None:
+            self.parent.unregister_cancel_callback(callback)
 
     def register_executor(self, executor: ThreadPoolExecutor) -> None:
         with self._lock:
@@ -132,22 +155,40 @@ def cancel_scope_queries(
     timeout: float = _INTERRUPT_CLEANUP_TIMEOUT_SECONDS,
 ) -> None:
     aliases = scope.aliases
-    if not aliases:
+    callbacks = scope.cancel_callbacks
+    if not aliases and not callbacks:
         return
 
     deadline = time.monotonic() + timeout
-    executor = ThreadPoolExecutor(
-        max_workers=len(aliases),
+    driver_executor = ThreadPoolExecutor(
+        max_workers=max(1, min(32, len(callbacks))),
         thread_name_prefix="async-sql-cancel",
     )
+    alias_executor = ThreadPoolExecutor(
+        max_workers=max(1, min(32, len(aliases))),
+        thread_name_prefix="async-sql-cancel-alias",
+    )
     futures: dict[Future[tuple[str, tuple[int | str, ...], str | None]], str] = {
-        executor.submit(
-            contextvars.copy_context().run, _cancel_alias_until_clear, alias, scope.marker, deadline
-        ): alias
-        for alias in aliases
+        driver_executor.submit(
+            contextvars.copy_context().run, _cancel_driver, callback
+        ): "driver connection"
+        for callback in callbacks
     }
+    futures.update(
+        {
+            alias_executor.submit(
+                contextvars.copy_context().run,
+                _cancel_alias_until_clear,
+                alias,
+                scope.marker,
+                deadline,
+            ): alias
+            for alias in aliases
+        }
+    )
     done, pending = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
-    shutdown_executor(executor, wait=False, cancel_futures=True)
+    shutdown_executor(driver_executor, wait=False, cancel_futures=True)
+    shutdown_executor(alias_executor, wait=False, cancel_futures=True)
 
     for future in done:
         alias, remaining_ids, error = future.result()
@@ -163,6 +204,14 @@ def cancel_scope_queries(
             futures[future],
             f"cancellation did not finish within {timeout:g} seconds",
         )
+
+
+def _cancel_driver(callback: Callable[[], None]) -> tuple[str, tuple[int | str, ...], str | None]:
+    try:
+        callback()
+    except Exception as exc:  # noqa: BLE001 -- cancellation diagnostics cannot mask interruption.
+        return "driver connection", (), f"{type(exc).__name__}: {exc}"
+    return "driver connection", (), None
 
 
 def _cancel_alias_until_clear(

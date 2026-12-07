@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 from analytics_toolkit.sql.connection.errors import InvalidSqlInputError
+from analytics_toolkit.sql.dml.load import load_sql_table
 from analytics_toolkit.sql.dml.transfer.runtime import retry
 from analytics_toolkit.sql.dml.transfer.runtime.retry import (
     is_non_retryable_sql_error,
@@ -63,6 +65,61 @@ def test_invalid_sql_inputs_do_not_retry() -> None:
     with pytest.raises(InvalidSqlInputError):
         run_with_retry("invalid input", 3, 0, operation)
     assert attempts == [1]
+
+
+@pytest.mark.parametrize("dataframe", [False, True])
+@pytest.mark.parametrize("guard", ["data_only", "explicit", "structural"])
+def test_stage_wrappers_keep_data_retention_separate_from_replay_stop_guards(
+    monkeypatch: pytest.MonkeyPatch, dataframe: bool, guard: str
+) -> None:
+    failure = ConnectionError("lost data acknowledgement")
+    if guard == "explicit":
+        failure.__dict__["analytics_toolkit_sql_retry_safe"] = False
+    attempts = []
+
+    def insert(*_args: object, **_kwargs: object) -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise failure
+
+    method = "_insert_batch_backend" if dataframe else "_insert_rows_backend"
+    monkeypatch.setattr(load_sql_table, method, insert)
+
+    def write() -> int:
+        options = {"retry_fn": run_with_retry, "retry_cnt": 2, "timeout_increment": 0}
+        if dataframe:
+            return load_sql_table.insert_table_batch(
+                "ch",
+                {"connection": object()},
+                "db.stage",
+                pd.DataFrame({"id": [1]}),
+                **options,
+            )
+        return load_sql_table.insert_rows_batch(
+            "ch",
+            {"connection": object()},
+            "db.stage",
+            ["id"],
+            [(1,)],
+            **options,
+        )
+
+    with backend_operation() as state:
+        state.live_submitted = True
+        state.preserve_recovery = guard != "data_only"
+        state.structural_replay_blocked = guard == "structural"
+        if guard == "data_only":
+            assert write() == 1
+            assert attempts == [1, 1]
+            assert not state.structural_replay_blocked
+            assert state.preserve_recovery
+        else:
+            with pytest.raises(load_sql_table.AmbiguousTableLoadError) as caught:
+                write()
+            assert caught.value.__cause__ is failure
+            assert is_non_retryable_sql_error(caught.value)
+            assert state.preserve_recovery
+            assert attempts == [1]
 
 
 def test_cleanup_preserves_error_when_exception_has_no_callable_note_hook(

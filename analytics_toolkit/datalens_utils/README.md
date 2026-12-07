@@ -14,7 +14,7 @@ Install the optional engine dependencies on Python 3.10 or newer:
 pip install 'analytics-toolkit[datalens]'
 ```
 
-Base imports support Python 3.8 through 3.14 and do not import the SDK, read a
+Base imports support Python 3.10 through 3.14 and do not import the SDK, read a
 recipe, install tools, obtain credentials, or create files. SDK operations are
 compatible with `datalens-sdk` 3.1.0 and 3.2.0. New installations use 3.2.0.
 Dashboard projects reuse the existing interpreter and tools.

@@ -70,13 +70,29 @@ class _ExactSourceConnection:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._connection, name)
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in {"_backend", "_connection", "_columns"}:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._connection, name, value)
+
     def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        cursor = self._connection.cursor(*args, **kwargs)
+        if kwargs.get("name") or (args and args[0]):
+            # Named source streams apply exact codecs and their one-shot
+            # projection themselves; wrapping execute would submit it twice.
+            return cursor
         return _ExactSourceCursor(
             self._backend,
             self._connection,
-            self._connection.cursor(*args, **kwargs),
+            cursor,
             self._columns,
         )
+
+    def _open_exact_source_cursor(self, query: str) -> Any:
+        from .gp.source_stream import open_source_cursor  # noqa: PLC0415 -- exact GP stream cycle.
+
+        return open_source_cursor(self._connection, query, source_columns=self._columns, exact=True)
 
 
 def exact_source_connection(backend: str, connection: Any, *, source_columns: Any = None) -> Any:

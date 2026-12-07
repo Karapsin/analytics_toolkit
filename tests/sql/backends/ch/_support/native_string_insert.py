@@ -71,6 +71,9 @@ class NativeStringEndpoint:
         # Load only the selected optional native SDK.
         from clickhouse_driver.columns.service import write_column  # noqa: PLC0415
 
+        # Use the same bounded row slicer as the native client.
+        from clickhouse_driver.util.helpers import chunks  # noqa: PLC0415
+
         self.insert_attempts += 1
         tokens = ClickHouseDialect().tokenize(statement)
         assert tokens[-1].token_type == TokenType.VALUES
@@ -86,18 +89,21 @@ class NativeStringEndpoint:
             **self.raw.client_settings,
             **settings,
         }
-        encoded = []
-        for index, name in enumerate(names):
-            native = self.store.schema[name]
-            output = BytesIO()
-            writer = BufferedSocketWriter(SimpleNamespace(sendall=output.write), 256)
-            write_column(context, name, native, [row[index] for row in rows], writer)
-            writer.flush()
-            encoded.append((name, native, output.getvalue()))
-        self.store.wire_columns.extend(encoded)
-        self.store.bound_rows.extend(deepcopy([tuple(row) for row in rows]))
-        self.store.insert(names, rows)
-        return len(rows)
+        inserted = 0
+        for block in chunks(rows, context.client_settings["insert_block_size"]):
+            encoded = []
+            for index, name in enumerate(names):
+                native = self.store.schema[name]
+                output = BytesIO()
+                writer = BufferedSocketWriter(SimpleNamespace(sendall=output.write), 256)
+                write_column(context, name, native, [row[index] for row in block], writer)
+                writer.flush()
+                encoded.append((name, native, output.getvalue()))
+            self.store.wire_columns.extend(encoded)
+            self.store.bound_rows.extend(deepcopy([tuple(row) for row in block]))
+            self.store.insert(names, block)
+            inserted += len(block)
+        return inserted
 
 
 def _seed_value(native: str) -> Any:

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 from .cancellation import current_cancellation_scope, raise_if_cancelled
 from .labels import apply_query_label
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class _MetadataConnection:
@@ -38,6 +42,15 @@ class _MetadataConnection:
 
     def command(self, statement: str, *args: Any, **kwargs: Any) -> Any:
         return self._run("command", statement, *args, **kwargs)
+
+    @contextmanager
+    def query_column_stream(self, statement: str, **kwargs: Any) -> Iterator[Any]:
+        raise_if_cancelled()
+        with self.connection.query_column_stream(
+            apply_query_label(statement, None), **kwargs
+        ) as batches:
+            raise_if_cancelled()
+            yield batches
 
 
 def cancellable_metadata_connection(connection: Any) -> Any:

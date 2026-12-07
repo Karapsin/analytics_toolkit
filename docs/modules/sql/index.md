@@ -50,6 +50,7 @@ coverage. Opt into `healthy_shards` for ad hoc partial work; see
 - [Retry policy](retry-policy.md)
 - [Logging and observability](logging-and-observability.md)
 - [Table creation](table-creation.md)
+- [Data movement and memory contract](data-movement-contract.md)
 - [Metadata and DDL](metadata-and-ddl.md)
 - [Parallel workflows](parallel-workflows.md)
 - [Partitioning](partitioning.md)

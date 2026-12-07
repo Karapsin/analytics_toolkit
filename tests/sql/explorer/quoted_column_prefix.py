@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
@@ -33,7 +34,7 @@ def _assert_metadata_probe(opened, queries, markers, closed):
     )
     assert [
         comment.strip() for node in metadata_select.walk() for comment in node.comments or ()
-    ] == [f"analytics_toolkit {markers[0]}"]
+    ] == [f"analytics_toolkit {marker}" for marker in markers[0]]
     assert closed == ["cursor", "connection"]
 
 
@@ -61,15 +62,12 @@ def _complete_quoted_column(
 ):
     unique_primer = typed_fragment is not None or column_name.casefold().startswith("i")
     fetched = Event()
-    opened = []
-    queries = []
-    markers = []
-    closed = []
+    opened, queries, markers, closed = [], [], [], []
 
     def probe(query):
         scope = current_cancellation_scope()
         assert scope is not None
-        markers.append(scope.marker)
+        markers.append(scope.markers)
         queries.append(query)
         fetched.set()
 
@@ -87,11 +85,18 @@ def _complete_quoted_column(
 
     async def exercise():
         session = FakeSession()
+        session.settings = replace(session.settings, aggressive_autocomplete=False)
         app = SqlExplorerApp(session)
         async with app.run_test() as pilot:
             workspace = app.active_workspace
             editor = workspace.editor
             assert isinstance(workspace.completion, CompletionCoordinator)
+            # The fixture certifies the physical relation before column discovery.
+            monkeypatch.setattr(
+                workspace.completion.provider,
+                "resolve_reference",
+                lambda *_args, **_kwargs: ("", "public"),
+            )
             editor.focus()
             if warm_cache:
                 primer = "warm" if unique_primer else "i"

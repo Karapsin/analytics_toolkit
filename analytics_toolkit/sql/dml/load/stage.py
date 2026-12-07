@@ -2,12 +2,14 @@ from __future__ import annotations
 
 # ruff: noqa: PLR0913, TID252
 import uuid
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 from sqlglot import exp, parse_one
 
 from analytics_toolkit.general import time_print
+from analytics_toolkit.sql.backends.trino.created_resources import stage_creation_scope
 from analytics_toolkit.sql.connection.errors import SqlTableReadinessError
 from analytics_toolkit.sql.execution.retry_cleanup import (
     cleanup_preserving_error,
@@ -59,6 +61,8 @@ def create_stage_table(
     ddl_properties: Mapping[str, Any] | None = None,
     ch_creation_policy: Any = None,
     on_scoped_resource_created: Callable[[CreatedTableResource], None] | None = None,
+    *,
+    trino_generation_identity: bool = False,
 ) -> str:
     ch_creation_policy = resolve_stage_creation_policy(
         connection_type, connection_key, ch_creation_policy
@@ -115,16 +119,17 @@ def create_stage_table(
             _creation_observers(acknowledged, on_resource_created, on_scoped_resource_created)
         )
         try:
-            _create_sql_table_with_connection(
-                connection_type,
-                connection,
-                stage_table,
-                None if create_schema is not None else batch,
-                connection_key=connection_key or connection_type,
-                ddl_scope="staging",
-                gp_distributed_by_key=gp_distributed_by_key,
-                **create_kwargs,
-            )
+            with stage_creation_scope() if trino_generation_identity else nullcontext():
+                _create_sql_table_with_connection(
+                    connection_type,
+                    connection,
+                    stage_table,
+                    None if create_schema is not None else batch,
+                    connection_key=connection_key or connection_type,
+                    ddl_scope="staging",
+                    gp_distributed_by_key=gp_distributed_by_key,
+                    **create_kwargs,
+                )
         except Exception as exc:  # noqa: BLE001 -- classify driver collisions, rethrow every other failure.
             _require_confirmed_collision(
                 exc,

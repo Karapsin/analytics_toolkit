@@ -25,35 +25,29 @@ def scope_keys(  # noqa: PLR0913 -- exact scope and its resolved namespace conte
     snapshots: Snapshots,
     default_catalog: str | None,
 ) -> tuple[SnapshotKey, ...] | None:
+    del snapshots  # Coverage belongs to the requested scope, even for a new name.
     if kind == "catalog":
         return (("catalog", "", ""),)
     catalog = catalog or default_catalog or ""
-    catalogs = snapshots.get(("catalog", "", ""))
-    if backend == "trino" and catalogs is not None and catalog not in catalogs:
-        return (("catalog", "", ""),)
     parent = ("schema", catalog, "")
     if kind == "schema":
         return (parent,)
     if kind != "table":
         return None
-    if schema is None and backend in {"ch", "clickhouse"}:
-        schema = context.get("database")
+    if schema is None:
+        schema = (
+            context.get("database") if backend in {"ch", "clickhouse"} else context.get("schema")
+        )
+        schema = schema or ("public" if backend == "gp" else None)
         if schema is None:
             return None
-    schemas = snapshots.get(parent)
-    return _table_scope_keys(catalog, schema, schemas)
+    return _table_scope_keys(catalog, schema, None)
 
 
 def _table_scope_keys(
     catalog: str, schema: str | None, schemas: tuple[str, ...] | None
 ) -> tuple[SnapshotKey, ...] | None:
-    parent = ("schema", catalog, "")
+    del schemas
     if schema is not None:
-        return (
-            (parent,)
-            if schemas is not None and schema not in schemas
-            else (("table", catalog, schema),)
-        )
-    if schemas is None:
-        return None
-    return (parent, *(("table", catalog, name) for name in schemas))
+        return (("table", catalog, schema),)
+    return None

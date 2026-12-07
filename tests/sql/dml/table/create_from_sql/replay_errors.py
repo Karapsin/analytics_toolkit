@@ -1,4 +1,4 @@
-"""Frozen CH publication preserves deterministic classification and private logs."""
+"""Cross-alias CH replay preserves deterministic classification and private logs."""
 
 from __future__ import annotations
 
@@ -49,9 +49,10 @@ def test_public_frozen_ch_replay_deterministic_error_is_not_repeated_or_logged(
         match="Could not remove partial target.*ownership is unverified",
     ), pytest.raises(AmbiguousTableLoadError) as caught:
         create.create_table_from_sql(
-            "ch",
+            "ch_source",
             "analytics.events",
             "SELECT payload FROM analytics.events",
+            table_db="ch",
             table_schema={"payload": "Int64"},
             drop_target_if_exists=True,
             retry_cnt=3,

@@ -53,11 +53,11 @@ def test_gp_insert_normalization_and_dataframe_delegation(
         gp_insert_chunk_size=2,
         query_label="load",
     )
-    assert captured["args"][2:5] == (
-        "public.target",
-        pd.Index(["id"]),
-        [(1,), (2,)],
-    )
+    assert captured["args"][2] == "public.target"
+    assert captured["args"][3].equals(pd.Index(["id"]))
+    # The memory contract delegates a lazy row iterator, not another full frame copy.
+    assert not isinstance(captured["args"][4], list)
+    assert list(captured["args"][4]) == [(1,), (2,)]
     assert captured["kwargs"]["gp_insert_chunk_size"] == 2
 
 

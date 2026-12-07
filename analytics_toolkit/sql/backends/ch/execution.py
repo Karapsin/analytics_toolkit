@@ -13,6 +13,8 @@ from analytics_toolkit.sql.dml.io.execute_sql import (
 )
 from analytics_toolkit.sql.execution.query_timing import run_timed_query
 
+from .discarded_results import execute_discarded
+
 
 def execute_sql(
     self: Any,
@@ -36,7 +38,7 @@ def execute_sql(
             _maybe_print_query(statement, print_queries, split_preview=True)
             executed = run_timed_query(
                 self.backend,
-                partial(connection.command, statement),
+                partial(execute_discarded, self, connection, statement),
             )
     except Exception:
         failed_query = statement if statement is not None else sql

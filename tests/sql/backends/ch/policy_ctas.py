@@ -191,7 +191,9 @@ def test_failed_connection_acquisition_preserves_error_and_never_closes_unacquir
 
     monkeypatch.setattr(legacy, "get_sql_connection", open_connection)
     monkeypatch.setattr(
-        module, "close_connection_ref", lambda *_a: pytest.fail("no connection was acquired")
+        module,
+        "cleanup_preserving_error",
+        lambda *_a, **_k: pytest.fail("no connection was acquired"),
     )
     args = options()
     args["input_resolution"] = {}

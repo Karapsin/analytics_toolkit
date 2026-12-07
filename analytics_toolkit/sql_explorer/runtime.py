@@ -1,14 +1,23 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 import pandas as pd
 
 from analytics_toolkit import sql
+from analytics_toolkit.sql.backends import get_backend_adapter
+from analytics_toolkit.sql.backends.pure_queries import is_pure_result_query
 from analytics_toolkit.sql.connection.config import get_connections_file_path
+from analytics_toolkit.sql.execution.cancellation import (
+    AsyncSqlCancelled,
+    SqlCancellationScope,
+    activate_cancellation_scope,
+    cancel_scope_queries,
+    current_cancellation_scope,
+)
 
 from .create_table import CreateTablePlan
 from .errors import SqlExplorerConfigurationError
@@ -90,6 +99,16 @@ class ExplorerQueryState:
         return max(0.0, finished_at - self.started_at)
 
 
+@dataclass
+class ExplorerCancellationRequest:
+    label: str
+    scope: SqlCancellationScope
+    database: DatabaseSelection
+    kind: str
+    started_at: float = field(default_factory=monotonic)
+    started: bool = False
+
+
 def format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
@@ -123,6 +142,7 @@ class ExplorerSession:
         self._cancellation_requested_for: str | None = None
         self._active_database: DatabaseSelection | None = None
         self._export_state: ExplorerExportState | None = None
+        self._operation: ExplorerCancellationRequest | None = None
 
     def fork(self) -> ExplorerSession:
         """Create an idle tab session with the current database and settings."""
@@ -140,6 +160,7 @@ class ExplorerSession:
             _cancellation_requested_for=None,
             _active_database=None,
             _export_state=None,
+            _operation=None,
         )
         return child
 
@@ -208,18 +229,20 @@ class ExplorerSession:
     ) -> ExplorerRunResult:
         self._export_state = None
         operation_database = database or self.database
-        query_label = f"sql_explorer run={uuid4().hex}"
-        self.active_query_label = query_label
-        started_at = monotonic()
-        self.active_query = ExplorerQueryState(query_label, plan.route, started_at, None, "running")
-        self._active_database = operation_database
-        self._cancellation_requested_for = None
+        operation = self._begin_operation("run", plan.route, operation_database)
+        query_label = operation.label
+        started_at = operation.started_at
         try:
-            result = self._invoke_operation(plan, operation_database, query_label)
-            run_result, export_dataframe = self._build_run_result(plan, result)
-        except BaseException:
+            with activate_cancellation_scope(operation.scope):
+                operation.scope.raise_if_cancelled()
+                result = self._invoke_operation(plan, operation_database, query_label)
+                run_result, export_dataframe = self._build_run_result(plan, result)
+        except BaseException as exc:
             final_state: QueryState = (
-                "cancelled" if self._cancellation_requested_for == query_label else "failed"
+                "cancelled"
+                if isinstance(exc, AsyncSqlCancelled)
+                or self._cancellation_requested_for == query_label
+                else "failed"
             )
             self.last_query = ExplorerQueryState(
                 query_label,
@@ -242,6 +265,8 @@ class ExplorerSession:
                 self._cancellation_requested_for = None
             if self.active_query_label is None:
                 self._active_database = None
+            if self._operation is operation:
+                self._operation = None
         if run_result.dataframe is not None:
             self._export_state = ExplorerExportState(
                 plan,
@@ -299,6 +324,35 @@ class ExplorerSession:
         state = self.export_state()
         if state.dataframe is not None:
             return state.dataframe.copy()
+        return cast("pd.DataFrame", self._export_result(state))
+
+    def export_to_file(self, path: Path, *, output_format: Literal["csv", "excel"]) -> None:
+        """Stream eligible uncached reads; retain cached and command export semantics."""
+        state = self.export_state()
+        selected = state.database or self.database
+        streaming = (
+            state.dataframe is None
+            and state.plan.route is ExecutionRoute.READ
+            and is_pure_result_query(
+                state.plan.full_execution_sql,
+                get_backend_adapter(selected.backend).sqlglot_dialect,
+            )
+        )
+        if streaming:
+            self._export_result(state, file_output=(path, output_format))
+            return
+        dataframe = self.export_dataframe()
+        if output_format == "excel":
+            dataframe.to_excel(path, index=False)
+        else:
+            dataframe.to_csv(path, index=False)
+
+    def _export_result(
+        self,
+        state: ExplorerExportState,
+        *,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None = None,
+    ) -> pd.DataFrame | None:
         selected = state.database or self.database
         with self.journal.action(
             selected.connection_key,
@@ -309,46 +363,37 @@ class ExplorerSession:
             context={"metadata": journal_context(selected.connection_key)},
         ) as action:
             try:
-                return self._export_dataframe()
+                return self._export_dataframe(state=state, file_output=file_output)
             except BaseException:
                 if self.last_query is not None and self.last_query.state == "cancelled":
                     action.record["cancelled"] = True
                 raise
 
-    def _export_dataframe(self) -> pd.DataFrame:
-        state = self.export_state()
+    def _export_dataframe(
+        self,
+        *,
+        state: ExplorerExportState | None = None,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None = None,
+    ) -> pd.DataFrame | None:
+        state = state or self.export_state()
 
         plan = state.plan
         operation_database = state.database or self.database
-        query_label = f"sql_explorer export={uuid4().hex}"
-        started_at = monotonic()
-        self.active_query_label = query_label
-        self.active_query = ExplorerQueryState(query_label, plan.route, started_at, None, "running")
-        self._active_database = operation_database
-        self._cancellation_requested_for = None
-        common_options = {
-            "retry_cnt": 1,
-            "timeout_increment": 0,
-            "query_label": query_label,
-            "return_metadata": True,
-        }
+        operation = self._begin_operation("export", plan.route, operation_database)
+        query_label = operation.label
+        started_at = operation.started_at
         try:
-            if plan.route is ExecutionRoute.READ:
-                result = sql.read(
-                    operation_database.connection_key,
-                    plan.full_execution_sql,
-                    **common_options,
+            with activate_cancellation_scope(operation.scope):
+                operation.scope.raise_if_cancelled()
+                dataframe = self._invoke_export_operation(
+                    plan, operation_database, query_label, file_output
                 )
-            else:
-                result = sql.execute_read(
-                    operation_database.connection_key,
-                    plan.full_execution_sql,
-                    **common_options,
-                )
-            dataframe = self._result_dataframe(result)
-        except BaseException:
+        except BaseException as exc:
             final_state: QueryState = (
-                "cancelled" if self._cancellation_requested_for == query_label else "failed"
+                "cancelled"
+                if isinstance(exc, AsyncSqlCancelled)
+                or self._cancellation_requested_for == query_label
+                else "failed"
             )
             self.last_query = ExplorerQueryState(
                 query_label, plan.route, started_at, monotonic(), final_state
@@ -367,7 +412,42 @@ class ExplorerSession:
                 self._cancellation_requested_for = None
             if self.active_query_label is None:
                 self._active_database = None
+            if self._operation is operation:
+                self._operation = None
         return dataframe
+
+    @staticmethod
+    def _invoke_export_operation(
+        plan: ExplorerExecutionPlan,
+        operation_database: DatabaseSelection,
+        query_label: str,
+        file_output: tuple[Path, Literal["csv", "excel"]] | None,
+    ) -> pd.DataFrame | None:
+        common_options = {
+            "retry_cnt": 1,
+            "timeout_increment": 0,
+            "query_label": query_label,
+            "return_metadata": True,
+        }
+        if file_output is not None:
+            path, output_format = file_output
+            sql.read(
+                operation_database.connection_key,
+                plan.full_execution_sql,
+                **common_options,
+                export_only=True,
+                **{"to_excel" if output_format == "excel" else "to_csv": str(path)},
+            )
+            return None
+        if plan.route is ExecutionRoute.READ:
+            result = sql.read(
+                operation_database.connection_key, plan.full_execution_sql, **common_options
+            )
+        else:
+            result = sql.execute_read(
+                operation_database.connection_key, plan.full_execution_sql, **common_options
+            )
+        return ExplorerSession._result_dataframe(result)
 
     @staticmethod
     def _result_dataframe(result: object) -> pd.DataFrame:
@@ -422,19 +502,79 @@ class ExplorerSession:
             None,
         )
 
-    def cancel_active(self) -> ExplorerCancelResult:
+    def prepare_operation(
+        self, kind: str, route: ExecutionRoute, database: DatabaseSelection
+    ) -> ExplorerCancellationRequest:
+        label = f"sql_explorer {kind}={uuid4().hex}"
+        operation = ExplorerCancellationRequest(
+            label, SqlCancellationScope(current_cancellation_scope()), database, kind
+        )
+        self._operation = operation
+        self.active_query_label = label
+        self.active_query = ExplorerQueryState(label, route, operation.started_at, None, "running")
+        self._active_database = database
+        self._cancellation_requested_for = None
+        return operation
+
+    def _begin_operation(
+        self, kind: str, route: ExecutionRoute, database: DatabaseSelection
+    ) -> ExplorerCancellationRequest:
+        operation = self._operation
+        if (
+            operation is None
+            or operation.started
+            or operation.kind != kind
+            or operation.database != database
+        ):
+            operation = self.prepare_operation(kind, route, database)
+        operation.started = True
+        return operation
+
+    def capture_cancel_request(self) -> ExplorerCancellationRequest | None:
+        operation = self._operation
+        if operation is not None:
+            operation.scope.request_cancel()
+            self._cancellation_requested_for = operation.label
+            if self.active_query is not None and self.active_query.label == operation.label:
+                self.active_query = replace(self.active_query, state="cancelling")
+        return operation
+
+    def cancel_active(
+        self, request: ExplorerCancellationRequest | None = None
+    ) -> ExplorerCancelResult:
+        request = request or self.capture_cancel_request()
+        if request is not None:
+            selected = request.database
+            with self.journal.action(selected.connection_key, selected.backend, "cancel"):
+                cancel_scope_queries(request.scope)
+                result = self._cancel_active(
+                    query_label=request.label, database=selected, restore_running=False
+                )
+                return (
+                    result
+                    if result.matched_queries
+                    else ExplorerCancelResult(
+                        0, 0, "Cancellation requested for the explorer operation."
+                    )
+                )
         selected = self._active_database or self.database
         if self.active_query_label is None:
             return ExplorerCancelResult(0, 0, "No active explorer query was found.")
         with self.journal.action(selected.connection_key, selected.backend, "cancel"):
             return self._cancel_active()
 
-    def _cancel_active(self) -> ExplorerCancelResult:
-        query_label = self.active_query_label
+    def _cancel_active(
+        self,
+        *,
+        query_label: str | None = None,
+        database: DatabaseSelection | None = None,
+        restore_running: bool = True,
+    ) -> ExplorerCancelResult:
+        query_label = query_label or self.active_query_label
         if self.active_query is not None and self.active_query.label == query_label:
             self.active_query = replace(self.active_query, state="cancelling")
 
-        database = self._active_database or self.database
+        database = database or self._active_database or self.database
         query_ids: list[int | str] = []
         for attempt in range(_CANCEL_LOOKUP_ATTEMPTS):  # pragma: no branch
             running = sql.show_queries(
@@ -460,15 +600,15 @@ class ExplorerSession:
             sleep(_CANCEL_LOOKUP_DELAY_SECONDS)
 
         if not query_ids:
-            if self.active_query is not None and self.active_query.label == query_label:
-                self.active_query = replace(self.active_query, state="running")
+            self._restore_running_state(query_label, restore_running=restore_running)
             return ExplorerCancelResult(
                 0,
                 0,
                 "The active explorer query finished or was not visible; nothing was cancelled.",
             )
 
-        self._cancellation_requested_for = query_label
+        if self.active_query_label == query_label:
+            self._cancellation_requested_for = query_label
         try:
             cancelled = sql.cancel_queries(
                 database.connection_key,
@@ -478,9 +618,9 @@ class ExplorerSession:
                 query_label=f"sql_explorer cancel={uuid4().hex}",
             )
         except BaseException:
-            self._cancellation_requested_for = None
-            if self.active_query is not None and self.active_query.label == query_label:
-                self.active_query = replace(self.active_query, state="running")
+            if self._cancellation_requested_for == query_label:
+                self._cancellation_requested_for = None
+            self._restore_running_state(query_label, restore_running=restore_running)
             raise
         cancelled_count = sum(
             bool(getattr(row, "cancelled", False) or getattr(row, "terminated", False))
@@ -494,6 +634,14 @@ class ExplorerSession:
                 f"{len(query_ids)} matching query(s)."
             ),
         )
+
+    def _restore_running_state(self, query_label: str | None, *, restore_running: bool) -> None:
+        if (
+            restore_running
+            and self.active_query is not None
+            and self.active_query.label == query_label
+        ):
+            self.active_query = replace(self.active_query, state="running")
 
 
 def _missing_export_result_error() -> SqlExplorerConfigurationError:

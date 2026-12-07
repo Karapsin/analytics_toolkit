@@ -107,7 +107,7 @@ class RecordingSourceConnection:
     def __init__(self, rows: list[tuple[int]]) -> None:
         self.cursor_obj = RecordingSourceCursor(rows)
 
-    def cursor(self) -> RecordingSourceCursor:
+    def cursor(self, **_kwargs) -> RecordingSourceCursor:
         return self.cursor_obj
 
 
@@ -137,7 +137,7 @@ class StaticDbapiConnection:
         self.executed: list[str] = []
         self.rollback_calls = 0
 
-    def cursor(self) -> StaticDbapiCursor:
+    def cursor(self, **_kwargs) -> StaticDbapiCursor:
         return StaticDbapiCursor(self, self.rows)
 
     def rollback(self) -> None:

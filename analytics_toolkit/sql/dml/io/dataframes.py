@@ -39,7 +39,20 @@ def dataframe_from_column_result(result: ReadColumnResult) -> pd.DataFrame:
     if not result.column_names:
         return pd.DataFrame(index=pd.RangeIndex(result.row_count))
     arrays = {index: _modern_array(column) for index, column in enumerate(result.columns)}
-    dataframe = pd.DataFrame(arrays)
+    dataframe = pd.DataFrame(arrays, copy=False)
+    dataframe.columns = list(result.column_names)
+    return dataframe
+
+
+def _dataframe_from_owned_column_result(result: ReadColumnResult) -> pd.DataFrame:
+    """Consume collector-owned lists column by column, releasing raw vectors promptly."""
+    if not result.column_names:
+        return pd.DataFrame(index=pd.RangeIndex(result.row_count))
+    arrays = {}
+    for index, column in enumerate(result.columns):
+        arrays[index] = _modern_array(column)
+        column.clear()
+    dataframe = pd.DataFrame(arrays, copy=False)
     dataframe.columns = list(result.column_names)
     return dataframe
 
@@ -50,15 +63,28 @@ def dataframe_from_columns(
     *,
     row_count: int,
 ) -> pd.DataFrame:
-    result = ReadColumnResult(
-        column_names=tuple(str(name) for name in column_names),
-        columns=tuple(list(column) for column in columns),
-        row_count=row_count,
-    )
-    return dataframe_from_column_result(result)
+    if not column_names:
+        return pd.DataFrame(index=pd.RangeIndex(row_count))
+    arrays = {index: _modern_array(column) for index, column in enumerate(columns)}
+    dataframe = pd.DataFrame(arrays, copy=False)
+    dataframe.columns = [str(name) for name in column_names]
+    return dataframe
 
 
 def _modern_array(values: Sequence[Any]) -> Any:
+    dtype = _modern_dtype(values)
+    if dtype == "object":
+        return _object_array(values)
+    if dtype is not None:
+        return pd.array(values, dtype=dtype)
+    try:
+        return pd.array(values)
+    except (OverflowError, TypeError, ValueError):
+        return _object_array(values)
+
+
+def _modern_dtype(values: Sequence[Any]) -> str | None:
+    """Infer exact integral/object policies without constructing a value buffer."""
     from analytics_toolkit.sql.backends.native_scalars import (  # noqa: PLC0415 -- decoded carrier identity is established after registry initialization.
         ExactArray,
         ExactInterval,
@@ -70,52 +96,46 @@ def _modern_array(values: Sequence[Any]) -> Any:
         is_native_float_nan,
     )
 
-    non_missing = [
-        value
-        for value in values
-        if value is not None and value is not pd.NA and value is not pd.NaT
-    ]
-    if (
-        not values
-        or any(is_native_float_nan(value) for value in non_missing)
-        or any(
-            isinstance(
-                value,
-                (
-                    Decimal,
-                    ExactTemporal,
-                    ExactClock,
-                    ExactArray,
-                    ExactInterval,
-                    JsonDocument,
-                    list,
-                    tuple,
-                    dict,
-                    bytes,
-                    bytearray,
-                    memoryview,
-                ),
-            )
-            for value in non_missing
+    opaque_types = (
+        Decimal,
+        ExactTemporal,
+        ExactClock,
+        ExactArray,
+        ExactInterval,
+        JsonDocument,
+        list,
+        tuple,
+        dict,
+        bytes,
+        bytearray,
+        memoryview,
+    )
+    if len(values) == 0:
+        return "object"
+    minimum: int | None = None
+    maximum: int | None = None
+    integers_only = True
+    for value in values:
+        if value is None or value is pd.NA or value is pd.NaT:
+            continue
+        if is_native_float_nan(value) or isinstance(value, opaque_types):
+            return "object"
+        if isinstance(value, Integral) and not isinstance(value, (bool, np.timedelta64)):
+            integer = int(value)
+            minimum = integer if minimum is None else min(minimum, integer)
+            maximum = integer if maximum is None else max(maximum, integer)
+        else:
+            integers_only = False
+    if integers_only and minimum is not None and maximum is not None:
+        dtype = (
+            "Int64"
+            if minimum >= _INT64_MIN and maximum <= _INT64_MAX
+            else "UInt64"
+            if minimum >= 0 and maximum <= _UINT64_MAX
+            else None
         )
-    ):
-        return _object_array(values)
-    if non_missing and all(
-        isinstance(value, Integral) and not isinstance(value, bool) for value in non_missing
-    ):
-        integers = [int(value) for value in non_missing]
-        minimum = min(integers)
-        maximum = max(integers)
-        if minimum >= _INT64_MIN and maximum <= _INT64_MAX:
-            return pd.array(values, dtype="Int64")
-        if minimum >= 0 and maximum <= _UINT64_MAX:
-            return pd.array(values, dtype="UInt64")
-        return _object_array(values)
-
-    try:
-        return pd.array(values)
-    except (OverflowError, TypeError, ValueError):
-        return _object_array(values)
+        return dtype if dtype is not None else "object"
+    return None
 
 
 def _object_array(values: Sequence[Any]) -> Any:
@@ -123,7 +143,7 @@ def _object_array(values: Sequence[Any]) -> Any:
     objects: np.ndarray[Any, np.dtype[np.object_]] = np.empty(len(values), dtype=object)
     for index, value in enumerate(values):
         objects[index] = value
-    return pd.array(objects, dtype=object)
+    return pd.array(objects, dtype=object, copy=False)
 
 
 __all__ = [
