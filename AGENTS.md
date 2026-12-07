@@ -145,6 +145,15 @@ and hands the published PR to the Pi. Local agents finish with the PR link;
 they do not wait for review, approval, GitHub checks or merge and do not correct
 handed-off branches. `git_workflow(action="handoff")` recovers an interrupted
 handoff. Publication failures retain local ownership.
+For an ordinary feature, an authenticated repository owner can waive named
+findings and explicitly listed unfinished scopes for one signed candidate.
+Use the managed waiver workflow documented in `agent_tools/README.md`. The
+waiver has a separate audit record and grants authority only while the exact
+head, dev base, task, plan and owner decision match. Required checks, visual
+evidence and protected-policy approval gates still apply. Protected changes
+and release preparation require independent source review.
+
+For independent source review, follow the discovery and approval procedure below.
 Before publication, fresh independent read-only local reviewers (Codex or Claude
 Code) must collectively approve the exact source, dev base and task. Local review
 uses frozen-candidate discovery batches with parallel scoped review cycles. The
@@ -216,9 +225,10 @@ The signed final local review receipt travels with the PR and is the only source
 review: the Pi runs no source, plan or visual review. Follow the recorded visual
 order; a source-first task completes visuals only after final aggregate source
 approval and before publication.
-The controller admits a PR (`agent-review` success) only when the receipt matches
-its exact head; heads without a covering receipt get `action_required`, never a
-correction loop. The orchestrator stays and owns checks and merging; the GitHub
+The controller admits a PR (`agent-review` success) when a permitted receipt or
+owner waiver matches the exact head. It records waived admission separately and
+rechecks the live owner decision before merge. Uncovered heads get
+`action_required`. The orchestrator stays and owns checks and merging; the GitHub
 coding agent only resolves conflicts. Separate Pi fix agents own all
 post-publication failures, including pre-merge CI, post-merge compatibility and
 integration; they decide fixes themselves and never ask the owner planning

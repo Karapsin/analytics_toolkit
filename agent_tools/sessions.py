@@ -217,21 +217,37 @@ def writable(root: Path) -> dict[str, Any]:
     return state
 
 
-def push(root: Path) -> dict[str, Any]:
+def _publication_proof(root: Path, head: str, *, waiver: bool) -> tuple[dict[str, Any], str]:
+    from agent_tools import local_review, source_waiver  # noqa: PLC0415 - session/reviewer cycle.
+
+    if waiver:
+        local_review.validation(root)
+        review = source_waiver.verified(root)
+        prefix = (
+            "An authenticated owner waiver covers the listed source-review findings and scopes. "
+            "The orchestrator verifies the decision before admission and merge.\n\n"
+            + source_waiver.protocol(root).attachment(review)
+        )
+    else:
+        review = local_review.verified(root, head)
+        prefix = (
+            "Implemented and independently reviewed on the developing machine. "
+            "Publication is a one-way handoff to the orchestrator; later failures belong "
+            "to separate Pi repair workers.\n\n" + local_review.protocol(root).attachment(review)
+        )
+    return review, prefix
+
+
+def push(root: Path, *, waiver: bool = False) -> dict[str, Any]:
     state = writable(root)
     clean(root)
     task_context.preflight(root)
-    from agent_tools import local_review  # noqa: PLC0415 - avoid the session/reviewer import cycle.
+    from agent_tools import local_review  # noqa: PLC0415 - session/reviewer cycle.
 
     head = run(root, "git", "rev-parse", "HEAD")
-    review = local_review.verified(root, head)
+    review, prefix = _publication_proof(root, head, waiver=waiver)
     subject = local_review.binding(root, head)
     _publication_ready(root, state, subject, review)
-    prefix = (
-        "Implemented and independently reviewed on the developing machine. "
-        "Publication is a one-way handoff to the orchestrator; later failures belong "
-        "to separate Pi repair workers.\n\n" + local_review.protocol(root).attachment(review)
-    )
     # Complete transport preflight precedes even the feature push. Archive refs
     # contain only task data and do not change the reviewed candidate tree.
     task_context.protocol().publication(task_context.read(root), prefix=prefix)
@@ -311,7 +327,7 @@ def _publication_ready(
     root: Path, state: dict[str, Any], subject: dict[str, str], receipt: dict[str, Any]
 ) -> None:
     """Pin the reviewed source and enforce visuals at the actual publication boundary."""
-    from agent_tools import local_review  # noqa: PLC0415 - session/reviewer cycle.
+    from agent_tools import local_review, source_waiver  # noqa: PLC0415 - session/reviewer cycle.
 
     if (
         writable(root) != state
@@ -321,7 +337,12 @@ def _publication_ready(
         message = "Session, candidate or task changed during publication."
         raise RuntimeError(message)
     clean(root)
-    if local_review.verified(root, subject["head"]) != receipt:
+    current = (
+        source_waiver.verified(root)
+        if "request" in receipt
+        else local_review.verified(root, subject["head"])
+    )
+    if current != receipt:
         message = "Final source approval changed during publication."
         raise RuntimeError(message)
     try:
@@ -331,6 +352,31 @@ def _publication_ready(
     except (OSError, ValueError, RuntimeError) as exc:
         message = "Completed visual review is required before publication: " + str(exc)
         raise RuntimeError(message) from exc
+
+
+def _handoff_proof(root: Path, head: str, pr: dict[str, Any]) -> dict[str, str]:
+    from agent_tools import local_review, source_waiver  # noqa: PLC0415
+
+    body = pr["body"]
+    if source_waiver.MARKER in body:
+        protocol = source_waiver.protocol(root)
+        waiver = protocol.extract(body)
+        verified = source_waiver.verified(root, require_current_base=not pr["mergedAt"])
+        if waiver != verified or pr["headRefOid"] != head:
+            msg = "Published owner waiver does not cover this exact handoff"
+            raise ValueError(msg)
+        return {"source_waiver_id": protocol.digest(verified["request"])}
+    published = local_review.protocol(root).extract(body) if "atk-local-review:v1" in body else None
+    required = "\nAgent-Review-Policy: local-v1" in run(
+        root, "git", "log", "-1", "--format=%B", head
+    )
+    if published is None and not required:
+        return {}
+    local = local_review.verified(root, head)
+    if published != local:
+        msg = "Published local review receipt does not match this handoff."
+        raise RuntimeError(msg)
+    return {"local_review_digest": local_review.protocol(root).digest(local)}
 
 
 def handoff(root: Path) -> dict[str, Any]:
@@ -365,24 +411,7 @@ def handoff(root: Path) -> dict[str, Any]:
     if proto.digest(attached) != proto.digest(proto.public_context(context)):
         msg = "Published PR task attachment does not match the signed local task."
         raise RuntimeError(msg)
-    from agent_tools import local_review  # noqa: PLC0415
-
-    published_review = (
-        local_review.protocol(root).extract(pr["body"])
-        if "atk-local-review:v1" in pr["body"]
-        else None
-    )
-    policy_required = "\nAgent-Review-Policy: local-v1" in run(
-        root, "git", "log", "-1", "--format=%B", head
-    )
-    local = (
-        local_review.verified(root, head)
-        if published_review is not None or policy_required
-        else None
-    )
-    if local is not None and published_review != local:
-        msg = "Published local review receipt does not match this handoff."
-        raise RuntimeError(msg)
+    proof = _handoff_proof(root, head, pr)
     if pr["headRefOid"] != head:
         run(root, "git", "fetch", "origin", pr["headRefOid"])
         run(root, "git", "merge-base", "--is-ancestor", head, pr["headRefOid"])
@@ -393,11 +422,7 @@ def handoff(root: Path) -> dict[str, Any]:
         "sha": head,
         "task_id": context["task_id"],
         "task_digest": proto.digest(proto.public_context(context)),
-        **(
-            {"local_review_digest": local_review.protocol(root).digest(local)}
-            if local is not None
-            else {}
-        ),
+        **proof,
         "owner": "pi",
     }
     state.setdefault("handoffs", []).append(receipt)

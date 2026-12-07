@@ -26,6 +26,9 @@ prepares one new four-part version, with carry at 19, and preserves historical n
 4. Promotion requires current dev content to match the final admitted preparation
    head (locally reviewed, or a Pi fix on it accepted by the fraud check), with
    successful fast-checks and agent-review on that exact SHA.
+   The preparation PR requires independent source review. Approved feature
+   waivers appear in the admitted feature PR's check record and the dev commit
+   carried into production history. All validation and publishing steps apply.
    Corrections merged through the same PR retain its prepared version and final
    reviewed notes, even when Unreleased is empty and no new summary is supplied.
    Recovery archives the previous candidate and invalidates validation receipts,
